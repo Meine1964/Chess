@@ -969,6 +969,8 @@ def test_main_commands_are_available_from_menus(
     diagnostics_menu = window.menuBar().actions()[5].menu()
     assert diagnostics_menu is not None
     assert [action.text() for action in diagnostics_menu.actions()] == [
+        "Board setup / diagnostic",
+        "",
         "Capture raw camera frame",
         "Show physical occupancy only",
         "Hand AI percentage test",
@@ -976,6 +978,19 @@ def test_main_commands_are_available_from_menus(
         "Correct Occupancy AI squares...",
         "Correct Piece Colour AI squares...",
         "Retrain Occupancy AI...",
+        "Retrain Piece Colour AI...",
+        "Retrain Hand AI...",
+    ]
+    game_menu = window.menuBar().actions()[2].menu()
+    assert game_menu is not None
+    assert all(action.menu() is None for action in game_menu.actions())
+    assert [action.text() for action in game_menu.actions()] == [
+        "Offline legal game",
+        "",
+        "Connect / Disconnect",
+        "Open selected game in browser",
+        "",
+        "No ongoing games",
     ]
     assert not window._board_widget.occupancy_only
     window._occupancy_only_action.setChecked(True)
@@ -1032,26 +1047,30 @@ def test_main_commands_are_available_from_menus(
         "_focus_and_point_cropped_button",
         "_focus_and_point_full_button",
     ]
-    game_menu = window.menuBar().actions()[2].menu()
-    assert game_menu is not None
-    lichess_menu = next(
-        action.menu()
-        for action in game_menu.actions()
-        if action.menu() is not None
-        and action.menu().title() == "Lichess"
-    )
-    assert lichess_menu is not None
-    assert [action.text() for action in lichess_menu.actions()] == [
-        "Connect / Disconnect",
-        "Open selected game in browser",
-        "Active game"
-    ]
     clicked = MagicMock()
     window._lichess_connection_button.clicked.connect(clicked)
-    lichess_menu.actions()[0].trigger()
+    next(
+        action
+        for action in game_menu.actions()
+        if action.text() == "Connect / Disconnect"
+    ).trigger()
     clicked.assert_called_once()
+    window._lichess_game_selector.clear()
+    window._lichess_game_selector.addItem("Game one", "game-1")
+    window._lichess_game_selector.addItem("Game two", "game-2")
+    window._lichess_game_selector.setCurrentIndex(1)
+    window._rebuild_lichess_games_menu()
+    game_actions = game_menu.actions()
+    assert all(action.menu() is None for action in game_actions)
+    assert [action.text() for action in game_actions[-2:]] == [
+        "Game one",
+        "Game two",
+    ]
+    assert game_actions[-2].isCheckable()
+    assert not game_actions[-2].isChecked()
+    assert game_actions[-1].isChecked()
     assert "Start new Lichess game" not in {
-        action.text() for action in lichess_menu.actions()
+        action.text() for action in game_menu.actions()
     }
     window.deleteLater()
 

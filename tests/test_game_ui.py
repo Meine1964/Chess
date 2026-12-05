@@ -874,8 +874,7 @@ def test_stable_starting_occupancy_triggers_automatic_reset() -> None:
 
     from src.chess_camera.chess_position import starting_occupied_squares
 
-    detector = MagicMock()
-    detector.observe.return_value = SimpleNamespace(
+    update = SimpleNamespace(
         state="stable",
         result=SimpleNamespace(
             occupied_squares=starting_occupied_squares()
@@ -891,7 +890,6 @@ def test_stable_starting_occupancy_triggers_automatic_reset() -> None:
         _game_mode="diagnostic",
         _legal_game=LegalGame(),
         _piece_synchronizer=SimpleNamespace(position={}),
-        _automatic_start_occupancy_detector=detector,
         _board_quarter_turns=0,
         _piece_side_orientation_needs_detection=False,
         _activate_offline_after_reset=False,
@@ -901,7 +899,10 @@ def test_stable_starting_occupancy_triggers_automatic_reset() -> None:
         _complete_starting_position_reset=MagicMock(),
     )
 
-    detected = CameraWindow._detect_automatic_starting_position(window)
+    detected = CameraWindow._detect_automatic_starting_position(
+        window,
+        update,
+    )
 
     assert detected is True
     assert window._activate_offline_after_reset is True
@@ -915,6 +916,97 @@ def test_stable_starting_occupancy_triggers_automatic_reset() -> None:
     )
 
 
+def test_strong_single_false_empty_starting_square_triggers_reset() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from src.chess_camera.chess_position import starting_occupied_squares
+
+    occupied = starting_occupied_squares() - {(0, 5)}
+    scores = np.zeros((8, 8), dtype=np.float32)
+    scores[0:2, :] = 1.0
+    scores[6:8, :] = 1.0
+    scores[0, 5] = 0.71
+    update = SimpleNamespace(
+        state="stable",
+        result=SimpleNamespace(
+            occupied_squares=occupied,
+            scores=scores,
+        ),
+    )
+    window = SimpleNamespace(
+        _automatic_start_reset=True,
+        _lichess_game_controller=None,
+        _latest_frame=object(),
+        _calibration_result=SimpleNamespace(
+            mapping=SimpleNamespace(camera_grid=object())
+        ),
+        _game_mode="offline-game",
+        _legal_game=LegalGame(),
+        _piece_synchronizer=SimpleNamespace(position={}),
+        _board_quarter_turns=0,
+        _piece_side_orientation_needs_detection=False,
+        _occupancy_detector=SimpleNamespace(
+            model=SimpleNamespace(threshold=0.8002)
+        ),
+        _activate_offline_after_reset=False,
+        _automatic_start_reset_recovery=False,
+        _occupancy_status=MagicMock(),
+        _piece_status=MagicMock(),
+        _complete_starting_position_reset=MagicMock(),
+    )
+
+    detected = CameraWindow._detect_automatic_starting_position(
+        window,
+        update,
+    )
+
+    assert detected is True
+    window._complete_starting_position_reset.assert_called_once_with(
+        starting_occupied_squares()
+    )
+
+
+def test_weak_single_empty_starting_square_does_not_trigger_reset() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from src.chess_camera.chess_position import starting_occupied_squares
+
+    occupied = starting_occupied_squares() - {(0, 5)}
+    update = SimpleNamespace(
+        state="stable",
+        result=SimpleNamespace(
+            occupied_squares=occupied,
+            scores=np.zeros((8, 8), dtype=np.float32),
+        ),
+    )
+    window = SimpleNamespace(
+        _automatic_start_reset=True,
+        _lichess_game_controller=None,
+        _game_mode="offline-game",
+        _legal_game=LegalGame(),
+        _piece_synchronizer=SimpleNamespace(position={}),
+        _board_quarter_turns=0,
+        _occupancy_detector=SimpleNamespace(
+            model=SimpleNamespace(threshold=0.8002)
+        ),
+        _complete_starting_position_reset=MagicMock(),
+    )
+
+    detected = CameraWindow._detect_automatic_starting_position(
+        window,
+        update,
+    )
+
+    assert detected is False
+    window._complete_starting_position_reset.assert_not_called()
+
+
 def test_automatic_starting_position_corrects_saved_opposite_side() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock, patch
@@ -923,8 +1015,7 @@ def test_automatic_starting_position_corrects_saved_opposite_side() -> None:
     from src.chess_camera.chess_position import starting_occupied_squares
 
     occupied = starting_occupied_squares()
-    detector = MagicMock()
-    detector.observe.return_value = SimpleNamespace(
+    update = SimpleNamespace(
         state="stable",
         result=SimpleNamespace(occupied_squares=occupied),
     )
@@ -941,7 +1032,6 @@ def test_automatic_starting_position_corrects_saved_opposite_side() -> None:
             position=LegalGame().position
         ),
         _piece_side_orientation_needs_detection=True,
-        _automatic_start_occupancy_detector=detector,
         _board_quarter_turns=0,
         _settings=MagicMock(),
         _refresh_pending_lichess_guidance=MagicMock(),
@@ -956,7 +1046,10 @@ def test_automatic_starting_position_corrects_saved_opposite_side() -> None:
         "src.chess_camera.camera_app.detect_starting_position_orientation",
         return_value=2,
     ):
-        detected = CameraWindow._detect_automatic_starting_position(window)
+        detected = CameraWindow._detect_automatic_starting_position(
+            window,
+            update,
+        )
 
     assert detected is True
     assert window._board_quarter_turns == 2
@@ -1025,8 +1118,7 @@ def test_provisional_starting_occupancy_reports_fast_confirmation() -> None:
 
     from src.chess_camera.chess_position import starting_occupied_squares
 
-    detector = MagicMock()
-    detector.observe.return_value = SimpleNamespace(
+    update = SimpleNamespace(
         state="stabilizing",
         observation_count=1,
         required_observations=2,
@@ -1044,14 +1136,16 @@ def test_provisional_starting_occupancy_reports_fast_confirmation() -> None:
         _game_mode="diagnostic",
         _legal_game=LegalGame(),
         _piece_synchronizer=SimpleNamespace(position={}),
-        _automatic_start_occupancy_detector=detector,
         _board_quarter_turns=0,
         _occupancy_status=MagicMock(),
         _piece_status=MagicMock(),
         _complete_starting_position_reset=MagicMock(),
     )
 
-    detected = CameraWindow._detect_automatic_starting_position(window)
+    detected = CameraWindow._detect_automatic_starting_position(
+        window,
+        update,
+    )
 
     assert detected is True
     window._complete_starting_position_reset.assert_not_called()
@@ -1060,7 +1154,7 @@ def test_provisional_starting_occupancy_reports_fast_confirmation() -> None:
     )
 
 
-def test_matching_offline_mode_is_restored() -> None:
+def test_temporary_diagnostic_mode_restarts_in_matching_offline_game() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -1072,7 +1166,7 @@ def test_matching_offline_mode_is_restored() -> None:
     synchronizer.restore(saved.position)
     settings = MagicMock()
     settings.value.side_effect = lambda key, default="": {
-        "game/mode": "offline-game",
+        "game/mode": "diagnostic",
         "game/offline_fen": saved.fen,
     }.get(key, default)
     window = SimpleNamespace(
@@ -1208,6 +1302,361 @@ def test_occupancy_update_runs_only_hand_gate_during_live_ai_test() -> None:
     assert window._board_edge_gate_blocks.call_count == 2
 
 
+def test_reference_first_gameplay_skips_full_occupancy_while_watching() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    tracker = SimpleNamespace(
+        initialized=True,
+        last_state="watching",
+        observation_count=4,
+    )
+    correction_setter = MagicMock()
+
+    def observe_reference() -> None:
+        tracker.observation_count += 1
+        tracker.last_state = "watching"
+
+    window = SimpleNamespace(
+        _reset_to_start_requested=False,
+        _reconciliation_requested=False,
+        _offline_restore_requested=False,
+        _piece_synchronizer=SimpleNamespace(initialized=True),
+        _reference_move_tracker=tracker,
+        _gameplay_occupancy_refresh_pending=False,
+        _gameplay_confirmation_occupied_ui=None,
+        _automatic_start_probe_ticks_remaining=10,
+        _automatic_start_reset=False,
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _legal_game=LegalGame(),
+        _update_reference_move_tracking=MagicMock(
+            side_effect=observe_reference
+        ),
+        _occupancy_detector=SimpleNamespace(
+            reset_observations=MagicMock()
+        ),
+        _vision_tools=SimpleNamespace(
+            _set_occupancy_ai_correction_capture=correction_setter,
+        ),
+    )
+
+    handled = CameraWindow._run_reference_first_gameplay_tick(window)
+
+    assert handled
+    window._update_reference_move_tracking.assert_called_once_with()
+    window._occupancy_detector.reset_observations.assert_not_called()
+    correction_setter.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "accepted",
+        "pending-capture",
+        "pending-castling",
+        "pending-en-passant",
+        "ambiguous",
+        "waiting-for-clear",
+    ],
+)
+def test_reference_first_gameplay_requests_occupancy_for_key_states(
+    state: str,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    tracker = SimpleNamespace(
+        initialized=True,
+        last_state="watching",
+        observation_count=4,
+    )
+    correction_setter = MagicMock()
+
+    def observe_reference() -> None:
+        tracker.observation_count += 1
+        tracker.last_state = state
+
+    window = SimpleNamespace(
+        _reset_to_start_requested=False,
+        _reconciliation_requested=False,
+        _offline_restore_requested=False,
+        _piece_synchronizer=SimpleNamespace(initialized=True),
+        _reference_move_tracker=tracker,
+        _gameplay_occupancy_refresh_pending=False,
+        _gameplay_confirmation_occupied_ui=None,
+        _automatic_start_probe_ticks_remaining=10,
+        _automatic_start_reset=False,
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _legal_game=LegalGame(),
+        _update_reference_move_tracking=MagicMock(
+            side_effect=observe_reference
+        ),
+        _occupancy_detector=SimpleNamespace(
+            reset_observations=MagicMock()
+        ),
+        _vision_tools=SimpleNamespace(
+            _set_occupancy_ai_correction_capture=correction_setter,
+        ),
+    )
+
+    handled = CameraWindow._run_reference_first_gameplay_tick(window)
+
+    assert handled
+    assert window._gameplay_occupancy_refresh_pending
+    window._occupancy_detector.reset_observations.assert_called_once_with()
+    correction_setter.assert_called_once_with(None)
+
+
+def test_reference_first_gameplay_retries_unchanged_ambiguity() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    tracker = SimpleNamespace(
+        initialized=True,
+        last_state="ambiguous",
+        observation_count=4,
+    )
+
+    def observe_reference() -> None:
+        tracker.observation_count += 1
+
+    window = SimpleNamespace(
+        _reset_to_start_requested=False,
+        _reconciliation_requested=False,
+        _offline_restore_requested=False,
+        _piece_synchronizer=SimpleNamespace(initialized=True),
+        _reference_move_tracker=tracker,
+        _gameplay_occupancy_refresh_pending=False,
+        _gameplay_confirmation_occupied_ui=None,
+        _automatic_start_probe_ticks_remaining=10,
+        _automatic_start_reset=False,
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _legal_game=LegalGame(),
+        _update_reference_move_tracking=MagicMock(
+            side_effect=observe_reference
+        ),
+        _occupancy_detector=SimpleNamespace(
+            reset_observations=MagicMock()
+        ),
+        _vision_tools=SimpleNamespace(
+            _set_occupancy_ai_correction_capture=MagicMock(),
+        ),
+    )
+
+    handled = CameraWindow._run_reference_first_gameplay_tick(window)
+
+    assert handled
+    assert window._gameplay_occupancy_refresh_pending
+    window._occupancy_detector.reset_observations.assert_called_once_with()
+
+
+def test_reference_first_gameplay_retains_occupancy_through_confirmation() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, call
+
+    occupied = frozenset({(4, 1)})
+    tracker = SimpleNamespace(
+        initialized=True,
+        last_state="settling",
+        observation_count=4,
+    )
+    states = iter(("candidate", "accepted"))
+
+    def observe_reference(_occupied) -> None:
+        tracker.observation_count += 1
+        tracker.last_state = next(states)
+
+    window = SimpleNamespace(
+        _reset_to_start_requested=False,
+        _reconciliation_requested=False,
+        _offline_restore_requested=False,
+        _piece_synchronizer=SimpleNamespace(initialized=True),
+        _reference_move_tracker=tracker,
+        _gameplay_occupancy_refresh_pending=False,
+        _gameplay_confirmation_occupied_ui=occupied,
+        _automatic_start_probe_ticks_remaining=10,
+        _automatic_start_reset=False,
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _legal_game=LegalGame(),
+        _update_reference_move_tracking=MagicMock(
+            side_effect=observe_reference
+        ),
+        _occupancy_detector=SimpleNamespace(
+            reset_observations=MagicMock()
+        ),
+        _vision_tools=SimpleNamespace(
+            _set_occupancy_ai_correction_capture=MagicMock(),
+        ),
+    )
+
+    assert CameraWindow._run_reference_first_gameplay_tick(window)
+    assert window._gameplay_confirmation_occupied_ui == occupied
+    assert not window._gameplay_occupancy_refresh_pending
+
+    assert CameraWindow._run_reference_first_gameplay_tick(window)
+    assert window._gameplay_confirmation_occupied_ui is None
+    assert window._gameplay_occupancy_refresh_pending
+    assert window._update_reference_move_tracking.call_args_list == [
+        call(occupied),
+        call(occupied),
+    ]
+
+
+def test_reference_first_gameplay_periodically_probes_automatic_start() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    game = LegalGame()
+    game.apply_move((6, 4), (4, 4))
+    tracker = SimpleNamespace(
+        initialized=True,
+        last_state="watching",
+        observation_count=4,
+    )
+
+    def observe_reference() -> None:
+        tracker.observation_count += 1
+
+    window = SimpleNamespace(
+        _reset_to_start_requested=False,
+        _reconciliation_requested=False,
+        _offline_restore_requested=False,
+        _piece_synchronizer=SimpleNamespace(
+            initialized=True,
+            position=game.position,
+        ),
+        _reference_move_tracker=tracker,
+        _gameplay_occupancy_refresh_pending=False,
+        _gameplay_confirmation_occupied_ui=None,
+        _automatic_start_probe_ticks_remaining=1,
+        _automatic_start_reset=True,
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _legal_game=game,
+        _update_reference_move_tracking=MagicMock(
+            side_effect=observe_reference
+        ),
+        _occupancy_detector=SimpleNamespace(
+            reset_observations=MagicMock()
+        ),
+        _vision_tools=SimpleNamespace(
+            _set_occupancy_ai_correction_capture=MagicMock(),
+        ),
+    )
+
+    handled = CameraWindow._run_reference_first_gameplay_tick(window)
+
+    assert handled
+    assert window._gameplay_occupancy_refresh_pending
+    assert window._automatic_start_probe_ticks_remaining == 10
+    window._occupancy_detector.reset_observations.assert_called_once_with()
+
+
+def test_stable_gameplay_occupancy_retains_correction_capture() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    frame = np.full((300, 300, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    labels = np.full((8, 8), "empty", dtype="<U8")
+    labels[2, 0] = "occupied"
+    scores = np.full((8, 8), 0.1, np.float32)
+    scores[2, 0] = 0.9
+    detector = SimpleNamespace(
+        model=SimpleNamespace(
+            threshold=0.5,
+            model_digest="gameplay-model",
+        ),
+        observe=MagicMock(return_value=SimpleNamespace(
+            state="stable",
+            observation_count=3,
+            required_observations=3,
+            result=SimpleNamespace(
+                labels=labels,
+                scores=scores,
+                occupied_squares=frozenset({(2, 0)}),
+                occupied_count=1,
+                empty_count=63,
+            ),
+        )),
+    )
+    setter = MagicMock()
+    window = SimpleNamespace(
+        _latest_frame=frame,
+        _calibration_result=SimpleNamespace(
+            mapping=SimpleNamespace(camera_grid=grid)
+        ),
+        _calibrator=SimpleNamespace(active=False),
+        _camera_geometry_ready=True,
+        _vision_tools=SimpleNamespace(
+            occupancy_ai_test_active=False,
+            _set_occupancy_ai_correction_capture=setter,
+        ),
+        _occupancy_status=MagicMock(),
+        _lichess_guidance_projection_active=False,
+        _illegal_correction_projection_active=False,
+        _startup_offline_reference_refresh_pending=False,
+        _activate_offline_after_reset=False,
+        _pending_promotion_selection=None,
+        _illegal_correction_blackout_pending=False,
+        _offline_move_marking_active=False,
+        _offline_move_marking_blackout_pending=False,
+        _lichess_guidance_blackout_pending=False,
+        _reconciliation_blackout_pending=False,
+        _alignment_monitor=SimpleNamespace(output_mode="black"),
+        _detect_current_board_orientation=MagicMock(),
+        _board_orientation_needs_detection=False,
+        _detect_automatic_starting_position=MagicMock(return_value=False),
+        _board_edge_gate_blocks=MagicMock(return_value=False),
+        _run_reference_first_gameplay_tick=MagicMock(return_value=False),
+        _occupancy_detector=detector,
+        _board_quarter_turns=0,
+        _piece_side_orientation_needs_detection=False,
+        _board_widget=MagicMock(),
+        _latest_stable_occupied_ui=None,
+        _gameplay_occupancy_refresh_pending=True,
+        _gameplay_confirmation_occupied_ui=None,
+        _automatic_start_probe_ticks_remaining=1,
+        _game_mode="offline-game",
+        _reset_to_start_requested=False,
+        _reconciliation_requested=False,
+        _offline_restore_requested=False,
+        _piece_synchronizer=SimpleNamespace(initialized=True),
+        _reference_move_tracker=SimpleNamespace(initialized=True),
+        _update_reference_move_tracking=MagicMock(),
+        _complete_starting_position_reset=MagicMock(),
+    )
+
+    CameraWindow._update_occupancy(window)
+
+    capture = setter.call_args.args[0]
+    assert capture.model_digest == "gameplay-model"
+    assert capture.probabilities[16] == pytest.approx(0.9)
+    assert capture.predictions is not None
+    assert capture.predictions[16]
+    assert capture.turns == 0
+    assert not window._gameplay_occupancy_refresh_pending
+    assert window._gameplay_confirmation_occupied_ui == frozenset({(2, 0)})
+    window._update_reference_move_tracking.assert_called_once_with(
+        frozenset({(2, 0)})
+    )
+    assert window._automatic_start_probe_ticks_remaining == 10
+
+    setter.reset_mock()
+    detector.reset_observations = MagicMock()
+    window._reset_to_start_requested = False
+    window._board_edge_gate_blocks.return_value = True
+    CameraWindow._update_occupancy(window)
+    setter.assert_called_once_with(None)
+    detector.reset_observations.assert_called_once_with()
+
+
 def test_live_camera_grid_check_enables_saved_calibration() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -1233,8 +1682,7 @@ def test_non_starting_occupancy_does_not_attempt_white_side_detection() -> None:
     occupied = set(starting_occupied_squares())
     occupied.discard((6, 4))
     occupied.add((4, 4))
-    detector = MagicMock()
-    detector.observe.return_value = SimpleNamespace(
+    update = SimpleNamespace(
         state="stable",
         result=SimpleNamespace(occupied_squares=frozenset(occupied)),
     )
@@ -1249,7 +1697,6 @@ def test_non_starting_occupancy_does_not_attempt_white_side_detection() -> None:
         _legal_game=LegalGame(),
         _piece_synchronizer=SimpleNamespace(position={}),
         _piece_side_orientation_needs_detection=True,
-        _automatic_start_occupancy_detector=detector,
         _board_quarter_turns=1,
         _piece_status=MagicMock(),
         _complete_starting_position_reset=MagicMock(),
@@ -1258,7 +1705,10 @@ def test_non_starting_occupancy_does_not_attempt_white_side_detection() -> None:
     with patch(
         "src.chess_camera.camera_app.detect_starting_position_orientation",
     ) as detect_side:
-        detected = CameraWindow._detect_automatic_starting_position(window)
+        detected = CameraWindow._detect_automatic_starting_position(
+            window,
+            update,
+        )
 
     assert detected is False
     detect_side.assert_not_called()
@@ -1298,9 +1748,9 @@ def test_lichess_authority_cancels_stale_offline_recovery() -> None:
     )
 
 
-def test_board_setup_choice_preserves_saved_offline_fen() -> None:
+def test_board_setup_choice_does_not_persist_temporary_mode() -> None:
     from types import SimpleNamespace
-    from unittest.mock import MagicMock, call
+    from unittest.mock import MagicMock
 
     settings = MagicMock()
     selector = MagicMock()
@@ -1325,12 +1775,9 @@ def test_board_setup_choice_preserves_saved_offline_fen() -> None:
     CameraWindow._activate_board_setup_mode(window)
 
     assert window._game_mode == "diagnostic"
-    assert settings.setValue.call_args_list == [
-        call("game/mode", "diagnostic"),
-        call("game/offline_turn_inference_pending", False),
-    ]
+    settings.setValue.assert_not_called()
     settings.remove.assert_not_called()
-    settings.sync.assert_called_once_with()
+    settings.sync.assert_not_called()
     assert window._pending_offline_restore_game is None
     window._projector_window.set_edge_clocks.assert_called_once_with(
         None,
@@ -2765,7 +3212,6 @@ def test_first_accepted_black_move_determines_offline_turn() -> None:
         "Accepted a7-a6.",
     )
     tracker.rejected_move_is_restored.return_value = False
-    automatic_start_detector = MagicMock()
     window = SimpleNamespace(
         _latest_frame=object(),
         _calibration_result=SimpleNamespace(
@@ -2779,7 +3225,6 @@ def test_first_accepted_black_move_determines_offline_turn() -> None:
         _offline_turn_inference_pending=True,
         _pending_offline_games=None,
         _reference_move_tracker=tracker,
-        _automatic_start_occupancy_detector=automatic_start_detector,
         _board_quarter_turns=0,
         _occupancy_status=MagicMock(),
         _last_runtime_tracker_state="watching",
@@ -2808,7 +3253,6 @@ def test_first_accepted_black_move_determines_offline_turn() -> None:
     assert window._pending_offline_games is None
     assert window._legal_game.status.turn == "white"
     assert synchronizer.position[(2, 0)] == "p"
-    automatic_start_detector.reset_observations.assert_called_once_with()
     window._persist_game_state.assert_called_once_with()
     window._project_offline_accepted_move.assert_called_once_with(move)
 

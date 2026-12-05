@@ -1,9 +1,9 @@
 # Neural Vision Data and Recognition Specification
 
-**Version:** 0.23
+**Version:** 0.24
 **Status:** Data collection, review, DirectML training, authoritative Occupancy
-AI, and non-authoritative Piece Colour AI diagnostics are implemented and
-automated-test validated. Neural piece colour remains in shadow validation.
+AI, and authoritative Piece Colour AI diagnostics, gameplay verification, and
+reconciliation are implemented and automated-test validated.
 **Platform:** Python on Windows
 
 ## 1. Purpose
@@ -107,15 +107,39 @@ in yellow.
 
 ### 5.2 Capture
 
-Starting piece recording may use any physical position and
-automatically enters Board setup / diagnostic mode. The previous application
-mode is not restored automatically because arbitrary diagnostic relocations no
-longer constitute a valid continuation of an Offline or Lichess game. The
-first distinct stable Occupancy AI snapshot, and each later stable changed
-snapshot, captures all 64 squares as unreviewed proposals. Stopping and
-restarting establishes a new dataset session and proposal baseline. The
-recording workflow does not require the retained logical piece map and does not
-store move-derived labels.
+Starting piece recording preserves the active game mode and requires the
+retained logical position and reference-move tracker used by normal gameplay.
+It disables the conflicting Occupancy AI live test, because that diagnostic
+pauses alignment monitoring and reference-move tracking. After a clean
+black-board frame is available, recording measures visible light/dark square
+brightness to verify the supported 0°/180° parity and asks whether White is at
+the bottom (0°) or top (180°). Square colours come from that measured physical
+parity and never from piece placement. Cancelling the orientation choice,
+insufficient square contrast, or a detected 90°/270° parity leaves recording
+off with an explicit status. The selected orientation is persisted and the
+move-reference frame is rebuilt before collection starts.
+
+Recording starts without saving the current position. Each later accepted
+ordinary relocation saves only its vacated source and occupied destination as
+move-derived weak labels.
+
+An independent **Interesting piece candidates** collection target bootstraps
+boards for which accepted-move detection is unreliable. It never submits an
+initial batch and never depends on move acceptance. The board-edge hand gate
+arms the collector on confirmed hand entry. One second after confirmed
+departure, using a fresh clean black-board frame, the collector reevaluates all
+64 squares and retains at most eight.
+
+Candidate priority combines three normalized signals: visual change since the
+previous hand cycle, uncertainty from Occupancy AI and Piece Colour AI, and
+visual novelty relative to candidates already retained in the current
+collection session. Near-identical candidates are suppressed. The current
+frame becomes the comparison baseline even when no candidate is retained.
+Candidate inference probabilities and ranking components are provenance only:
+the stored occupancy and piece-colour labels are `unknown`, unreviewed, and
+excluded from training until a reviewer supplies the labels. Candidate
+collection uses the same verified square-colour parity and manual 0°/180°
+orientation workflow as accepted-move collection.
 
 Normal configured board illumination remains present during capture. Temporary
 move-confirmation marks and calibration patterns are not training inputs.
@@ -163,6 +187,11 @@ collection session. The exported ONNX metadata records all three partitions,
 the validation-selected threshold, class counts, metrics, dataset identity,
 training device, seed, and model digest.
 
+Session splitting is deterministic and bounded as the number of collection
+sessions grows. It uses a capped beam of aggregate sample/class counts rather
+than enumerating every session subset. Adding collection sessions must not
+cause exponential startup time.
+
 Occupancy training shall keep the complete forward and backward loss
 calculation on DirectML. It uses the numerically stable, positive-class-weighted
 binary cross-entropy identity
@@ -170,6 +199,14 @@ binary cross-entropy identity
 over the batch. It shall not use `BCEWithLogitsLoss`, whose
 `log_sigmoid_forward` operation falls back to the CPU on the pinned DirectML
 backend.
+
+The occupancy trainer validates, decodes, and prepares each selected crop once
+before training, reports loading progress, and retains the prepared CPU tensors
+in memory for reuse across all epochs. Epochs must not reopen SQLite or
+reread, rehash, and decode image assets. Random flips and brightness
+augmentation remain per-epoch operations on the cached tensors. Occupancy
+training uses the same DirectML-safe Adam-equivalent update as Piece Colour AI
+rather than PyTorch Adam's unsupported `lerp` operation.
 
 **Occupancy AI live test** is a non-authoritative, checkable Diagnostics
 action that works with every accepted piece position; it has no starting-
@@ -190,6 +227,13 @@ If the camera frame is stale, the test stops visibly. Otherwise it runs all 64
 physical-square crops as one inference batch and displays the results as a
 persistent overlay until the next confirmed hand entry.
 
+The same Piece Colour AI artifact is the sole runtime White/Black classifier
+for gameplay move verification and physical reconciliation. Runtime colour
+inference uses the same normalized two-square crops as the diagnostic. Stable
+Occupancy AI determines which squares are empty; Piece Colour AI runs as one
+batch only for occupied squares whose colour is needed. The legacy
+reference-feature colour classifier is not a fallback.
+
 The overlay is based only on the Occupancy AI prediction and never uses the
 deterministic occupancy detector or accepted logical piece map as a reference.
 Every probability is shown as a rounded 0–100 integer. A square classified as
@@ -199,22 +243,32 @@ reports the predicted occupied count and active threshold. Because the live
 test has no authoritative reference, it does not assess correctness and does
 not collect hard examples automatically.
 
-While a result remains displayed, **Correct Occupancy AI squares...** accepts
-one or more case-insensitive algebraic square names separated by whitespace or
-commas, for example `c4 f6, h2`. Each distinct valid square saves the crop from
-the exact projection-free frame used for the displayed inference, not a newer
-camera frame. The user correction is the inverse of the displayed binary
-prediction and is stored immediately as a reviewed `occupied` or `empty`
-training observation. Its metadata records the UI and physical square,
-original prediction, probability, threshold, model digest, orientation,
-geometry, and `user-correction` provenance. Invalid input, a missing displayed
-result, or a persistence failure saves nothing and reports the error visibly.
+While a live-test result remains displayed, or while a stable authoritative
+occupancy result remains current during Board setup, Offline, or Lichess
+gameplay, **Correct Occupancy AI squares...** accepts one or more
+case-insensitive algebraic square names separated by whitespace or commas, for
+example `c4 f6, h2`. Each distinct valid square saves the crop from the exact
+projection-free frame used for that inference, not a newer camera frame. For a
+stabilized gameplay result, the stored original prediction is the stabilized
+multi-observation label while the probability remains the value from the saved
+frame.
 
-Generation guards discard delayed captures after the action is disabled,
-restarted, or interrupted by renewed hand entry. Hand entry and test shutdown
-also invalidate the retained correction frame and disable the correction
-action. The entry blackout and post-departure clean capture prevent the model
-from observing projected results or a present hand.
+The user correction is the inverse of that binary prediction and is stored as
+an unreviewed correction candidate with a proposed `occupied` or `empty` label.
+It remains excluded from training until confirmed in Vision Data. Its metadata
+records the UI and physical square, original prediction, probability,
+threshold, model digest, orientation, geometry, and `user-correction`
+provenance. Reporting a correction supplies training evidence only; it does not
+override the current occupancy result or mutate game state. Invalid input, a
+missing current result, or a persistence failure saves nothing and reports the
+error visibly.
+
+Generation guards discard delayed live-test captures after the action is
+disabled, restarted, or interrupted by renewed hand entry. Hand entry, an
+unsafe gameplay observation state, and live-test shutdown invalidate the
+retained correction frame and disable the correction action. The entry blackout
+and post-departure clean capture prevent the model from observing projected
+results or a present hand.
 
 ### 5.5 Authoritative AI occupancy
 
@@ -234,6 +288,20 @@ change authoritative game state. Stable physical predictions are transformed
 once into UI orientation and supply the normal occupancy dots and every
 existing occupancy consumer.
 
+After gameplay initialization, reference-image tracking is the continuous move
+trigger and does not wait for a 64-square AI observation. Full-board Occupancy
+AI runs on demand after accepted moves to refresh correction evidence, and
+when newly pending castling or ambiguous multi-square evidence needs
+authoritative occupancy. Initialization, reset verification, reconciliation,
+restoration, and diagnostic mode continue to run full-board observations
+directly.
+
+Automatic starting-position reset additionally requests one three-observation
+full-board cycle after ten consecutive unchanged gameplay ticks when the
+logical Offline game is not already at its initial state. A non-starting result
+returns to reference-first tracking for another ten ticks; it does not enable
+continuous inference.
+
 The first stable snapshot establishes the current occupancy baseline. After
 that, the board-edge hand gate suppresses occupancy inference while a hand is
 present; confirmed departure resets transient AI observations and starts a new
@@ -241,12 +309,23 @@ stabilization window. A stable ordinary diagnostic relocation has exactly one
 occupied-to-empty square and one empty-to-occupied square. Other deltas remain
 ambiguous and do not mutate piece identities.
 
-While Piece detection recording is active, each distinct stable AI snapshot
-stores all 64 projection-free crops with the AI threshold result as an
-**unreviewed proposal**. Proposal metadata records probability, threshold,
-model digest, orientation, frame geometry, and physical/UI square. Proposals
-are excluded from training until a user accepts or corrects them; the model
-never trains automatically from its own unchecked output.
+Piece detection recording retains the original move-driven workflow. Starting
+recording does not save the initial position and does not change the active
+game mode. It disables Occupancy AI live test when necessary so the normal
+reference-move tracker can observe relocations. It then verifies visible
+square-colour parity, obtains the manual 0°/180° White-side choice, and rebuilds
+the move reference. After an accepted ordinary relocation from a known
+logical position, it stores only the vacated source crop as `empty` and the
+occupied destination crop with the moved piece's logical colour and type.
+Square colour is derived from the verified physical parity. The accepted
+post-move black-board frame and current orientation provide the images.
+
+Submission-based Lichess moves retain their pre-submission frame until server
+acceptance; rejection discards that pending capture. Captures, castling,
+promotion, compound changes, and ambiguous deltas do not satisfy the original
+one-source/one-destination recording contract and save no piece samples.
+Continuous AI occupancy inference and threshold flicker never submit training
+data. Move-derived samples remain weak labels requiring review before training.
 
 The current proof-of-concept artifact was trained on DirectML with 490
 training, 166 validation, and 164 final-test observations from disjoint
@@ -280,16 +359,18 @@ missing or invalid, enabling the live test fails visibly rather than silently
 using the reference-based classifier.
 
 **Correct Piece Colour AI squares...** accepts explicit White and Black square
-lists. Each correction stores the retained crop as a reviewed occupied sample
-with reviewer-provided `piece_colour`, original colour probability and
+lists. Each correction stores the retained crop as an unreviewed occupied
+candidate with the proposed `piece_colour`, original colour probability and
 prediction, model threshold and digest, physical/UI square, orientation, and
-geometry. A square cannot be submitted as both colours. Corrections are
-invalidated with the retained live result on hand entry or shutdown.
+geometry. It remains excluded from training until confirmed in Vision Data. A
+square cannot be submitted as both colours. Corrections are invalidated with
+the retained live result on hand entry or shutdown.
 
-The existing reference-based piece-colour classifier remains authoritative
-for gameplay and reconciliation during shadow validation. The neural colour
-model shall not replace it until held-out metrics and live reviewed
-corrections demonstrate adequate accuracy and coverage.
+Piece Colour AI is authoritative for gameplay and reconciliation. Occupancy AI
+supplies empty/occupied state before colour inference, and the deterministic
+reference-feature classifier has been removed. Missing, invalid, or uncertain
+neural colour evidence must remain visible as an error or uncertain result; it
+must not select a deterministic fallback.
 
 The initial validated artifact was trained for 40 epochs from 494 reviewed
 occupied crops grouped by 14 capture sessions per colour. Its validation split
@@ -297,6 +378,14 @@ achieved 97.96% balanced accuracy at 100% coverage; its independent test split
 achieved 100% balanced accuracy and coverage. Training uses a DirectML-safe
 Adam-equivalent update expressed with multiplication, addition, square root,
 and division rather than PyTorch Adam's unsupported `lerp` operation.
+
+Runtime migration is complete. The neural helper rotates UI squares into
+physical camera coordinates, batches only Occupancy AI-confirmed occupied
+squares, and returns `empty` from occupancy rather than colour inference. Its
+orientation, batching, missing-occupancy, gameplay, matcher, and reconciliation
+contracts are automated-test validated; the repository quality gate passes
+with 730 tests. Live camera performance and accuracy remain subject to the
+hardware-validation limitation in section 10.
 
 ### 5.7 In-app occupancy retraining
 
@@ -307,6 +396,12 @@ responsive. A modeless progress window retains the complete combined trainer
 output and reports start, successful completion, process errors, and nonzero
 exit status explicitly.
 
+Output begins before dataset loading and reports the eligible sample and
+session split counts, prepared-sample progress, DirectML initialization, each
+epoch with elapsed time and loss, validation, final test evaluation, and
+export. Output is flushed immediately so the progress window never appears
+blank while work is active.
+
 Retraining is rejected while vision collection, the Occupancy AI live test, or
 another retraining process is active. Only reviewed `empty` and `occupied`
 piece samples are consumed; unreviewed hard examples remain excluded. The
@@ -315,6 +410,40 @@ export, so a failed or cancelled run cannot replace the last valid ONNX model
 and metadata. A successfully exported model is loaded the next time the live
 test is enabled; the application need not restart. Closing the application
 cancels an active trainer process without treating it as successful.
+
+### 5.8 In-app Hand AI retraining
+
+**Diagnostics > Retrain Hand AI...** starts the repository hand trainer with
+the application's current Python interpreter and repository root. It uses a
+separate modeless progress window with the same immediate loading, split,
+batch, epoch, validation, and export output contract as occupancy retraining.
+Hand retraining is rejected during vision collection, Hand AI percentage
+testing, Occupancy AI live testing, or any other active model trainer.
+
+Only reviewed `clear` and `crossing` hand samples are eligible. Session
+splitting is deterministic and bounded; each selected current image and mask
+is validated, decoded, and compactly prepared once for reuse across all
+epochs. Training keeps forward, backward, weighted binary cross-entropy, and a
+DirectML-safe Adam-equivalent update on DirectML. Export uses atomic temporary
+files, so failure or cancellation preserves the current Hand AI model.
+Successful output is loaded the next time Hand AI percentage testing is
+enabled. Closing the application cancels active hand retraining.
+
+### 5.9 In-app Piece Colour AI retraining
+
+**Diagnostics > Retrain Piece Colour AI...** starts the repository piece-colour
+trainer with the application's current Python interpreter and repository root.
+Training runs in a separate process and reports its combined output in a
+modeless progress window. Only reviewed occupied samples whose piece colour is
+labelled White or Black are eligible, and dataset splitting remains grouped by
+recording session.
+
+Piece Colour retraining is rejected during vision collection, Hand AI
+percentage testing, Occupancy AI live testing, or any other active model
+trainer. A nonzero exit, process error, cancellation, or application shutdown
+is reported explicitly and preserves the previous model. The trainer validates
+and atomically replaces the ONNX model and metadata only after a complete
+successful run. The new artifact is loaded when Piece Colour AI is next needed.
 
 ## 6. Hand-Detection Examples
 
@@ -396,7 +525,8 @@ visibly and reset to validated defaults.
 
 The user can:
 
-- collect Hand detection, Piece detection, or both;
+- collect Hand detection, accepted-move Piece detection, Interesting piece
+  candidates, or both accepted-move and Hand detection;
 - set one quota;
 - start or stop recording with one toggle button;
 - select the Hand detection or Piece detection dataset;
@@ -413,6 +543,10 @@ The user can:
 Hand review shows only **Current observation** and **Current obstruction**.
 There is no second image panel or secondary validity control. Piece review also
 shows piece colour, piece type, square colour, and location corrections.
+For piece observations, **B** commits occupied + Black and **W** commits
+occupied + White. Either shortcut marks the observation reviewed and advances
+to the next displayed observation. Numbered occupancy shortcuts retain their
+normal advancing behavior.
 
 The dataset, date, and label-state filters appear next to each other without a
 separate "Label:" caption. The single toggle says **Start recording** while inactive and changes to a
@@ -505,13 +639,23 @@ Missing, invalid, or incompatible model artifacts prevent activation and report
 the exact error. The mode never blocks move detection, changes the deterministic
 hand gate, or changes gameplay state.
 
-When ordinary hand recording is active at the same time, each timed training
-sample records the model probability. Samples whose probability lies in the
-metadata-defined uncertainty interval around the active diagnostic threshold are marked
-`edge_case_candidate`. This provides a reviewable stream of hands just above,
-barely crossing, or visually ambiguous at the board edge without inventing
-labels. The **Edge cases** filter isolates these observations; the reviewer
-remains responsible for assigning `clear` or `crossing`.
+When ordinary hand recording is active at the same time, the first timed
+training sample is retained. Later timed observations are compared with the
+most recently retained normalized edge ring after compensating for its median
+brightness shift. An observation is retained only when its mean absolute
+grayscale difference exceeds 2.5 levels and more than 1.5% of jointly valid
+pixels differ by over 12 levels. This suppresses repeated camera-noise variants
+of an unchanged clear board while preserving meaningful local changes.
+Deterministic hand-gate transitions remain independently state-deduplicated and
+are not rejected by this visual-change check.
+
+Each retained timed training sample records the model probability. Samples
+whose probability lies in the metadata-defined uncertainty interval around the
+active diagnostic threshold are marked `edge_case_candidate`. This provides a
+reviewable stream of hands just above, barely crossing, or visually ambiguous
+at the board edge without inventing labels. The **Edge cases** filter isolates
+these observations; the reviewer remains responsible for assigning `clear` or
+`crossing`.
 
 #### Validated proof-of-concept artifact
 
@@ -612,8 +756,9 @@ The data foundation is accepted when:
 9. One coloured recording toggle reflects the active collection state without
    a duplicate status label.
 10. Number shortcuts save semantic labels and advance without wrapping.
-11. Hand recording stores an initial image and continues at one image per
-    second even when the deterministic gate produces no transitions.
+11. Hand recording stores an initial image and checks at one-second intervals
+    even when the deterministic gate produces no transitions, but stores a
+    later timed image only after a significant normalized edge-ring change.
 
 A hand model may become a candidate for guarded runtime assistance only after:
 

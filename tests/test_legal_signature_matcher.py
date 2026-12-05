@@ -16,7 +16,7 @@ from src.chess_camera.legal_signature_matcher import (
     match_pending_en_passant,
     prefilter_complete_signatures,
 )
-from src.chess_camera.piece_color_classifier import PieceColorClassification
+from src.chess_camera.piece_colour_ai import PieceColorClassification
 
 
 def _scores(*changes: tuple[tuple[int, int], float]) -> np.ndarray:

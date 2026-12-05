@@ -116,21 +116,25 @@ See [Neural vision data and recognition](./neural-vision-data-and-recognition-sp
 
 ### 2.3 Game
 
-- **Mode** contains mutually exclusive **Board setup / diagnostic** and
-  **Offline legal game** actions. Offline legal game is the normal mode for
-  playing chess. Board setup / diagnostic is reserved for arbitrary position
-  setup, camera diagnosis, and recovery when no legal history is active; it
-  shall not be presented as an equivalent gameplay mode.
-  Entering Board setup / diagnostic immediately removes any projected Offline
-  or Lichess edge clocks.
-- **Lichess** contains an **Active game** submenu populated from the current
-  ongoing games, a connection command, and an **Open selected game in browser**
-  command for retrying or reopening the independent browser window.
+- The menu shall be flat and contain no submenus.
+- **Offline legal game** is the normal local-play action.
+- **Connect / Disconnect** and **Open selected game in browser** expose the
+  Lichess commands directly.
+- Each ongoing Lichess game shall appear as a direct checkable action after the
+  static Lichess commands. A disabled placeholder shall be shown when no game
+  is available.
+
+**Board setup / diagnostic** shall be a checkable action in **Diagnostics**,
+mutually exclusive with **Offline legal game** even though the actions are in
+different menus. It is reserved for arbitrary position setup, camera diagnosis,
+and recovery when no legal history is active; it shall not be presented as an
+equivalent gameplay mode. Entering it immediately removes any projected
+Offline or Lichess edge clocks.
 
 The interaction pane shall provide a visible **Start new Lichess game** button
 for the existing computer-game setup, in both offline and Lichess modes. The
 player uses the separate browser for ongoing-game controls. The connection
-command remains in the Game > Lichess menu, and the application's
+command remains in the Game menu, and the application's
 synchronization and connection status remain in the interaction pane.
 
 The new-game button shall be available while no Lichess game is loaded and
@@ -412,9 +416,10 @@ interaction rows.
 
 - Invalid or unavailable settings selections shall preserve the persisted
   device identity and shall not select a substitute.
-- A successfully activated game mode shall persist across normal restart.
-  Startup shall not silently replace a persisted Offline legal game choice
-  with Board setup / diagnostic.
+- Normal startup shall select Offline legal game unless an active Lichess game
+  or pending Offline recovery requires another state. Board setup / diagnostic
+  is temporary and shall not persist as the next-launch mode. The last valid
+  Offline FEN and clock state remain persisted while diagnostic mode is active.
 - If the saved offline legal position and restored accepted physical position
   differ, startup or an attempt to activate Offline legal game shall first
   verify the live physical occupancy automatically. If it is the standard
@@ -444,17 +449,19 @@ interaction rows.
 3. The active rules mode and active Lichess game are represented by checked
    menu actions.
 4. File > Settings supports Apply, OK, and Cancel semantics for device and
-   diagnostic settings; live game mode remains exclusively under Game > Mode.
+   diagnostic settings; Offline play is selected in Game and temporary Board
+   setup is selected in Diagnostics.
 5. No operational button grid or device/rules selector remains in the main
    interaction panel.
 6. Existing camera, projector, calibration, game, reconciliation, and Lichess
    behavior remains unchanged.
 7. Text in the lower-left interaction panel is rendered at no less than
    12 points.
-8. Camera, projector, game mode, diagnostic snapshots, and exact Lichess game
-   selection persist; unavailable identities are retained without substitution.
-   The promotion mode also persists and offers **Auto-queen** and
-   **Select promoted piece**, with Auto-queen as the default.
+8. Camera, projector, the last Offline game, diagnostic snapshots, and exact
+   Lichess game selection persist; unavailable identities are retained without
+   substitution. Temporary Board setup mode does not persist. The promotion
+   mode also persists and offers **Auto-queen** and **Select promoted piece**,
+   with Auto-queen as the default.
 9. Connection and in-progress hardware operation state does not persist.
 10. Remembered unavailable camera and projector identities remain visible and
     selected in the Devices tab.
@@ -469,13 +476,17 @@ interaction rows.
 14. Disabling automatic starting-position reset restores the Camera-menu reset
     action and bypasses the automatic verification attempt. The recovery
     dialog opens only after explicit Offline-mode selection.
+15. Game has no submenus; active Lichess games are direct actions, and Board
+    setup / diagnostic appears in Diagnostics.
 
 ## 7. Validation Status
 
-The implemented menu bar exposes File, Camera, Game, Projector, and
-Calibration menus. The complete automated suite contains 451 passing tests,
-including the direct placement and ordering of both projector test-pattern
-actions, transactional selector-copy behavior, existing UI
+The implemented menu bar exposes File, Camera, Game, Projector, Calibration,
+and Diagnostics menus. Game is flat, active Lichess games are direct actions,
+Board setup is under Diagnostics, and normal startup restores Offline play
+rather than temporary diagnostic mode. The complete automated suite contains
+723 passing tests, including the direct placement and ordering of both
+projector test-pattern actions, transactional selector-copy behavior, existing UI
 state transitions, reconciliation controls, and the readable interaction-font
 minimum. Token-status coverage confirms configured and missing environment
 states without exposing credential values. Device-selection coverage confirms

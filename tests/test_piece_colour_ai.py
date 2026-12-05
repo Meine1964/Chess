@@ -8,6 +8,7 @@ from src.chess_camera.piece_colour_ai import (
     PieceColourAiModel,
     PieceColourMetrics,
     choose_piece_colour_session_splits,
+    classify_piece_colours,
     piece_colour_metrics,
     select_piece_colour_threshold,
 )
@@ -92,3 +93,83 @@ def test_piece_colour_runtime_validates_and_classifies(
     assert model.classify(probabilities[2]) == "white"
     with pytest.raises(ValueError, match="between 0 and 1"):
         model.classify(1.1)
+
+
+@pytest.mark.parametrize(
+    ("quarter_turns", "physical_square"),
+    (
+        (0, (2, 3)),
+        (1, (3, 5)),
+        (2, (5, 4)),
+        (3, (4, 2)),
+    ),
+)
+def test_piece_colour_classification_rotates_and_batches_occupied_squares(
+    quarter_turns,
+    physical_square,
+    monkeypatch,
+) -> None:
+    requested_squares = []
+
+    class View:
+        def square(self, row, column):
+            requested_squares.append((row, column))
+            return (
+                np.zeros((16, 16, 3), np.uint8),
+                np.full((16, 16), 255, np.uint8),
+            )
+
+    class Model:
+        def predict_batch(self, samples):
+            assert len(samples) == 1
+            return [0.9]
+
+        def classify(self, probability):
+            assert probability == 0.9
+            return "white"
+
+    monkeypatch.setattr(
+        "src.chess_camera.piece_colour_ai.normalize_view",
+        lambda frame, camera_grid: View(),
+    )
+
+    classifications = classify_piece_colours(
+        Model(),
+        np.zeros((8, 8, 3), np.uint8),
+        np.zeros((9, 9, 2), np.float32),
+        quarter_turns,
+        frozenset({(2, 3)}),
+    )
+
+    assert requested_squares == [physical_square]
+    assert classifications[(2, 3)].label == "white"
+    assert classifications[(0, 0)].label == "empty"
+
+
+def test_piece_colour_classification_requires_stable_occupancy(
+    monkeypatch,
+) -> None:
+    class Model:
+        def predict_batch(self, samples):
+            pytest.fail("inference should not run")
+
+        def classify(self, probability):
+            pytest.fail("classification should not run")
+
+    monkeypatch.setattr(
+        "src.chess_camera.piece_colour_ai.normalize_view",
+        lambda frame, camera_grid: pytest.fail("view should not be built"),
+    )
+
+    classifications = classify_piece_colours(
+        Model(),
+        np.zeros((8, 8, 3), np.uint8),
+        np.zeros((9, 9, 2), np.float32),
+        0,
+        None,
+    )
+
+    assert {
+        classification.label
+        for classification in classifications.values()
+    } == {"uncertain"}

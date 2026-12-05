@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -5,12 +6,17 @@ import cv2
 import numpy as np
 import pytest
 
+from src.chess_camera.board_detector import ImageArray
 from src.chess_camera.chess_position import (
     PiecePositionSynchronizer,
     starting_occupied_squares,
 )
 from src.chess_camera.legal_game import LegalGame, LegalMoveSignature
 from src.chess_camera.lichess_game_controller import LichessGameController
+from src.chess_camera.piece_colour_ai import (
+    PieceColourAiLabel,
+    PieceColorClassification,
+)
 from src.chess_camera.reference_move_tracker import (
     ReferenceMoveTracker,
     ReferenceTrackerUpdate,
@@ -18,7 +24,7 @@ from src.chess_camera.reference_move_tracker import (
     _matches_signature_result_state,
     square_change_scores,
 )
-from src.chess_camera.piece_color_classifier import PieceColorClassification
+from src.chess_camera.vision_data import Mask
 
 
 def _camera_grid(size: int = 800) -> np.ndarray:
@@ -66,6 +72,51 @@ def _draw_piece(
     )
 
 
+class _SyntheticPieceColourModel:
+    def predict_batch(
+        self,
+        samples: Sequence[tuple[ImageArray, Mask]],
+    ) -> list[float]:
+        return [
+            1.0 if float(np.mean(image[90:110, 90:110])) > 150 else 0.0
+            for image, _valid in samples
+        ]
+
+    def classify(self, probability: float) -> PieceColourAiLabel:
+        return "white" if probability > 0.5 else "black"
+
+
+@pytest.fixture(autouse=True)
+def _use_synthetic_piece_colour_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "src.chess_camera.reference_move_tracker.PieceColourAiModel",
+        _SyntheticPieceColourModel,
+    )
+
+
+def _synthetic_occupied_squares(
+    frame: np.ndarray,
+) -> frozenset[tuple[int, int]]:
+    empty = _empty_board()
+    return frozenset(
+        (row, column)
+        for row in range(8)
+        for column in range(8)
+        if float(np.mean(np.abs(
+            frame[
+                row * 100 : (row + 1) * 100,
+                column * 100 : (column + 1) * 100,
+            ].astype(np.int16)
+            - empty[
+                row * 100 : (row + 1) * 100,
+                column * 100 : (column + 1) * 100,
+            ].astype(np.int16)
+        ))) > 1.0
+    )
+
+
 def _accepted_update(
     tracker: ReferenceMoveTracker,
     image: np.ndarray,
@@ -78,6 +129,7 @@ def _accepted_update(
     settled_occupied_squares: frozenset[tuple[int, int]] | None = None,
 ) -> object:
     update = None
+    observed_occupied_squares = settled_occupied_squares
     for _index in range(5):
         update = tracker.observe(
             image,
@@ -88,8 +140,16 @@ def _accepted_update(
             required_signature=required_signature,
             compound_signatures=compound_signatures,
             allow_destination_inference=allow_destination_inference,
-            settled_occupied_squares=settled_occupied_squares,
+            settled_occupied_squares=observed_occupied_squares,
         )
+        if (
+            observed_occupied_squares is None
+            and (
+                update.state == "ambiguous"
+                or update.state.startswith("pending-")
+            )
+        ):
+            observed_occupied_squares = _synthetic_occupied_squares(image)
         if update.state in (
             "accepted",
             "compound-accepted",
@@ -631,6 +691,192 @@ def test_legal_signature_tracker_accepts_ordinary_capture(
     assert signature.kind == "capture"
 
 
+@pytest.mark.parametrize(
+    ("piece_colour", "accepted"),
+    (("white", True), ("black", False), ("uncertain", False)),
+)
+def test_rook_capture_uses_piece_colour_ai_at_occupied_destination(
+    piece_colour: PieceColourAiLabel,
+    accepted: bool,
+) -> None:
+    class Model:
+        def predict_batch(
+            self,
+            samples: Sequence[tuple[ImageArray, Mask]],
+        ) -> list[float]:
+            return [0.9] * len(samples)
+
+        def classify(self, probability: float) -> PieceColourAiLabel:
+            return piece_colour
+
+    game = LegalGame("4k3/8/8/8/1p6/8/8/1R2K3 w - - 0 1")
+    source = (7, 1)
+    destination = (4, 1)
+    reference = _empty_board()
+    for square, piece in game.position.items():
+        _draw_piece(
+            reference,
+            square,
+            (255, 255, 255) if piece.isupper() else (20, 20, 20),
+        )
+    moved = reference.copy()
+    empty = _empty_board()
+    for square in (source, destination):
+        row, column = square
+        moved[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ] = empty[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ]
+    _draw_piece(moved, destination, (255, 255, 255))
+    tracker = ReferenceMoveTracker(piece_colour_model=Model())
+    tracker.set_reference(reference, _camera_grid(), 0)
+    occupied = frozenset(game.position) - {source}
+
+    update = _accepted_update(
+        tracker,
+        moved,
+        game.position,
+        game.legal_move_signatures,
+        settled_occupied_squares=occupied,
+    )
+
+    assert (update.state == "accepted") is accepted
+    if accepted:
+        assert update.move == (source, destination)
+
+
+def test_exact_ordinary_signature_skips_piece_color_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    game = LegalGame()
+    source = (6, 3)
+    destination = (4, 3)
+    reference = _empty_board()
+    for square, piece in game.position.items():
+        _draw_piece(
+            reference,
+            square,
+            (225, 225, 225) if piece.isupper() else (20, 20, 20),
+        )
+    moved = reference.copy()
+    empty = _empty_board()
+    for square in (source, destination):
+        row, column = square
+        moved[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ] = empty[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ]
+    _draw_piece(moved, destination, (225, 225, 225))
+    tracker = ReferenceMoveTracker()
+    tracker.set_reference(reference, _camera_grid(), 0)
+    monkeypatch.setattr(
+        tracker,
+        "classify_piece_colors",
+        lambda *_args, **_kwargs: pytest.fail(
+            "Exact ordinary geometry must not classify piece colors."
+        ),
+    )
+
+    update = _accepted_update(
+        tracker,
+        moved,
+        game.position,
+        game.physical_move_signatures,
+    )
+    assert update.state == "accepted"
+    assert update.move == (source, destination)
+
+
+def test_occupancy_overrides_only_destination_footprint_ratio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    game = LegalGame()
+    source = (6, 3)
+    destination = (4, 3)
+    reference = _empty_board()
+    for square, piece in game.position.items():
+        _draw_piece(
+            reference,
+            square,
+            (225, 225, 225) if piece.isupper() else (20, 20, 20),
+        )
+    moved = reference.copy()
+    empty = _empty_board()
+    for square in (source, destination):
+        row, column = square
+        moved[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ] = empty[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ]
+    _draw_piece(moved, destination, (225, 225, 225))
+    occupied_after = frozenset(
+        set(game.position) - {source} | {destination}
+    )
+
+    def footprint_check(
+        *_args: object,
+        allow_large_destination_ratio: bool = False,
+        **_kwargs: object,
+    ) -> bool:
+        return allow_large_destination_ratio
+
+    monkeypatch.setattr(
+        "src.chess_camera.reference_move_tracker."
+        "_has_released_piece_footprint",
+        footprint_check,
+    )
+    tracker = ReferenceMoveTracker()
+    tracker.set_reference(reference, _camera_grid(), 0)
+
+    accepted = _accepted_update(
+        tracker,
+        moved,
+        game.position,
+        game.physical_move_signatures,
+        settled_occupied_squares=occupied_after,
+    )
+
+    assert accepted.state == "accepted"
+    assert accepted.move == (source, destination)
+    assert accepted.decision_details is not None
+    assert (
+        accepted.decision_details["footprint_verification"]
+        == "occupancy"
+    )
+
+    tracker = ReferenceMoveTracker()
+    tracker.set_reference(reference, _camera_grid(), 0)
+    missing_destination_updates = [
+        tracker.observe(
+            moved,
+            _camera_grid(),
+            0,
+            game.position,
+            game.physical_move_signatures,
+            settled_occupied_squares=occupied_after - {destination},
+        )
+        for _index in range(5)
+    ]
+
+    assert any(
+        update.state == "waiting-for-clear"
+        for update in missing_destination_updates
+    )
+    assert all(
+        update.state != "accepted"
+        for update in missing_destination_updates
+    )
+
+
 def test_offline_destination_inference_accepts_low_contrast_pawn_move() -> None:
     game = LegalGame()
     low_contrast_white = (200, 220, 235)
@@ -849,7 +1095,7 @@ def test_stable_occupancy_completes_castling_with_uncertain_rook_source(
     }
     monkeypatch.setattr(
         tracker,
-        "_classify_piece_colors",
+        "classify_piece_colors",
         lambda *_args, **_kwargs: colors,
     )
 
@@ -895,50 +1141,34 @@ def test_complete_castling_without_rights_rejects_king_move() -> None:
     assert rejected.move == ((7, 4), (7, 2))
 
 
-def test_piece_color_reference_is_cached_until_reference_changes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import src.chess_camera.reference_move_tracker as tracker_module
-
+def test_piece_colour_ai_classifies_only_occupied_squares() -> None:
     reference = _empty_board()
-    position = {(7, 4): "K", (0, 4): "k"}
-    for square, piece in position.items():
-        _draw_piece(
-            reference,
-            square,
-            (225, 225, 225) if piece.isupper() else (20, 20, 20),
-        )
-    original_build = tracker_module.build_piece_color_reference
-    build_count = 0
+    predicted_batch_sizes: list[int] = []
 
-    def counted_build(
-        image: np.ndarray,
-        model_position: dict[tuple[int, int], str],
-    ):
-        nonlocal build_count
-        build_count += 1
-        return original_build(image, model_position)
+    class Model:
+        def predict_batch(
+            self,
+            samples: Sequence[tuple[ImageArray, Mask]],
+        ) -> list[float]:
+            predicted_batch_sizes.append(len(samples))
+            return [0.99, 0.01]
 
-    monkeypatch.setattr(
-        tracker_module,
-        "build_piece_color_reference",
-        counted_build,
+        def classify(self, probability: float) -> PieceColourAiLabel:
+            return "white" if probability > 0.5 else "black"
+
+    tracker = ReferenceMoveTracker(piece_colour_model=Model())
+
+    colors = tracker.classify_piece_colors(
+        reference,
+        _camera_grid(),
+        0,
+        frozenset({(0, 0), (7, 7)}),
     )
-    tracker = ReferenceMoveTracker()
-    tracker.set_reference(reference, _camera_grid(), 0)
 
-    tracker.observe(reference, _camera_grid(), 0, position)
-    watching = tracker.observe(reference, _camera_grid(), 0, position)
-    assert watching.state == "watching"
-    assert build_count == 1
-
-    tracker._classify_piece_colors(reference, position)
-    tracker._classify_piece_colors(reference, dict(position))
-    assert build_count == 1
-
-    tracker.note_camera_grid_remap()
-    tracker._classify_piece_colors(reference, position)
-    assert build_count == 2
+    assert predicted_batch_sizes == [2]
+    assert colors[(0, 0)].label == "white"
+    assert colors[(7, 7)].label == "black"
+    assert colors[(4, 4)].label == "empty"
 
 
 def test_captured_pawn_first_en_passant_waits_for_attacker() -> None:
@@ -1124,6 +1354,7 @@ def test_legal_capture_waits_for_motion_to_settle() -> None:
             0,
             game.position,
             game.physical_move_signatures,
+            settled_occupied_squares=_synthetic_occupied_squares(captured),
         )
         for _index in range(5)
     ]

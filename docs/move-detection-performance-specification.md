@@ -242,3 +242,110 @@ board-edge hand gate refinement): the user judged Offline move registration
 acceptably fast; the recorded move latency was 0.48 s, with a 109.5 ms mean
 tick period and a 29.2 ms mean tick. Only one latency sample was retained, so
 a multi-move average remains to be recorded.
+
+## 7. Stage 4: Reference-First Gameplay
+
+Continuous 64-square Occupancy AI inference shall not precede every
+reference-tracker observation after the physical position and accepted
+reference are initialized. In normal Offline and Lichess gameplay, after the
+board-edge hand gate is clear, the reference tracker shall receive the current
+frame directly. Ordinary move acceptance, activity, settling, and unchanged
+board observations therefore avoid Occupancy AI inference.
+
+Full-board Occupancy AI remains authoritative and shall still run:
+
+- During initialization, automatic starting-position detection, reset
+  verification, reconciliation, saved-game restoration, and diagnostic mode.
+- After an accepted move, once projection/blackout handling permits, to refresh
+  the stabilized gameplay occupancy and correction-report evidence.
+- Once when the tracker newly enters `pending-castling` or `ambiguous`, so
+  authoritative occupancy can resolve exact castling and multi-square evidence.
+- Once when the tracker newly enters `waiting-for-clear`, so stable occupancy
+  can confirm an otherwise exact ordinary move whose destination footprint is
+  disproportionately stronger than its vacated source.
+
+A fallback request shall collect the existing three-observation, two-agreement
+full-board result. If that stable result does not resolve the tracker state, the
+application shall return to reference-first observation rather than repeatedly
+running full-board inference on an unchanged ambiguous position. New activity
+may request another fallback cycle.
+
+Automatic starting-position detection shall consume this same on-demand
+full-board result. It shall not run a second Occupancy AI detector or perform a
+duplicate 64-square inference on the same gameplay tick.
+
+Starting-position detection shall tolerate one expected starting-rank square
+whose stabilized Occupancy AI label is `empty` only when its latest occupancy
+score is at least 75% of the model threshold and no square outside the 32
+starting squares is labelled occupied. This start-only recovery handles a
+single strongly indicated false-empty piece without accepting a genuinely
+missing piece or a misplaced piece elsewhere on the board.
+
+When automatic starting-position reset is enabled and the logical Offline game
+is not already at its initial state, ten consecutive reference-first
+`watching` ticks shall request one full-board stabilization cycle. Activity or
+another on-demand occupancy request resets this countdown. A non-starting
+stable result restarts the ten-tick interval instead of continuing inference;
+an exact starting result performs the existing automatic new-game reset. This
+bounded probe ensures a board that was already present when a clean reference
+was captured is still recognized without restoring continuous inference.
+
+The board-edge gate, projector safety states, accepted-reference commits,
+illegal correction, move legality, and existing full-board occupancy consumers
+remain unchanged.
+
+After a settled change, the reference tracker shall first attempt an exact
+unique two-square ordinary legal signature using geometric evidence alone.
+This fast path shall not run Piece Colour AI.
+Piece-color classification remains the fallback for every non-ordinary
+signature, compound move, weak or ambiguous ordinary signature, destination
+inference, and illegal-move analysis.
+
+That fallback shall use Piece Colour AI only after stable occupancy is
+available, batching the occupied-square crops in one inference call. Exact
+ordinary geometry shall continue to avoid both occupancy and colour inference.
+Ambiguous, pending-capture, pending-castling, pending-en-passant, and
+waiting-for-clear results shall request stable occupancy whenever they remain
+unresolved. A previous stable cycle that did not resolve the observation shall
+not permanently suppress later occupancy cycles for the same physical board;
+the application must retry until the tracker accepts, rejects, returns to
+watching, or the physical observation changes.
+Once a fallback cycle produces stable occupancy, that occupied-square set
+shall remain attached to consecutive tracker observations while the tracker is
+settling, confirming a candidate, or waiting for completion of the same
+capture, castling, or en-passant signature. Hand entry, renewed activity,
+acceptance, rejection, reset, or another stable occupancy cycle invalidates or
+replaces the retained set. Candidate confirmation must never alternate between
+occupancy-backed and occupancy-free observations.
+
+### 7.1 Acceptance criteria
+
+1. An initialized unchanged gameplay board runs the reference tracker without
+   invoking Occupancy AI.
+2. Ordinary legal and illegal relocations retain their existing tracker and UI
+   results.
+3. Pending or ambiguous colour-dependent evidence requests a stable full-board
+   occupancy cycle and forwards it to the tracker. If the result remains
+   unresolved, a later cycle is requested again rather than leaving the
+   tracker permanently without occupancy. Stable fallback evidence remains
+   available for every consecutive candidate-confirmation observation.
+4. Accepted moves request a deferred full-board refresh without delaying move
+   acceptance.
+5. Initialization, reset, reconciliation, restoration, and diagnostic mode
+   continue to evaluate all 64 squares.
+6. With automatic reset enabled, a physically complete starting position is
+   recognized even when the reference tracker continuously reports `watching`.
+7. An exact unique ordinary legal move is accepted without invoking piece-color
+   classification, while weak and special-move regressions retain their
+   previous results.
+8. A stable starting position with one strong sub-threshold expected square
+   and no unexpected occupied square starts a new game; a genuinely absent
+   piece or any occupied middle square does not.
+
+### 7.2 Implementation status
+
+Implemented. Reference-first scheduling performs no neural inference for an
+exact ordinary move. Colour-dependent ambiguous or pending results request
+stable occupancy, then classify all occupied crops in one Piece Colour AI
+batch. The focused colour boundary passes 93 tests, the UI scheduling boundary
+passes 146 tests, and the repository quality gate passes with 730 tests.

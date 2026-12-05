@@ -2,27 +2,46 @@
 
 import hashlib
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Literal, Protocol, Sequence
 
 import cv2
 import numpy as np
 
-from .board_detector import ImageArray
+from .board_detector import FloatArray, ImageArray
+from .chess_position import Square
 from .occupancy_ai import (
     MODEL_CHANNELS,
     MODEL_INPUT_SIZE,
     choose_occupancy_session_splits,
     prepare_occupancy_input,
 )
-from .vision_data import Mask
+from .vision_data import Mask, normalize_view
 
 MODEL_SCHEMA_VERSION = 1
 DEFAULT_MODEL_PATH = (
     Path(__file__).resolve().parents[2] / "models" / "piece-colour.onnx"
 )
 PieceColourAiLabel = Literal["white", "black", "uncertain"]
+PieceColorLabel = Literal["empty", "white", "black", "uncertain"]
+
+
+@dataclass(frozen=True)
+class PieceColorClassification:
+    label: PieceColorLabel
+    distance: float
+    margin: float
+
+
+class PieceColourPredictor(Protocol):
+    def predict_batch(
+        self,
+        samples: Sequence[tuple[ImageArray, Mask]],
+    ) -> list[float]: ...
+
+    def classify(self, probability: float) -> PieceColourAiLabel: ...
 
 
 @dataclass(frozen=True)
@@ -186,3 +205,72 @@ class PieceColourAiModel:
         if probability <= 1.0 - self.confidence_threshold:
             return "black"
         return "uncertain"
+
+
+def classify_piece_colours(
+    model: PieceColourPredictor,
+    frame: ImageArray,
+    camera_grid: FloatArray,
+    ui_quarter_turns: int,
+    occupied_squares: Collection[Square] | None,
+) -> dict[Square, PieceColorClassification]:
+    if ui_quarter_turns not in (0, 1, 2, 3):
+        raise ValueError("Board orientation must be a quarter-turn count.")
+    if occupied_squares is None:
+        return {
+            (row, column): PieceColorClassification(
+                "uncertain",
+                float("inf"),
+                0.0,
+            )
+            for row in range(8)
+            for column in range(8)
+        }
+    occupied = frozenset(occupied_squares)
+    view = normalize_view(frame, camera_grid)
+    ordered = tuple(sorted(occupied))
+    physical_squares = tuple(
+        _rotate_square(row, column, ui_quarter_turns)
+        for row, column in ordered
+    )
+    probabilities = model.predict_batch([
+        view.square(row, column) for row, column in physical_squares
+    ])
+    if len(probabilities) != len(ordered):
+        raise ValueError(
+            "Piece-colour AI returned an unexpected batch size."
+        )
+    classified = {
+        square: _piece_color_classification(model, probability)
+        for square, probability in zip(ordered, probabilities)
+    }
+    return {
+        (row, column): classified.get(
+            (row, column),
+            PieceColorClassification("empty", 0.0, 1.0),
+        )
+        for row in range(8)
+        for column in range(8)
+    }
+
+
+def _piece_color_classification(
+    model: PieceColourPredictor,
+    probability: float,
+) -> PieceColorClassification:
+    confidence = max(probability, 1.0 - probability)
+    return PieceColorClassification(
+        model.classify(probability),
+        1.0 - confidence,
+        abs(probability - 0.5) * 2.0,
+    )
+
+
+def _rotate_square(
+    row: int,
+    column: int,
+    clockwise_quarter_turns: int,
+) -> Square:
+    for _turn in range(clockwise_quarter_turns % 4):
+        row, column = column, 7 - row
+    return row, column

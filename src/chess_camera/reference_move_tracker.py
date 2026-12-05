@@ -21,11 +21,11 @@ from .legal_signature_matcher import (
     match_pending_en_passant,
     prefilter_complete_signatures,
 )
-from .piece_color_classifier import (
+from .piece_colour_ai import (
+    PieceColourAiModel,
+    PieceColourPredictor,
     PieceColorClassification,
-    PieceColorReferenceModel,
-    build_piece_color_reference,
-    classify_piece_colors_from_reference,
+    classify_piece_colours,
 )
 from .occupancy import rectify_board
 
@@ -78,6 +78,7 @@ class ReferenceMoveTracker:
         candidate_observations: int = 2,
         minimum_square_change: float = 0.08,
         minimum_dominance: float = 0.025,
+        piece_colour_model: PieceColourPredictor | None = None,
     ) -> None:
         if canonical_size < 320 or canonical_size % 8 != 0:
             raise ValueError(
@@ -99,8 +100,7 @@ class ReferenceMoveTracker:
         self._candidate_count = 0
         self._pending_reference: ImageArray | None = None
         self._camera_grid_remapped = False
-        self._piece_color_reference: PieceColorReferenceModel | None = None
-        self._piece_color_reference_position: Position | None = None
+        self._piece_colour_model = piece_colour_model
         self._compound_correction_target: LegalMoveSignature | None = None
         self._compound_correction_position: Position | None = None
         self._compound_correction_moves: tuple[
@@ -134,7 +134,6 @@ class ReferenceMoveTracker:
     def clear(self) -> None:
         self._reference = None
         self._camera_grid_remapped = False
-        self._clear_piece_color_reference()
         self._clear_compound_correction()
         self.reset_activity()
 
@@ -158,7 +157,6 @@ class ReferenceMoveTracker:
             self._canonical_size,
         )
         self._camera_grid_remapped = False
-        self._clear_piece_color_reference()
         self._clear_compound_correction()
         self.reset_activity()
 
@@ -202,13 +200,11 @@ class ReferenceMoveTracker:
             )
         self._reference = np.asarray(reference, dtype=np.uint8).copy()
         self._camera_grid_remapped = False
-        self._clear_piece_color_reference()
         self._clear_compound_correction()
         self.reset_activity()
 
     def note_camera_grid_remap(self) -> None:
         self._camera_grid_remapped = True
-        self._clear_piece_color_reference()
         self._clear_compound_correction()
         self.reset_activity()
 
@@ -332,7 +328,6 @@ class ReferenceMoveTracker:
                     "A hand or object still obscures multiple board squares.",
                     scores,
                 )
-            self._ensure_piece_color_reference(position)
             self._clear_pending()
             return ReferenceTrackerUpdate(
                 "watching",
@@ -344,9 +339,11 @@ class ReferenceMoveTracker:
             self._compound_correction_target is not None
             and self._compound_correction_position is not None
         ):
-            correction_colors = self._classify_piece_colors(
-                normalized,
-                self._compound_correction_position,
+            correction_colors = self.classify_piece_colors(
+                frame,
+                camera_grid,
+                ui_quarter_turns,
+                settled_occupied_squares,
             )
             correction_signatures = prefilter_complete_signatures(
                 scores,
@@ -407,9 +404,50 @@ class ReferenceMoveTracker:
             *compound_signatures,
         )
         if complete_candidate_signatures:
-            piece_colors = self._classify_piece_colors(
-                normalized,
-                position,
+            geometric_signatures = prefilter_complete_signatures(
+                scores,
+                complete_candidate_signatures,
+                minimum_square_change=self._minimum_square_change,
+            )
+            geometric_match = match_legal_move_signature(
+                scores,
+                geometric_signatures,
+                minimum_square_change=self._minimum_square_change,
+                minimum_dominance=self._minimum_dominance,
+            )
+            geometric_candidates = getattr(
+                geometric_match,
+                "candidates",
+                (),
+            )
+            if len(geometric_candidates) == 1:
+                geometric_signature = geometric_candidates[0].signature
+                if (
+                    geometric_signature.kind == "ordinary"
+                    and len(geometric_signature.changes) == 2
+                    and geometric_signature not in compound_signatures
+                ):
+                    matched_signature = geometric_signature
+                    move = (
+                        geometric_signature.source,
+                        geometric_signature.destination,
+                    )
+                    decision_details = {
+                        "verification": "geometry-only",
+                        "uci": geometric_signature.uci,
+                        "source_score": float(
+                            scores[geometric_signature.source]
+                        ),
+                        "destination_score": float(
+                            scores[geometric_signature.destination]
+                        ),
+                    }
+        if complete_candidate_signatures and move is None:
+            piece_colors = self.classify_piece_colors(
+                frame,
+                camera_grid,
+                ui_quarter_turns,
+                settled_occupied_squares,
             )
             complete_signatures = prefilter_complete_signatures(
                 scores,
@@ -801,7 +839,7 @@ class ReferenceMoveTracker:
                 _uci_move(component)
                 for component in matched_signature.uci.split("+")
             )
-        if (
+        footprint_failed = (
             not illegal_relocation
             and any(
                 not _has_released_piece_footprint(
@@ -812,7 +850,31 @@ class ReferenceMoveTracker:
                 )
                 for release_move in release_moves
             )
+        )
+        occupancy_footprint_override = False
+        if (
+            footprint_failed
+            and matched_signature is not None
+            and matched_signature.kind == "ordinary"
+            and matched_signature not in compound_signatures
+            and settled_occupied_squares is not None
         ):
+            occupied = frozenset(settled_occupied_squares)
+            expected_occupied = frozenset(
+                _apply_relocation(position, move)
+            )
+            occupancy_footprint_override = (
+                move[0] not in occupied
+                and move[1] in occupied
+                and not occupied - expected_occupied
+                and _has_released_piece_footprint(
+                    self._reference,
+                    normalized,
+                    move,
+                    allow_large_destination_ratio=True,
+                )
+            )
+        if footprint_failed and not occupancy_footprint_override:
             self._clear_pending()
             return ReferenceTrackerUpdate(
                 "waiting-for-clear",
@@ -820,6 +882,11 @@ class ReferenceMoveTracker:
                 "A hand or object still covers the moved piece.",
                 scores,
             )
+        if occupancy_footprint_override:
+            decision_details = {
+                **(decision_details or {}),
+                "footprint_verification": "occupancy",
+            }
         if move == self._candidate_move:
             self._candidate_count += 1
         else:
@@ -871,7 +938,6 @@ class ReferenceMoveTracker:
         self.reset_activity()
         self._reference = accepted_reference
         self._camera_grid_remapped = False
-        self._clear_piece_color_reference()
         self._clear_compound_correction()
 
     def commit_compound_correction_reference(self) -> None:
@@ -886,52 +952,24 @@ class ReferenceMoveTracker:
         self.reset_activity()
         self._reference = accepted_reference
         self._camera_grid_remapped = False
-        self._clear_piece_color_reference()
         self._clear_compound_correction()
 
-    def _classify_piece_colors(
+    def classify_piece_colors(
         self,
-        candidate: ImageArray,
-        position: Position,
+        frame: ImageArray,
+        camera_grid: FloatArray,
+        ui_quarter_turns: int,
+        occupied_squares: Collection[Square] | None,
     ) -> dict[Square, PieceColorClassification]:
-        if self._reference is None:
-            raise RuntimeError(
-                "Piece colors cannot be classified without a reference."
-            )
-        if (
-            self._piece_color_reference is None
-            or self._piece_color_reference_position != position
-        ):
-            self._ensure_piece_color_reference(position)
-        if self._piece_color_reference is None:
-            raise RuntimeError("Piece-color reference cache was not built.")
-        return classify_piece_colors_from_reference(
-            self._piece_color_reference,
-            candidate,
+        if self._piece_colour_model is None:
+            self._piece_colour_model = PieceColourAiModel()
+        return classify_piece_colours(
+            self._piece_colour_model,
+            frame,
+            camera_grid,
+            ui_quarter_turns,
+            occupied_squares,
         )
-
-    def _ensure_piece_color_reference(
-        self,
-        position: Position,
-    ) -> None:
-        if self._reference is None:
-            raise RuntimeError(
-                "Piece-color reference cannot be built without a reference."
-            )
-        if (
-            self._piece_color_reference is not None
-            and self._piece_color_reference_position == position
-        ):
-            return
-        self._piece_color_reference = build_piece_color_reference(
-            self._reference,
-            position,
-        )
-        self._piece_color_reference_position = dict(position)
-
-    def _clear_piece_color_reference(self) -> None:
-        self._piece_color_reference = None
-        self._piece_color_reference_position = None
 
     def _clear_compound_correction(self) -> None:
         self._compound_correction_target = None
@@ -1564,6 +1602,7 @@ def _has_released_piece_footprint(
     move: tuple[Square, Square],
     *,
     limit_destination_ratio: bool = True,
+    allow_large_destination_ratio: bool = False,
 ) -> bool:
     difference = cv2.absdiff(
         cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY),
@@ -1594,7 +1633,9 @@ def _has_released_piece_footprint(
     if source_fraction <= 0 or destination_fraction <= 0:
         return False
     ratio = destination_fraction / source_fraction
-    return 0.33 <= ratio <= 3.0
+    return 0.33 <= ratio and (
+        allow_large_destination_ratio or ratio <= 3.0
+    )
 
 
 def _is_retained_opposite_piece_residual(
