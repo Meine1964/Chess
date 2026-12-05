@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import cv2
 
-from src.chess_camera.chess_position import Position
+from src.chess_camera.chess_position import Position, standard_position
 from src.chess_camera.vision_collection import (
     Capture, HandCapture, VisionCollector, occupancy_samples,
 )
@@ -408,46 +408,58 @@ def test_recorded_demos_are_excluded_even_after_manual_label_review(tmp_path):
 
 
 @pytest.mark.parametrize("turns", range(4))
-def test_occupancy_sampling_stores_only_moved_piece_destination_squares(turns):
+def test_occupancy_sampling_stores_empty_source_and_occupied_destination(turns):
     image, grid = recorded_board()
     before: Position = {(6, 0): "P", (6, 1): "P", (7, 4): "K", (0, 4): "k"}
     after = {**before, (4, 0): "P"}
     del after[(6, 0)]
     capture = Capture(image, grid, after, before, turns, "game", "move")
     samples = occupancy_samples(capture, "session", 1)
-    assert len(samples) == 1
-    assert samples[0].label == "occupied"
-    assert samples[0].metadata["algebraic_square"] == "a4"
-    assert samples[0].metadata["piece_colour"] == "white"
-    assert samples[0].metadata["piece_type"] == "pawn"
-    assert samples[0].metadata["square_colour"] == "light"
-    # Capture on destination square still records only that destination square.
-    capture = replace(capture, previous={(4, 0): "p"}, position={(4, 0): "P"})
-    captured = occupancy_samples(capture, "session", 2)
-    assert len(captured) == 1
-    assert captured[0].metadata["algebraic_square"] == "a4"
-    assert captured[0].metadata["piece_colour"] == "white"
-
-
-def test_collection_records_all_piece_types_for_moved_destinations():
-    image, grid = recorded_board()
-    names = ("king", "queen", "rook", "bishop", "knight", "pawn")
-    position = {
-        (row, column): piece for row, symbols in enumerate(("KQRBNP", "kqrbnp"))
-        for column, piece in enumerate(symbols)
+    assert len(samples) == 2
+    by_square = {
+        sample.metadata["algebraic_square"]: sample for sample in samples
     }
-    capture = Capture(image, grid, position, {}, 0, "game", "move")
+    assert by_square["a2"].label == "empty"
+    assert by_square["a2"].metadata["piece_colour"] == "none"
+    assert by_square["a4"].label == "occupied"
+    assert by_square["a4"].metadata["piece_colour"] == "white"
+    assert by_square["a4"].metadata["piece_type"] == "pawn"
+    assert by_square["a4"].metadata["square_colour"] == "light"
+    # A same-square identity change is not a one-piece relocation.
+    capture = replace(capture, previous={(4, 0): "p"}, position={(4, 0): "P"})
+    assert occupancy_samples(capture, "session", 2) == []
+
+
+def test_initial_position_snapshot_records_all_squares_and_piece_types():
+    image, grid = recorded_board()
+    position = standard_position()
+    capture = Capture(
+        image,
+        grid,
+        position,
+        position,
+        0,
+        "game",
+        "move",
+        full_position_snapshot=True,
+        projector_state="black",
+        board_illumination_percent=35,
+    )
     samples = occupancy_samples(capture, "session", 50)
-    assert len(samples) == len(position)
+    assert len(samples) == 64
+    assert sum(item.label == "empty" for item in samples) == 32
+    assert sum(item.label == "occupied" for item in samples) == 32
+    assert {
+        item.metadata["piece_type"]
+        for item in samples
+        if item.label == "occupied"
+    } == {"king", "queen", "rook", "bishop", "knight", "pawn"}
     for item in samples:
-        square = tuple(item.metadata["physical_square"])
-        row, column = square
-        assert item.label == "occupied"
-        assert item.metadata["piece_type"] == names[column]
-        assert item.metadata["piece_colour"] == ("white" if row == 0 else "black")
         assert item.metadata["piece_type_source"] == "logical-position"
         assert item.metadata["label_strength"] == "weak"
-        assert item.metadata["full_position_snapshot"] is False
+        assert item.metadata["full_position_snapshot"] is True
+        assert item.metadata["projector_state"] == "black"
+        assert item.metadata["board_illumination_percent"] == 35
 
 
 def test_accepted_move_saves_immediately(tmp_path):
@@ -460,16 +472,19 @@ def test_accepted_move_saves_immediately(tmp_path):
         collector.accepted(first)
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
         records = dataset.records()
-        assert len(records) == 1
-        assert records[0].metadata["move"] == "first"
-        assert records[0].metadata["algebraic_square"] == "a4"
+        assert len(records) == 2
+        assert {item.label for item in records} == {"empty", "occupied"}
+        assert {item.metadata["move"] for item in records} == {"first"}
+        assert {
+            item.metadata["algebraic_square"] for item in records
+        } == {"a2", "a4"}
         collector.accepted(replace(
             first, previous=first.position, position={(3, 0): "P"},
             move_id="second", finished=True,
         ))
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
         records = dataset.records()
-        assert len(records) == 2
+        assert len(records) == 4
         assert {item.metadata["move"] for item in records} == {"first", "second"}
     finally:
         collector.close(wait=True)
@@ -558,7 +573,9 @@ def test_invalidation_prevents_queued_old_history_from_reentering_dataset(tmp_pa
             first, previous=first.position, position={(3, 0): "P"}, move_id="second",
         ))
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
-        assert [item.metadata["move"] for item in dataset.records()] == ["second"]
+        records = dataset.records()
+        assert len(records) == 2
+        assert {item.metadata["move"] for item in records} == {"second"}
     finally:
         collector.close(wait=True)
 
@@ -577,7 +594,7 @@ def test_end_game_preserves_saved_examples(tmp_path):
         collector.accepted(second)
         collector.end_game()
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
-        assert len(dataset.records()) == 2
+        assert len(dataset.records()) == 4
     finally:
         collector.close(wait=True)
 
@@ -712,5 +729,30 @@ def test_hand_collection_keeps_current_observations_and_deduplicates_state(tmp_p
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
         assert dataset.records()[-1].label == "crossing"
         assert not collector.failed.is_set()
+    finally:
+        collector.close(wait=True)
+
+
+def test_hand_collection_records_model_edge_case_metadata(tmp_path):
+    dataset = VisionDataset.create(tmp_path / "data")
+    collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
+    image, grid = recorded_board()
+    image = np.pad(image, ((10, 10), (10, 10), (0, 0)))
+    grid = grid + 10
+    try:
+        collector.hand(HandCapture(
+            image,
+            grid,
+            False,
+            uncertain=True,
+            deduplicate=False,
+            model_probability=0.52,
+            edge_case_candidate=True,
+        ))
+        wait_for(lambda: collector.jobs.unfinished_tasks == 0)
+        stored = dataset.records()[0]
+        assert stored.label == "unknown"
+        assert stored.metadata["hand_ai_probability"] == 0.52
+        assert stored.metadata["edge_case_candidate"] is True
     finally:
         collector.close(wait=True)

@@ -1178,6 +1178,36 @@ def test_startup_checks_wait_for_live_camera_grid_verification() -> None:
     )
 
 
+def test_occupancy_update_runs_only_hand_gate_during_live_ai_test() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    window = SimpleNamespace(
+        _latest_frame=object(),
+        _calibration_result=object(),
+        _calibrator=SimpleNamespace(active=False),
+        _camera_geometry_ready=True,
+        _occupancy_status=MagicMock(),
+        _vision_tools=SimpleNamespace(
+            occupancy_ai_test_active=True,
+        ),
+        _projector_window=SimpleNamespace(output_mode="black"),
+        _board_edge_gate_blocks=MagicMock(return_value=False),
+        _startup_offline_reference_refresh_pending=True,
+        _start_pending_offline_reference_refresh=MagicMock(),
+    )
+
+    CameraWindow._update_occupancy(window)
+
+    window._board_edge_gate_blocks.assert_called_once_with()
+    window._start_pending_offline_reference_refresh.assert_not_called()
+    window._occupancy_status.setText.assert_not_called()
+
+    window._projector_window.output_mode = "occupancy_ai"
+    CameraWindow._update_occupancy(window)
+    assert window._board_edge_gate_blocks.call_count == 2
+
+
 def test_live_camera_grid_check_enables_saved_calibration() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -1286,6 +1316,9 @@ def test_board_setup_choice_preserves_saved_offline_fen() -> None:
         _last_rejected_move=((6, 4), (4, 4)),
         _settings=settings,
         _update_turn_indicator=MagicMock(),
+        _refresh_offline_clock_display=MagicMock(),
+        _projector_window=MagicMock(),
+        _board_quarter_turns=0,
         _piece_status=MagicMock(),
     )
 
@@ -1299,6 +1332,12 @@ def test_board_setup_choice_preserves_saved_offline_fen() -> None:
     settings.remove.assert_not_called()
     settings.sync.assert_called_once_with()
     assert window._pending_offline_restore_game is None
+    window._projector_window.set_edge_clocks.assert_called_once_with(
+        None,
+        None,
+        board_quarter_turns=0,
+    )
+    window._refresh_offline_clock_display.assert_called_once_with()
 
 
 def test_start_offline_from_current_position_waits_for_first_move() -> None:

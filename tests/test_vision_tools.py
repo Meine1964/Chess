@@ -1,7 +1,9 @@
 import json
 import os
+import sys
 from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import MagicMock, call
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -12,13 +14,14 @@ from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow,
     QPlainTextEdit, QPushButton,
 )
-from PySide6.QtCore import QPoint, QRect, QSettings, Qt
+from PySide6.QtCore import QObject, QPoint, QProcess, QRect, QSettings, Qt, Signal
 from PySide6.QtTest import QTest
 
 from src.chess_camera.vision_data import VisionDataset, VisionSample, demonstration_samples
 from src.chess_camera.vision_tools import (
     VisionDataDialog, VisionReviewDialog, install_vision_tools, vision_discontinuity,
-    vision_hand_observation, vision_move_accepted, vision_submission,
+    vision_hand_observation, vision_move_accepted, vision_move_rejected,
+    vision_submission,
 )
 
 
@@ -281,6 +284,79 @@ def test_review_reopen_next_and_empty_dataset(application, dataset, tmp_path):
         empty.close()
 
 
+def test_accept_all_displayed_keeps_automatic_piece_labels(
+    application, tmp_path,
+):
+    dataset = VisionDataset.create(tmp_path / "accept-displayed")
+    occupancy = oriented_sample("occupancy", 0)
+    hand = oriented_sample("hand", 0)
+    identifiers = dataset.save(
+        [
+            VisionSample(
+                "occupancy",
+                "empty",
+                occupancy.images,
+                {
+                    "piece_colour": "none",
+                    "piece_type": "none",
+                    "edge_case_candidate": True,
+                },
+                "displayed",
+            ),
+            VisionSample(
+                "occupancy",
+                "occupied",
+                occupancy.images,
+                {"piece_colour": "white", "piece_type": "pawn"},
+                "filtered-out",
+            ),
+            VisionSample(
+                "occupancy",
+                "unknown",
+                occupancy.images,
+                {"edge_case_candidate": True},
+                "unknown",
+            ),
+            VisionSample(
+                "hand",
+                "clear",
+                hand.images,
+                {"edge_case_candidate": True},
+                "hand",
+            ),
+        ],
+        20_000_000,
+    )
+    dialog = VisionReviewDialog(dataset=dataset)
+    try:
+        dialog.kind.setCurrentIndex(1)
+        dialog.label_filter.setCurrentText("Edge cases")
+        assert [item.sample_id for item in dialog.records] == [
+            identifiers[0],
+            identifiers[2],
+        ]
+        assert dialog.accept_all_button.isEnabled()
+
+        dialog.accept_all_button.click()
+
+        records = {
+            item.sample_id: item for item in dataset.records()
+        }
+        assert records[identifiers[0]].label == "empty"
+        assert records[identifiers[0]].reviewed
+        assert records[identifiers[1]].label == "occupied"
+        assert not records[identifiers[1]].reviewed
+        assert records[identifiers[2]].label == "unknown"
+        assert not records[identifiers[2]].reviewed
+        assert not records[identifiers[3]].reviewed
+        assert dialog.status.text() == (
+            "Accepted 1 displayed piece observation(s)."
+        )
+        assert not dialog.accept_all_button.isEnabled()
+    finally:
+        dialog.close()
+
+
 def test_disabled_observers_do_not_access_gameplay_state():
     window = SimpleNamespace()
     vision_move_accepted(window, {}, {})
@@ -288,6 +364,17 @@ def test_disabled_observers_do_not_access_gameplay_state():
     vision_hand_observation(window, True)
     vision_discontinuity(window, "test")
     assert vars(window) == {}
+
+
+def test_rejected_move_discards_only_pending_capture():
+    tools = SimpleNamespace(
+        collecting=True,
+        pending_submission=object(),
+        invalidate=MagicMock(),
+    )
+    vision_move_rejected(SimpleNamespace(_vision_tools=tools))
+    assert tools.pending_submission is None
+    tools.invalidate.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -534,17 +621,16 @@ def test_review_labels_fit_without_scrolling_and_details_are_separate(
             dialog.output_group, dialog.observation_group, dialog.after_caption,
             dialog.picture_scrollbar, dialog.primary_label, dialog.primary_label_title,
             dialog.description, dialog.status,
-            *((dialog.input_group, dialog.piece_colour, dialog.piece_type,
-               dialog.square_colour)
+            *((dialog.input_group, dialog.square_colour)
               if kind == 1 else ()),
         ):
             bounds = QRect(field.mapTo(dialog, QPoint()), field.size())
             assert field.isVisible()
             assert dialog.rect().contains(bounds)
         assert dialog.piece_colour.isEnabled() == (kind == 1)
-        assert dialog.piece_colour.isVisible() == (kind == 1)
+        assert not dialog.piece_colour.isVisible()
         assert dialog.piece_type.isEnabled() == (kind == 1)
-        assert dialog.piece_type.isVisible() == (kind == 1)
+        assert not dialog.piece_type.isVisible()
         assert dialog.square_colour.isVisible() == (kind == 1)
         assert dialog.input_group.isVisible() == (kind == 1)
         assert "Images:" not in [label.text() for label in dialog.findChildren(QLabel)]
@@ -769,7 +855,9 @@ def test_hand_coverage_warning_ignores_masked_centre(
         dialog.close()
 
 
-def test_fixed_detection_folders_and_embedded_labelling(application):
+def test_fixed_detection_folders_and_embedded_labelling(
+    application, monkeypatch,
+):
     window = QMainWindow()
     tools = install_vision_tools(window)
     dialog = VisionDataDialog(tools)
@@ -794,12 +882,163 @@ def test_fixed_detection_folders_and_embedded_labelling(application):
         ]
         assert dialog.recording_button.text() == "Start recording"
         assert not hasattr(dialog, "recording_status")
+        assert dialog.collection_target.currentData() == "piece"
         assert tools.collector is None
         assert tools.hand_collector is None
         assert not tools.collecting
+        start = MagicMock()
+        monkeypatch.setattr(tools, "start", start)
+        dialog.recording_button.click()
+        assert start.call_args.kwargs["target"] == "piece"
+        assert dialog.review_target.currentText() == "Piece detection"
     finally:
         dialog.preview_timer.stop()
         dialog.close()
+        window.close()
+
+
+def test_vision_data_dialog_restores_all_visible_choices(application):
+    first_window = QMainWindow()
+    first_tools = install_vision_tools(first_window)
+    first = VisionDataDialog(first_tools)
+    try:
+        first.collection_target.setCurrentIndex(2)
+        first.quota.setValue(37)
+        first.review_target.setCurrentIndex(1)
+        first.embedded_review.date_filter.setCurrentIndex(1)
+        first.embedded_review.label_filter.setCurrentIndex(2)
+    finally:
+        first.preview_timer.stop()
+        first.close()
+        first_window.close()
+
+    second_window = QMainWindow()
+    second_tools = install_vision_tools(second_window)
+    second = VisionDataDialog(second_tools)
+    try:
+        assert second.collection_target.currentData() == "both"
+        assert second.quota.value() == 37
+        assert second.review_target.currentText() == "Piece detection"
+        assert second.embedded_review.date_filter.currentText() == "All dates"
+        assert second.embedded_review.label_filter.currentText() == "All labels"
+        assert not second_tools.collecting
+    finally:
+        second.preview_timer.stop()
+        second.close()
+        second_window.close()
+
+
+def test_occupancy_retraining_runs_asynchronously_and_reports_results(
+    application,
+    monkeypatch,
+):
+    created = []
+
+    class FakeProcess(QObject):
+        ProcessChannelMode = QProcess.ProcessChannelMode
+        ProcessError = QProcess.ProcessError
+        ExitStatus = QProcess.ExitStatus
+        readyReadStandardOutput = Signal()
+        started = Signal()
+        errorOccurred = Signal(object)
+        finished = Signal(int, object)
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.arguments = None
+            self.directory = None
+            self.output = b""
+            created.append(self)
+
+        def setWorkingDirectory(self, value):
+            self.directory = value
+
+        def setProcessChannelMode(self, value):
+            self.channel_mode = value
+
+        def start(self, program, arguments):
+            self.arguments = (program, arguments)
+            self.started.emit()
+
+        def readAllStandardOutput(self):
+            result, self.output = self.output, b""
+            return result
+
+        def errorString(self):
+            return "fake process error"
+
+        def terminate(self):
+            pass
+
+        def waitForFinished(self, _milliseconds):
+            return True
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(
+        "src.chess_camera.vision_tools.QProcess",
+        FakeProcess,
+    )
+    window = QMainWindow()
+    diagnostics = window.menuBar().addMenu("Diagnostics")
+    tools = install_vision_tools(window, diagnostics)
+    try:
+        assert tools.occupancy_training_action is not None
+        tools.collecting = True
+        tools.retrain_occupancy_ai()
+        assert created == []
+        assert "Stop vision-data collection" in window.statusBar().currentMessage()
+        tools.collecting = False
+
+        assert tools.occupancy_ai_action is not None
+        tools.occupancy_ai_action.blockSignals(True)
+        tools.occupancy_ai_action.setChecked(True)
+        tools.occupancy_ai_action.blockSignals(False)
+        tools.occupancy_ai_model = MagicMock()
+        tools.retrain_occupancy_ai()
+        assert created == []
+        assert "Disable the Occupancy AI live test" in (
+            window.statusBar().currentMessage()
+        )
+        tools.occupancy_ai_model = None
+        tools.occupancy_ai_action.blockSignals(True)
+        tools.occupancy_ai_action.setChecked(False)
+        tools.occupancy_ai_action.blockSignals(False)
+
+        tools.occupancy_training_action.trigger()
+        process = created[-1]
+        assert process.arguments == (
+            sys.executable,
+            ["-u", "-m", "scripts.train_occupancy_detector"],
+        )
+        assert not tools.occupancy_training_action.isEnabled()
+        assert tools.occupancy_training_dialog is not None
+        assert tools.occupancy_training_dialog.isVisible()
+        tools.retrain_occupancy_ai()
+        assert created == [process]
+        assert "already running" in window.statusBar().currentMessage()
+
+        process.output = b"epoch 01/40: loss=0.5000\n"
+        process.readyReadStandardOutput.emit()
+        assert "epoch 01/40" in tools.occupancy_training_dialog.output.toPlainText()
+        process.finished.emit(0, QProcess.ExitStatus.NormalExit)
+        assert tools.occupancy_training_process is None
+        assert tools.occupancy_training_action.isEnabled()
+        assert "completed successfully" in (
+            tools.occupancy_training_dialog.status.text()
+        )
+
+        tools.occupancy_training_action.trigger()
+        failed = created[-1]
+        failed.finished.emit(3, QProcess.ExitStatus.CrashExit)
+        assert "previous model was preserved" in (
+            tools.occupancy_training_dialog.status.text()
+        )
+    finally:
+        tools.cancel_occupancy_training()
+        if tools.occupancy_training_dialog is not None:
+            tools.occupancy_training_dialog.close()
         window.close()
 
 
@@ -811,6 +1050,7 @@ def test_embedded_labelling_defaults_to_latest_unlabelled_image_today(
     first = oriented_sample("hand", 0)
     second = oriented_sample("hand", 0)
     second.images["current"] = np.full_like(second.images["current"], 160)
+    second.metadata["edge_case_candidate"] = True
     identifiers = tools.hand_dataset.save(
         [first, second],
         20_000_000,
@@ -828,6 +1068,10 @@ def test_embedded_labelling_defaults_to_latest_unlabelled_image_today(
         review.label_filter.setCurrentText("All labels")
 
         assert [item.sample_id for item in review.records] == identifiers
+        review.label_filter.setCurrentText("Edge cases")
+        assert [item.sample_id for item in review.records] == [
+            identifiers[1]
+        ]
     finally:
         dialog.close()
         window.close()
@@ -879,7 +1123,11 @@ def test_recording_uses_one_coloured_toggle_and_captures_immediately(
         dialog.collection_target.setCurrentText("Hand detection")
         dialog.recording_button.click()
         assert tools.collecting
-        assert dialog.recording_button.text() == "Stop recording"
+        assert (
+            dialog.recording_button.text()
+            == "Stop hand detection recording"
+        )
+        assert not dialog.collection_target.isEnabled()
         assert "#b71c1c" in dialog.recording_button.styleSheet()
         assert tools.hand_capture_timer.isActive()
         assert tools.hand_capture_timer.interval() == 1000
@@ -901,6 +1149,214 @@ def test_recording_uses_one_coloured_toggle_and_captures_immediately(
         for collector in tools.collectors:
             collector.close(wait=True)
         dialog.close()
+        window.close()
+
+
+def test_hand_ai_percentage_test_projects_integer_until_disabled(
+    application, monkeypatch,
+):
+    window = QMainWindow()
+    window._projector_window = SimpleNamespace(
+        set_hand_ai_percentage=MagicMock()
+    )
+    diagnostics = window.menuBar().addMenu("Diagnostics")
+    tools = install_vision_tools(window, diagnostics)
+    frame = np.full((400, 400, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(100, 300, 9)[None, :]
+    grid[:, :, 1] = np.linspace(100, 300, 9)[:, None]
+    monkeypatch.setattr(tools, "live_source", lambda: (frame, grid))
+    probabilities = iter((0.7, 0.8, 0.2, 0.9))
+
+    class Model:
+        threshold = 0.6
+
+        def predict(self, image, valid):
+            return next(probabilities)
+
+        def is_edge_case(self, probability, *, threshold=None):
+            return False
+
+    monkeypatch.setattr(
+        "src.chess_camera.vision_tools.HandAiModel",
+        lambda: Model(),
+    )
+    try:
+        assert tools.hand_ai_action is not None
+        tools.hand_ai_action.setChecked(True)
+        assert tools.hand_ai_timer.isActive()
+        for _ in range(4):
+            tools.hand_ai_test_tick()
+        assert (
+            window._projector_window.set_hand_ai_percentage.call_args_list
+            == [
+                call(70, crossing=True),
+                call(80, crossing=True),
+                call(20, crossing=False),
+                call(90, crossing=True),
+            ]
+        )
+        tools.hand_ai_action.setChecked(False)
+        assert not tools.hand_ai_timer.isActive()
+        assert tools.hand_ai_model is None
+        assert (
+            window._projector_window.set_hand_ai_percentage.call_args_list[-1]
+            == call(None)
+        )
+    finally:
+        tools.set_hand_ai_test_mode(False)
+        window.close()
+
+
+def test_occupancy_ai_live_test_refreshes_after_hand_departure(
+    application, tmp_path, monkeypatch,
+):
+    window = QMainWindow()
+    diagnostics = window.menuBar().addMenu("Diagnostics")
+    tools = install_vision_tools(window, diagnostics)
+    tools.dataset = VisionDataset.create(tmp_path / "piece")
+    frame = np.full((400, 400, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(100, 300, 9)[None, :]
+    grid[:, :, 1] = np.linspace(100, 300, 9)[:, None]
+    window._alignment_monitor = SimpleNamespace(
+        output_mode="paused",
+        set_paused=MagicMock(),
+        set_black=MagicMock(),
+    )
+    window._projector_window = SimpleNamespace(
+        output_mode="black",
+        set_occupancy_ai_results=MagicMock(),
+        set_hand_ai_percentage=MagicMock(),
+    )
+    window._reference_move_tracker = SimpleNamespace(
+        reset_activity=MagicMock(),
+    )
+    window._board_edge_hand_gate = SimpleNamespace(
+        capture_baseline=MagicMock(),
+    )
+    window._piece_synchronizer = SimpleNamespace(
+        position={(2, 3): "r"},
+    )
+    selector = QComboBox()
+    selector.addItem("Board setup / diagnostic", "diagnostic")
+    selector.addItem("Offline game", "offline-game")
+    selector.setCurrentIndex(1)
+    window._game_mode_selector = selector
+    window._game_mode = "offline-game"
+    window._activate_board_setup_mode = lambda: setattr(
+        window, "_game_mode", "diagnostic"
+    )
+    window._board_quarter_turns = 0
+    window._open_projector = lambda: True
+    monkeypatch.setattr(tools, "live_source", lambda: (frame, grid))
+    monkeypatch.setattr(
+        "src.chess_camera.vision_tools._OCCUPANCY_AI_SETTLE_MS",
+        20,
+    )
+
+    class Model:
+        threshold = 0.5
+        model_digest = "test-model"
+
+        def predict_batch(self, samples):
+            assert len(samples) == 64
+            occupied = window._piece_synchronizer.position
+            return [
+                0.9
+                if (row, column) == (0, 0)
+                or (row, column) in occupied
+                else 0.1
+                for row in range(8)
+                for column in range(8)
+            ]
+
+    monkeypatch.setattr(
+        "src.chess_camera.vision_tools.OccupancyAiModel",
+        lambda: Model(),
+    )
+    try:
+        assert tools.occupancy_ai_action is not None
+        tools.occupancy_ai_action.setChecked(True)
+        QTest.qWait(50)
+        assert not tools.occupancy_ai_action.isChecked()
+        assert "no post-clear" in window.statusBar().currentMessage()
+        assert tools.dataset.records() == []
+
+        window._alignment_monitor.set_paused.reset_mock()
+        monkeypatch.setattr(
+            tools,
+            "live_source",
+            lambda: (frame.copy(), grid),
+        )
+        tools.occupancy_ai_action.setChecked(True)
+        assert selector.currentData() == "diagnostic"
+        assert window._game_mode == "diagnostic"
+        assert (
+            window._projector_window.set_occupancy_ai_results
+            .call_args_list[-1]
+            == call(None)
+        )
+        QTest.qWait(50)
+
+        results = (
+            window._projector_window.set_occupancy_ai_results
+            .call_args.args[0]
+        )
+        assert len(results) == 64
+        assert results[0] == (0, 0, 90, True)
+        assert results[19] == (2, 3, 90, True)
+        assert "2/64 occupied" in window.statusBar().currentMessage()
+        assert tools.dataset.records() == []
+        window._alignment_monitor.set_paused.assert_called_once_with(
+            "Occupancy AI live test"
+        )
+        result_call_count = (
+            window._projector_window.set_occupancy_ai_results.call_count
+        )
+        QTest.qWait(100)
+        assert (
+            window._projector_window.set_occupancy_ai_results.call_count
+            == result_call_count
+        )
+
+        window._piece_synchronizer.position = {(4, 5): "q"}
+        tools.occupancy_ai_hand_observation(True)
+        assert (
+            window._projector_window.set_occupancy_ai_results
+            .call_args.args[0]
+            is None
+        )
+        tools.occupancy_ai_hand_observation(False)
+        QTest.qWait(50)
+        refreshed = (
+            window._projector_window.set_occupancy_ai_results
+            .call_args.args[0]
+        )
+        assert refreshed[19] == (2, 3, 10, False)
+        assert refreshed[37] == (4, 5, 90, True)
+        records = tools.dataset.records()
+        assert records == []
+
+        QTest.qWait(100)
+        assert tools.dataset.records() == []
+
+        tools.occupancy_ai_action.setChecked(False)
+        tools.occupancy_ai_action.setChecked(True)
+        QTest.qWait(50)
+        assert tools.dataset.records() == []
+
+        tools.occupancy_ai_action.setChecked(False)
+        QTest.qWait(1050)
+        assert (
+            window._projector_window.set_occupancy_ai_results
+            .call_args_list[-1]
+            == call(None)
+        )
+        window._alignment_monitor.set_black.assert_called_once_with()
+    finally:
+        tools.set_occupancy_ai_test_mode(False)
+        QTest.qWait(1050)
         window.close()
 
 
@@ -926,4 +1382,74 @@ def test_hand_collection_can_run_without_a_piece_dataset(
         tools.pause()
         if tools.hand_collector is not None:
             tools.hand_collector.close(wait=True)
+        window.close()
+
+
+def test_piece_collection_enters_diagnostic_and_submits_initial_and_move(
+    application, monkeypatch,
+):
+    window = QMainWindow()
+    tools = install_vision_tools(window)
+    window._vision_tools = tools
+    frame = np.full((300, 300, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(50, 250, 9)[None, :]
+    grid[:, :, 1] = np.linspace(50, 250, 9)[:, None]
+    selector = QComboBox()
+    selector.addItem("Board setup / diagnostic", "diagnostic")
+    selector.addItem("Offline game", "offline-game")
+    selector.setCurrentIndex(1)
+    position = {(7, 4): "K", (0, 4): "k", (4, 3): "P"}
+    window._game_mode_selector = selector
+    window._game_mode = "offline-game"
+    window._activate_board_setup_mode = lambda: setattr(
+        window, "_game_mode", "diagnostic"
+    )
+    window._piece_synchronizer = SimpleNamespace(position=position)
+    window._reference_move_tracker = MagicMock()
+    window._persist_move_reference = MagicMock()
+    window._alignment_monitor = SimpleNamespace(output_mode="black")
+    window._board_quarter_turns = 0
+    window._board_illumination_percent = 35
+    window._lichess_game_controller = None
+    window._legal_game = SimpleNamespace()
+    monkeypatch.setattr(tools, "live_source", lambda: (frame, grid))
+    captures = []
+    collector = SimpleNamespace(
+        active=True,
+        closed=SimpleNamespace(is_set=lambda: False),
+        accepted=lambda capture: captures.append(capture),
+        close=MagicMock(),
+    )
+    monkeypatch.setattr(
+        tools,
+        "start_writer",
+        lambda quota: setattr(tools, "collector", collector) or True,
+    )
+    try:
+        tools.start(20_000_000, target="piece")
+        assert selector.currentData() == "diagnostic"
+        assert window._game_mode == "diagnostic"
+        assert len(captures) == 1
+        assert captures[0].full_position_snapshot
+        assert captures[0].position == position
+        reference_args = (
+            window._reference_move_tracker.set_reference.call_args.args
+        )
+        assert np.array_equal(reference_args[0], captures[0].frame)
+        assert np.array_equal(reference_args[1], captures[0].grid)
+        assert reference_args[2] == captures[0].turns
+        window._persist_move_reference.assert_called_once_with()
+        after = dict(position)
+        after[(3, 3)] = after.pop((4, 3))
+        window._piece_synchronizer.position = after
+        vision_move_accepted(window, position, after)
+        assert len(captures) == 2
+        assert not captures[1].full_position_snapshot
+        assert captures[1].previous == position
+        assert captures[1].position == after
+        assert captures[1].board_illumination_percent == 35
+        assert captures[1].projector_state == "black"
+    finally:
+        tools.pause()
         window.close()

@@ -125,6 +125,111 @@ def test_calibration_suppression_makes_illuminated_board_black(
     assert window.grab().toImage().pixelColor(90, 90).red() == 0
 
 
+def test_hand_ai_percentage_is_projected_in_board_center(
+    application: QApplication,
+) -> None:
+    window = ProjectorWindow()
+    window.resize(320, 320)
+    coordinates = np.linspace(40, 280, 9, dtype=np.float32)
+    x_grid, y_grid = np.meshgrid(coordinates, coordinates)
+    window.set_projector_grid(
+        np.stack((x_grid, y_grid), axis=2).astype(np.float32)
+    )
+    window.show_black()
+    window.show()
+    application.processEvents()
+    before = window.grab().toImage()
+
+    window.set_hand_ai_percentage(73)
+    application.processEvents()
+    after = window.grab().toImage()
+
+    changed = False
+    for y in range(130, 191):
+        for x in range(130, 191):
+            if after.pixelColor(x, y).red() > before.pixelColor(x, y).red():
+                changed = True
+                break
+        if changed:
+            break
+    assert changed
+
+    window.set_hand_ai_percentage(73, crossing=True)
+    application.processEvents()
+    crossing = window.grab().toImage()
+    assert any(
+        crossing.pixelColor(x, y).red()
+        > crossing.pixelColor(x, y).green()
+        for y in range(130, 191)
+        for x in range(130, 191)
+    )
+
+    window.set_hand_ai_percentage(None)
+    application.processEvents()
+    assert window.grab().toImage() == before
+
+
+def test_occupancy_ai_projects_all_percentages_and_clears(
+    application: QApplication,
+) -> None:
+    window = ProjectorWindow()
+    window.resize(320, 320)
+    coordinates = np.linspace(40, 280, 9, dtype=np.float32)
+    x_grid, y_grid = np.meshgrid(coordinates, coordinates)
+    window.set_projector_grid(
+        np.stack((x_grid, y_grid), axis=2).astype(np.float32)
+    )
+    window.show_black()
+    window.show()
+    application.processEvents()
+    before = window.grab().toImage()
+    results = tuple(
+        (row, column, 75, (row, column) != (0, 0))
+        for row in range(8)
+        for column in range(8)
+    )
+
+    window.set_occupancy_ai_results(results)
+    application.processEvents()
+    projected = window.grab().toImage()
+
+    assert window.output_mode == "occupancy_ai"
+    assert not any(
+        projected.pixelColor(x, y).red() > 200
+        and projected.pixelColor(x, y).green() < 80
+        and projected.pixelColor(x, y).blue() < 80
+        for y in range(40, 71)
+        for x in range(40, 71)
+    )
+    assert projected.pixelColor(45, 45) == before.pixelColor(45, 45)
+    assert any(
+        projected.pixelColor(x, y).red() > 240
+        and projected.pixelColor(x, y).green() > 240
+        and projected.pixelColor(x, y).blue() > 240
+        for y in range(40, 71)
+        for x in range(40, 71)
+    )
+    assert any(
+        projected.pixelColor(x, y).red() > 240
+        and projected.pixelColor(x, y).green() > 240
+        and projected.pixelColor(x, y).blue() > 240
+        for y in range(40, 71)
+        for x in range(70, 101)
+    )
+    assert any(
+        projected.pixelColor(x, y).red() < 40
+        and projected.pixelColor(x, y).green() < 40
+        and projected.pixelColor(x, y).blue() < 40
+        for y in range(40, 71)
+        for x in range(70, 101)
+    )
+
+    window.set_occupancy_ai_results(None)
+    application.processEvents()
+    assert window.output_mode == "black"
+    assert window.grab().toImage() == before
+
+
 def test_promotion_icons_rotate_toward_physical_viewer_edge() -> None:
     assert ProjectorWindow._promotion_rotation("top") == 180.0
     assert ProjectorWindow._promotion_rotation("right") == -90.0

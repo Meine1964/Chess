@@ -74,6 +74,7 @@ class ChessboardWidget(QWidget):
             tuple[int, int]
         ] = frozenset()
         self._occupied_squares: frozenset[tuple[int, int]] = frozenset()
+        self._occupancy_only = False
         self._pieces: Position = {}
         self._piece_renderers: dict[PieceCode, QSvgRenderer] = {}
         self._piece_pixmaps: dict[tuple[PieceCode, int, float], QPixmap] = {}
@@ -245,6 +246,16 @@ class ChessboardWidget(QWidget):
     def occupied_squares(self) -> frozenset[tuple[int, int]]:
         return self._occupied_squares
 
+    @property
+    def occupancy_only(self) -> bool:
+        return self._occupancy_only
+
+    def set_occupancy_only(self, enabled: bool) -> None:
+        if self._occupancy_only == enabled:
+            return
+        self._occupancy_only = enabled
+        self.update()
+
     def set_occupied_squares(
         self,
         squares: Collection[tuple[int, int]],
@@ -336,21 +347,26 @@ class ChessboardWidget(QWidget):
                 )
                 painter.fillRect(rectangle, color)
                 if (
-                    self._last_move is not None
+                    not self._occupancy_only
+                    and self._last_move is not None
                     and (row, column) in self._last_move
                 ):
                     painter.fillRect(
                         rectangle,
                         color.lighter(_LAST_MOVE_LIGHTENING),
                     )
-                if self._selected_square == (row, column):
+                if (
+                    not self._occupancy_only
+                    and self._selected_square == (row, column)
+                ):
                     painter.fillRect(rectangle, LICHESS_SELECTED)
                     painter.setPen(
                         QPen(QColor("#c62828"), max(2.0, square_size * 0.05))
                     )
                     painter.drawRect(rectangle.adjusted(2, 2, -2, -2))
                 if (
-                    (row, column) in self._guidance_squares
+                    not self._occupancy_only
+                    and (row, column) in self._guidance_squares
                 ):
                     painter.fillRect(rectangle, QColor("#ffffff"))
                     painter.setPen(
@@ -358,8 +374,11 @@ class ChessboardWidget(QWidget):
                     )
                     painter.drawRect(rectangle.adjusted(2, 2, -2, -2))
                 if (
-                    self._illegal_source == (row, column)
-                    or (row, column) in self._reconciliation_squares
+                    not self._occupancy_only
+                    and (
+                        self._illegal_source == (row, column)
+                        or (row, column) in self._reconciliation_squares
+                    )
                 ):
                     painter.fillRect(rectangle, LICHESS_ILLEGAL)
                     painter.setPen(
@@ -368,7 +387,7 @@ class ChessboardWidget(QWidget):
                     painter.drawRect(rectangle.adjusted(2, 2, -2, -2))
                 piece = self._pieces.get((row, column))
                 if (
-                    piece is None
+                    (self._occupancy_only or piece is None)
                     and (row, column) in self._occupied_squares
                 ):
                     diameter = square_size * 0.44
@@ -383,7 +402,7 @@ class ChessboardWidget(QWidget):
                             diameter,
                         )
                     )
-                if piece is not None:
+                if piece is not None and not self._occupancy_only:
                     piece_size = max(1, round(square_size * 0.92))
                     pixmap = self._piece_pixmap(
                         piece,

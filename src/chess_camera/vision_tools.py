@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sys
 from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
@@ -11,11 +12,14 @@ from uuid import uuid4
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QSettings, QStandardPaths, QTimer, Qt
+from PySide6.QtCore import (
+    QObject, QProcess, QSettings, QStandardPaths, QTimer, Qt,
+)
 from PySide6.QtGui import QImage, QKeySequence, QPixmap, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
     QLabel, QMessageBox,
+    QMenu,
     QPlainTextEdit,
     QPushButton, QScrollBar, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
@@ -23,6 +27,8 @@ from PySide6.QtWidgets import (
 from .board_detector import FloatArray, ImageArray
 from .chess_position import Position
 from .chessboard_widget import rotate_square
+from .hand_ai import HAND_AI_DIAGNOSTIC_THRESHOLD, HandAiModel
+from .occupancy_ai import OccupancyAiModel
 from .vision_collection import (
     COLLECTION_ERRORS, Capture, HandCapture, VisionCollector,
 )
@@ -37,8 +43,10 @@ if TYPE_CHECKING:
 
 
 _VISION_DATA_ROOT = Path(__file__).resolve().parents[2] / "vision-data"
+_OCCUPANCY_AI_SETTLE_MS = 1000
+_VISION_DIALOG_SETTINGS_PREFIX = "vision/dialog"
 _LABEL_DISPLAY: dict[str, tuple[str, ...]] = {
-    "occupancy": ("empty", "occupied", "unknown"),
+    "occupancy": ("not occupied", "occupied", "unknown"),
     "hand": ("clear", "crossed", "unknown"),
 }
 
@@ -136,7 +144,7 @@ class VisionReviewDialog(QDialog):
         self.date_filter.currentIndexChanged.connect(self.reload)
         toolbar.addWidget(self.date_filter)
         self.label_filter = QComboBox()
-        self.label_filter.addItems(["Unlabelled", "All labels"])
+        self.label_filter.addItems(["Unlabelled", "Edge cases", "All labels"])
         self.label_filter.currentIndexChanged.connect(self.reload)
         toolbar.addWidget(self.label_filter)
         self.refresh_button = QPushButton("Refresh")
@@ -158,7 +166,7 @@ class VisionReviewDialog(QDialog):
             self.date_filter.blockSignals(True)
             self.label_filter.blockSignals(True)
             self.date_filter.setCurrentIndex(1)
-            self.label_filter.setCurrentIndex(1)
+            self.label_filter.setCurrentIndex(2)
             self.date_filter.blockSignals(False)
             self.label_filter.blockSignals(False)
         layout.addLayout(toolbar)
@@ -226,6 +234,13 @@ class VisionReviewDialog(QDialog):
         self.next_button.setToolTip("Next observation. Label selections are saved immediately.")
         self.next_button.clicked.connect(lambda: self.navigate(1))
         buttons.addWidget(self.next_button)
+        self.accept_all_button = QPushButton("Accept all displayed")
+        self.accept_all_button.setToolTip(
+            "Keep the automatic labels for all displayed piece observations "
+            "and mark them reviewed."
+        )
+        self.accept_all_button.clicked.connect(self.accept_all_displayed)
+        buttons.addWidget(self.accept_all_button)
         self.discard_button = QPushButton("Discard observation")
         self.discard_button.setToolTip("Delete this observation (Delete).")
         self.discard_button.clicked.connect(self.discard)
@@ -288,6 +303,11 @@ class VisionReviewDialog(QDialog):
                 self.records = [
                     item for item in self.records if not item.reviewed
                 ]
+            elif self.label_filter.currentIndex() == 1:
+                self.records = [
+                    item for item in self.records
+                    if item.metadata.get("edge_case_candidate") is True
+                ]
             if self.follow_latest:
                 self.index = max(0, len(self.records) - 1)
             else:
@@ -319,14 +339,24 @@ class VisionReviewDialog(QDialog):
         self.discard_button.setEnabled(item is not None)
         self.primary_label.setEnabled(item is not None)
         square_example = item is not None and item.kind == "occupancy"
+        piece_filter = self.kind.currentIndex() == 1
+        eligible_displayed = any(
+            record.kind == "occupancy"
+            and record.label in ("empty", "occupied")
+            and not record.demo
+            and not record.reviewed
+            for record in self.records
+        )
+        self.accept_all_button.setVisible(piece_filter)
+        self.accept_all_button.setEnabled(piece_filter and eligible_displayed)
         self.before_panel.setVisible(False)
         self.input_group.setVisible(square_example)
         self.piece_colour.setEnabled(square_example)
         self.piece_type.setEnabled(square_example)
         self.square_colour.setEnabled(square_example)
         self.input_form.setRowVisible(self.square_colour, square_example)
-        self.output_form.setRowVisible(self.piece_colour, square_example)
-        self.output_form.setRowVisible(self.piece_type, square_example)
+        self.output_form.setRowVisible(self.piece_colour, False)
+        self.output_form.setRowVisible(self.piece_type, False)
         self.after_caption.setText("Square image" if square_example else "Current observation")
         self.primary_label_title.setText(
             "Piece present:" if square_example else "Current obstruction:"
@@ -559,6 +589,26 @@ class VisionReviewDialog(QDialog):
         except COLLECTION_ERRORS as error:
             self.status.setText(f"Could not discard example: {error}")
 
+    def accept_all_displayed(self) -> None:
+        if self.dataset is None or self.kind.currentIndex() != 1:
+            return
+        identifiers = [
+            item.sample_id
+            for item in self.records
+            if item.kind == "occupancy"
+        ]
+        try:
+            accepted = self.dataset.accept_occupancy_labels(identifiers)
+            self.reload()
+            self.status.setText(
+                f"Accepted {accepted} displayed piece observation(s)."
+            )
+        except COLLECTION_ERRORS as error:
+            self.reload()
+            self.status.setText(
+                f"Could not accept displayed observations: {error}"
+            )
+
     def export(self) -> None:
         if self.dataset is None:
             self.status.setText("Open a dataset first.")
@@ -612,9 +662,9 @@ class VisionDataDialog(QDialog):
         toolbar = QHBoxLayout()
         toolbar.addWidget(QLabel("Collect:"))
         self.collection_target = QComboBox()
-        self.collection_target.addItems(
-            ["Hand detection", "Piece detection", "Both"]
-        )
+        self.collection_target.addItem("Piece detection", "piece")
+        self.collection_target.addItem("Hand detection", "hand")
+        self.collection_target.addItem("Both", "both")
         toolbar.addWidget(self.collection_target)
         self.quota = QSpinBox()
         self.quota.setRange(1, 800)
@@ -675,11 +725,100 @@ class VisionDataDialog(QDialog):
         self.embedded_review.filter_layout.insertWidget(0, self.review_target)
         layout.addWidget(self.embedded_review, 1)
         self.tools.reviewer = self.embedded_review
+        self._restore_dialog_choices()
+        self.collection_target.currentIndexChanged.connect(
+            self._save_dialog_choices
+        )
+        self.quota.valueChanged.connect(self._save_dialog_choices)
+        self.review_target.currentIndexChanged.connect(
+            self._save_dialog_choices
+        )
+        self.embedded_review.date_filter.currentIndexChanged.connect(
+            self._save_dialog_choices
+        )
+        self.embedded_review.label_filter.currentIndexChanged.connect(
+            self._save_dialog_choices
+        )
         self.update_recording_state()
 
         self.preview_timer = QTimer(self)
         self.preview_timer.setInterval(1000)
         self.preview_timer.timeout.connect(self.refresh_latest_review)
+
+    def _restore_dialog_choices(self) -> None:
+        settings = self.tools.settings
+        invalid = False
+
+        def restore_index(
+            combo: QComboBox,
+            name: str,
+            default: int,
+        ) -> None:
+            nonlocal invalid
+            raw = settings.value(
+                f"{_VISION_DIALOG_SETTINGS_PREFIX}/{name}",
+                default,
+            )
+            try:
+                index = int(raw)
+            except (TypeError, ValueError):
+                index = default
+                invalid = True
+            if not 0 <= index < combo.count():
+                index = default
+                invalid = True
+            combo.setCurrentIndex(index)
+
+        restore_index(self.collection_target, "collectionTarget", 0)
+        raw_quota = settings.value(
+            f"{_VISION_DIALOG_SETTINGS_PREFIX}/quotaGb",
+            20,
+        )
+        try:
+            quota = int(raw_quota)
+        except (TypeError, ValueError):
+            quota = 20
+            invalid = True
+        if not self.quota.minimum() <= quota <= self.quota.maximum():
+            quota = 20
+            invalid = True
+        self.quota.setValue(quota)
+        restore_index(self.review_target, "reviewTarget", 0)
+        restore_index(
+            self.embedded_review.date_filter,
+            "dateFilter",
+            0,
+        )
+        restore_index(
+            self.embedded_review.label_filter,
+            "labelFilter",
+            0,
+        )
+        if invalid:
+            self.status.setText(
+                "Some saved Vision Data choices were invalid and were "
+                "reset."
+            )
+
+    def _save_dialog_choices(self, _value: object = None) -> None:
+        settings = self.tools.settings
+        values = {
+            "collectionTarget": self.collection_target.currentIndex(),
+            "quotaGb": self.quota.value(),
+            "reviewTarget": self.review_target.currentIndex(),
+            "dateFilter": self.embedded_review.date_filter.currentIndex(),
+            "labelFilter": self.embedded_review.label_filter.currentIndex(),
+        }
+        for name, value in values.items():
+            settings.setValue(
+                f"{_VISION_DIALOG_SETTINGS_PREFIX}/{name}",
+                value,
+            )
+        settings.sync()
+        if settings.status() != QSettings.Status.NoError:
+            self.status.setText(
+                "Could not save the Vision Data dialog choices."
+            )
 
     def _review_target_changed(self, index: int) -> None:
         self.embedded_review.dataset = (
@@ -723,9 +862,10 @@ class VisionDataDialog(QDialog):
             self.tools.pause()
             self.update_recording_state()
             return
-        target = ("hand", "piece", "both")[
-            self.collection_target.currentIndex()
-        ]
+        target = str(self.collection_target.currentData())
+        self.review_target.setCurrentIndex(
+            0 if target == "hand" else 1
+        )
         self.tools.start(
             self.quota.value() * 1_000_000_000,
             self.quota.value() * 1_000_000_000,
@@ -735,11 +875,16 @@ class VisionDataDialog(QDialog):
 
     def update_recording_state(self) -> None:
         if self.tools.collecting:
-            self.recording_button.setText("Stop recording")
+            self.collection_target.setEnabled(False)
+            self.recording_button.setText(
+                f"Stop {self.collection_target.currentText().lower()} "
+                "recording"
+            )
             self.recording_button.setStyleSheet(
                 "QPushButton { background: #b71c1c; color: white; font-weight: bold; }"
             )
         else:
+            self.collection_target.setEnabled(True)
             self.recording_button.setText("Start recording")
             self.recording_button.setStyleSheet("")
 
@@ -843,6 +988,33 @@ class VisionDataDialog(QDialog):
             self.status.setText("Generating demonstration-only examples; live collection remains OFF.")
 
 
+class OccupancyTrainingDialog(QDialog):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Retrain Occupancy AI")
+        self.resize(800, 560)
+        layout = QVBoxLayout(self)
+        self.status = QLabel("Preparing Occupancy AI training...")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.output = QPlainTextEdit()
+        self.output.setReadOnly(True)
+        layout.addWidget(self.output, 1)
+        self.close_button = QPushButton("Close")
+        self.close_button.setEnabled(False)
+        self.close_button.clicked.connect(self.close)
+        layout.addWidget(self.close_button)
+
+    def append_output(self, text: str) -> None:
+        if not text:
+            return
+        cursor = self.output.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(text)
+        self.output.setTextCursor(cursor)
+        self.output.ensureCursorVisible()
+
+
 class VisionTools(QObject):
     def __init__(self, window: "CameraWindow") -> None:
         super().__init__(window)
@@ -867,6 +1039,20 @@ class VisionTools(QObject):
         self.hand_capture_timer = QTimer(self)
         self.hand_capture_timer.setInterval(1000)
         self.hand_capture_timer.timeout.connect(self.capture_hand_training_frame)
+        self.hand_ai_timer = QTimer(self)
+        self.hand_ai_timer.setInterval(250)
+        self.hand_ai_timer.timeout.connect(self.hand_ai_test_tick)
+        self.hand_ai_model: HandAiModel | None = None
+        self.hand_ai_probability: float | None = None
+        self.hand_ai_action = None
+        self.occupancy_ai_action = None
+        self.occupancy_training_action = None
+        self.occupancy_training_process: QProcess | None = None
+        self.occupancy_training_dialog: OccupancyTrainingDialog | None = None
+        self.occupancy_ai_model: OccupancyAiModel | None = None
+        self.occupancy_ai_clear_frame: ImageArray | None = None
+        self.occupancy_ai_generation = 0
+        self.occupancy_ai_hand_present = False
         self.last_hand: tuple[bool, bool, bool] | None = None
         self.game_end_seen = False
 
@@ -894,6 +1080,126 @@ class VisionTools(QObject):
         if self.dialog is not None:
             self.dialog.review_target.setCurrentIndex(0)
 
+    def retrain_occupancy_ai(self) -> None:
+        if self.collecting:
+            self.message(
+                "Stop vision-data collection before retraining Occupancy AI."
+            )
+            return
+        if self.occupancy_ai_test_active:
+            self.message(
+                "Disable the Occupancy AI live test before retraining."
+            )
+            return
+        if self.occupancy_training_process is not None:
+            self.message("Occupancy AI retraining is already running.")
+            if self.occupancy_training_dialog is not None:
+                self.occupancy_training_dialog.show()
+                self.occupancy_training_dialog.raise_()
+            return
+
+        dialog = OccupancyTrainingDialog(self.window)
+        process = QProcess(self)
+        process.setWorkingDirectory(
+            str(Path(__file__).resolve().parents[2])
+        )
+        process.setProcessChannelMode(
+            QProcess.ProcessChannelMode.MergedChannels
+        )
+        process.readyReadStandardOutput.connect(
+            self._read_occupancy_training_output
+        )
+        process.started.connect(self._occupancy_training_started)
+        process.errorOccurred.connect(self._occupancy_training_error)
+        process.finished.connect(self._occupancy_training_finished)
+        self.occupancy_training_dialog = dialog
+        self.occupancy_training_process = process
+        if self.occupancy_training_action is not None:
+            self.occupancy_training_action.setEnabled(False)
+        dialog.show()
+        process.start(
+            sys.executable,
+            ["-u", "-m", "scripts.train_occupancy_detector"],
+        )
+        self.message("Starting Occupancy AI retraining...")
+
+    def _occupancy_training_started(self) -> None:
+        if self.occupancy_training_dialog is not None:
+            self.occupancy_training_dialog.status.setText(
+                "Training Occupancy AI. The current model remains active "
+                "until export succeeds."
+            )
+
+    def _read_occupancy_training_output(self) -> None:
+        process = self.occupancy_training_process
+        dialog = self.occupancy_training_dialog
+        if process is None or dialog is None:
+            return
+        text = bytes(process.readAllStandardOutput()).decode(
+            "utf-8",
+            errors="replace",
+        )
+        dialog.append_output(text)
+
+    def _occupancy_training_error(
+        self,
+        error: QProcess.ProcessError,
+    ) -> None:
+        process = self.occupancy_training_process
+        dialog = self.occupancy_training_dialog
+        if process is None or dialog is None:
+            return
+        message = f"Occupancy AI trainer process error: {process.errorString()}"
+        dialog.append_output(f"\n{message}\n")
+        if error == QProcess.ProcessError.FailedToStart:
+            self._complete_occupancy_training(message)
+
+    def _occupancy_training_finished(
+        self,
+        exit_code: int,
+        exit_status: QProcess.ExitStatus,
+    ) -> None:
+        self._read_occupancy_training_output()
+        detail = (
+            "Occupancy AI retraining completed successfully. The new model "
+            "will load when the live test is next enabled."
+            if (
+                exit_status == QProcess.ExitStatus.NormalExit
+                and exit_code == 0
+            )
+            else (
+                "Occupancy AI retraining failed "
+                f"(exit code {exit_code}); the previous model was preserved."
+            )
+        )
+        self._complete_occupancy_training(detail)
+
+    def _complete_occupancy_training(self, detail: str) -> None:
+        process = self.occupancy_training_process
+        self.occupancy_training_process = None
+        if process is not None:
+            process.deleteLater()
+        if self.occupancy_training_action is not None:
+            self.occupancy_training_action.setEnabled(True)
+        if self.occupancy_training_dialog is not None:
+            self.occupancy_training_dialog.status.setText(detail)
+            self.occupancy_training_dialog.close_button.setEnabled(True)
+        self.message(detail)
+
+    def cancel_occupancy_training(self) -> None:
+        process = self.occupancy_training_process
+        if process is None:
+            return
+        process.terminate()
+        if not process.waitForFinished(3000):
+            process.kill()
+            process.waitForFinished(3000)
+        if self.occupancy_training_process is process:
+            self._complete_occupancy_training(
+                "Occupancy AI retraining was cancelled; the previous model "
+                "was preserved."
+            )
+
     def live_source(self) -> tuple[ImageArray, FloatArray] | None:
         window = self.window
         if (
@@ -902,6 +1208,14 @@ class VisionTools(QObject):
         ):
             return None
         return window._latest_frame, window._calibration_result.mapping.camera_grid
+
+    @property
+    def occupancy_ai_test_active(self) -> bool:
+        return (
+            self.occupancy_ai_model is not None
+            and self.occupancy_ai_action is not None
+            and self.occupancy_ai_action.isChecked()
+        )
 
     def start_writer(self, quota: int) -> bool:
         if self.dataset is None:
@@ -975,6 +1289,21 @@ class VisionTools(QObject):
         ):
             self.message("Pause the current writer and wait before restarting.")
             return
+        piece_requested = target in ("piece", "both")
+        diagnostic_index: int | None = None
+        if piece_requested:
+            if self.window._alignment_monitor.output_mode != "black":
+                self.message(
+                    "Piece recording requires normal board illumination "
+                    "without a temporary projection."
+                )
+                return
+            diagnostic_index = self.window._game_mode_selector.findData(
+                "diagnostic"
+            )
+            if diagnostic_index < 0:
+                self.message("Diagnostic movement mode is unavailable.")
+                return
         piece_started = (
             target in ("piece", "both") and self.start_writer(quota)
         )
@@ -983,18 +1312,38 @@ class VisionTools(QObject):
             and self.start_hand_writer(hand_quota or quota)
         )
         if piece_started or hand_started:
+            if piece_started and diagnostic_index is not None:
+                self.window._game_mode_selector.setCurrentIndex(
+                    diagnostic_index
+                )
+                if self.window._game_mode != "diagnostic":
+                    self.window._activate_board_setup_mode()
             self.collecting = True
             self.last_hand = None
             if hand_started:
                 self.capture_hand_training_frame()
                 self.hand_capture_timer.start()
+            if piece_started:
+                self.capture_initial_piece_position()
             if (
                 (target == "hand" or piece_started)
                 and (target == "piece" or hand_started)
             ):
-                self.message(
-                    "Collection ON. Gameplay decisions are unchanged."
-                )
+                if target == "hand":
+                    self.message(
+                        "Hand collection ON. Game mode is unchanged."
+                    )
+                elif target == "piece":
+                    self.message(
+                        "Piece collection ON in Board setup / diagnostic "
+                        "mode; the initial 64-square position was submitted."
+                    )
+                else:
+                    self.message(
+                        "Hand and piece collection ON in Board setup / "
+                        "diagnostic mode; the initial 64-square position "
+                        "was submitted."
+                    )
 
     def pause(self) -> None:
         self.collecting = False
@@ -1072,6 +1421,15 @@ class VisionTools(QObject):
             return
         frame, grid = source
         monitor = getattr(self.window, "_alignment_monitor", None)
+        probability = self.hand_ai_probability
+        edge_case = (
+            probability is not None
+            and self.hand_ai_model is not None
+            and self.hand_ai_model.is_edge_case(
+                probability,
+                threshold=HAND_AI_DIAGNOSTIC_THRESHOLD,
+            )
+        )
         self.hand_collector.hand(HandCapture(
             frame.copy(),
             grid.copy(),
@@ -1080,10 +1438,296 @@ class VisionTools(QObject):
             turns=getattr(self.window, "_board_quarter_turns", None),
             deduplicate=False,
             projector_state=str(getattr(monitor, "output_mode", "unknown")),
+            model_probability=probability,
+            edge_case_candidate=edge_case,
         ))
 
+    def capture_initial_piece_position(self) -> None:
+        position = self.window._piece_synchronizer.position
+        capture = self.snapshot(
+            position,
+            position,
+            full_position_snapshot=True,
+        )
+        if capture is not None and self.collector is not None:
+            self.window._reference_move_tracker.set_reference(
+                capture.frame,
+                capture.grid,
+                capture.turns,
+            )
+            self.window._persist_move_reference()
+            self.collector.accepted(capture)
+
+    def set_hand_ai_test_mode(self, enabled: bool) -> None:
+        if not enabled:
+            self.hand_ai_timer.stop()
+            self.hand_ai_model = None
+            self.hand_ai_probability = None
+            self.window._projector_window.set_hand_ai_percentage(None)
+            self.message("Hand AI percentage test OFF.")
+            return
+        try:
+            self.hand_ai_model = HandAiModel()
+        except ValueError as error:
+            self.hand_ai_model = None
+            if self.hand_ai_action is not None:
+                self.hand_ai_action.blockSignals(True)
+                self.hand_ai_action.setChecked(False)
+                self.hand_ai_action.blockSignals(False)
+            self.message(str(error))
+            return
+        self.hand_ai_probability = None
+        self.hand_ai_timer.start()
+        self.message(
+            "Hand AI percentage test ON; gameplay decisions are unchanged."
+        )
+
+    def hand_ai_test_tick(self) -> None:
+        model = self.hand_ai_model
+        source = self.live_source()
+        if model is None or source is None:
+            return
+        try:
+            view = normalize_view(*source)
+            image, valid = view.ring()
+            probability = model.predict(image, valid)
+        except COLLECTION_ERRORS as error:
+            if self.hand_ai_action is not None:
+                self.hand_ai_action.blockSignals(True)
+                self.hand_ai_action.setChecked(False)
+                self.hand_ai_action.blockSignals(False)
+            self.set_hand_ai_test_mode(False)
+            self.message(f"Hand AI percentage test stopped: {error}")
+            return
+        self.hand_ai_probability = probability
+        percentage = min(100, max(0, int(probability * 100.0 + 0.5)))
+        self.window._projector_window.set_hand_ai_percentage(
+            percentage,
+            crossing=probability >= HAND_AI_DIAGNOSTIC_THRESHOLD,
+        )
+        edge = (
+            " edge-case candidate"
+            if model.is_edge_case(
+                probability,
+                threshold=HAND_AI_DIAGNOSTIC_THRESHOLD,
+            )
+            else ""
+        )
+        self.window.statusBar().showMessage(
+            f"Hand AI: {probability:.1%} crossing "
+            f"(diagnostic threshold {HAND_AI_DIAGNOSTIC_THRESHOLD:.1%}){edge}"
+        )
+
+    def set_occupancy_ai_test_mode(self, enabled: bool) -> None:
+        self.occupancy_ai_generation += 1
+        generation = self.occupancy_ai_generation
+        if not enabled:
+            self.occupancy_ai_model = None
+            self.occupancy_ai_clear_frame = None
+            self.occupancy_ai_hand_present = False
+            self.window._projector_window.set_occupancy_ai_results(None)
+            self.window._alignment_monitor.set_paused(
+                "Occupancy AI overlay blackout settling"
+            )
+            self.window._reference_move_tracker.reset_activity()
+            QTimer.singleShot(
+                1000,
+                lambda: self._finish_occupancy_ai_blackout(generation),
+            )
+            self.message("Occupancy AI live test OFF.")
+            return
+        source = self.live_source()
+        if (
+            source is None
+            or self.window._projector_window.output_mode != "black"
+        ):
+            self._fail_occupancy_ai_test(
+                "Occupancy AI live test requires a calibrated clean board "
+                "under normal illumination."
+            )
+            return
+        if not self.window._open_projector():
+            self._fail_occupancy_ai_test(
+                "Occupancy AI live test requires a calibrated projector."
+            )
+            return
+        try:
+            self.occupancy_ai_model = OccupancyAiModel()
+        except COLLECTION_ERRORS as error:
+            self._fail_occupancy_ai_test(str(error))
+            return
+        diagnostic_index = self.window._game_mode_selector.findData(
+            "diagnostic"
+        )
+        if diagnostic_index < 0:
+            self._fail_occupancy_ai_test(
+                "Occupancy AI live test requires Board setup / diagnostic "
+                "mode."
+            )
+            return
+        self.occupancy_ai_hand_present = False
+        self.window._game_mode_selector.setCurrentIndex(diagnostic_index)
+        if self.window._game_mode != "diagnostic":
+            self.window._activate_board_setup_mode()
+        if self.hand_ai_action is not None:
+            self.hand_ai_action.setChecked(False)
+        self.window._alignment_monitor.set_paused(
+            "Occupancy AI live test"
+        )
+        self.window._reference_move_tracker.reset_activity()
+        self._start_occupancy_ai_clean_phase(source[0])
+        QTimer.singleShot(
+            _OCCUPANCY_AI_SETTLE_MS,
+            lambda: self._capture_occupancy_ai_cycle(generation),
+        )
+
+    def occupancy_ai_hand_observation(self, crossing: bool) -> None:
+        if not self.occupancy_ai_test_active:
+            return
+        if crossing:
+            if self.occupancy_ai_hand_present:
+                return
+            self.occupancy_ai_hand_present = True
+            self.occupancy_ai_generation += 1
+            self.occupancy_ai_clear_frame = None
+            self.window._projector_window.set_occupancy_ai_results(None)
+            self.message(
+                "Occupancy AI detected a hand; waiting for departure."
+            )
+            return
+        if not self.occupancy_ai_hand_present:
+            return
+        self.occupancy_ai_hand_present = False
+        source = self.live_source()
+        if source is None:
+            self._fail_occupancy_ai_test(
+                "Occupancy AI live test stopped: no calibrated camera frame "
+                "is available after hand departure."
+            )
+            return
+        generation = self.occupancy_ai_generation
+        self._start_occupancy_ai_clean_phase(source[0])
+        QTimer.singleShot(
+            _OCCUPANCY_AI_SETTLE_MS,
+            lambda: self._capture_occupancy_ai_cycle(generation),
+        )
+
+    def _start_occupancy_ai_clean_phase(
+        self,
+        current_frame: ImageArray,
+    ) -> None:
+        self.window._projector_window.set_occupancy_ai_results(None)
+        self.occupancy_ai_clear_frame = current_frame
+
+    def _capture_occupancy_ai_cycle(self, generation: int) -> None:
+        if (
+            generation != self.occupancy_ai_generation
+            or self.occupancy_ai_model is None
+            or self.occupancy_ai_action is None
+            or not self.occupancy_ai_action.isChecked()
+        ):
+            return
+        source = self.live_source()
+        if (
+            source is None
+            or self.window._projector_window.output_mode != "black"
+            or source[0] is self.occupancy_ai_clear_frame
+        ):
+            self._fail_occupancy_ai_test(
+                "Occupancy AI live test stopped: no post-clear calibrated "
+                "camera frame is available."
+            )
+            return
+        try:
+            self.window._board_edge_hand_gate.capture_baseline(
+                source[0],
+                source[1],
+            )
+        except (ValueError, RuntimeError, cv2.error) as error:
+            self._fail_occupancy_ai_test(
+                f"Occupancy AI hand detection unavailable: {error}"
+            )
+            return
+        self.occupancy_ai_clear_frame = None
+        model = self.occupancy_ai_model
+        try:
+            view = normalize_view(*source)
+            physical_squares = [
+                (row, column)
+                for row in range(8)
+                for column in range(8)
+            ]
+            model_inputs = [
+                view.square(row, column)
+                for row, column in physical_squares
+            ]
+            probabilities = model.predict_batch(model_inputs)
+        except COLLECTION_ERRORS as error:
+            self._fail_occupancy_ai_test(str(error))
+            return
+        results: list[tuple[int, int, int, bool]] = []
+        occupied_count = 0
+        for square, probability in zip(
+            physical_squares,
+            probabilities,
+            strict=True,
+        ):
+            predicted = probability >= model.threshold
+            occupied_count += predicted
+            results.append((
+                square[0],
+                square[1],
+                min(100, max(0, int(probability * 100.0 + 0.5))),
+                predicted,
+            ))
+        self.window._projector_window.set_occupancy_ai_results(
+            tuple(results)
+        )
+        self.message(
+            f"Occupancy AI: {occupied_count}/64 occupied; "
+            f"threshold {model.threshold:.1%}."
+        )
+
+    def _fail_occupancy_ai_test(self, message: str) -> None:
+        self.occupancy_ai_generation += 1
+        generation = self.occupancy_ai_generation
+        self.occupancy_ai_model = None
+        self.occupancy_ai_clear_frame = None
+        self.occupancy_ai_hand_present = False
+        if self.occupancy_ai_action is not None:
+            self.occupancy_ai_action.blockSignals(True)
+            self.occupancy_ai_action.setChecked(False)
+            self.occupancy_ai_action.blockSignals(False)
+        self.window._projector_window.set_occupancy_ai_results(None)
+        self.window._alignment_monitor.set_paused(
+            "Occupancy AI overlay blackout settling"
+        )
+        self.window._reference_move_tracker.reset_activity()
+        QTimer.singleShot(
+            1000,
+            lambda: self._finish_occupancy_ai_blackout(generation),
+        )
+        self.message(message)
+
+    def _finish_occupancy_ai_blackout(self, generation: int) -> None:
+        if (
+            generation != self.occupancy_ai_generation
+            or (
+                self.occupancy_ai_action is not None
+                and self.occupancy_ai_action.isChecked()
+            )
+        ):
+            return
+        self.window._alignment_monitor.set_black()
+        self.window._reference_move_tracker.reset_activity()
+
     def snapshot(
-        self, previous: Position, position: Position, *, finished: bool = False,
+        self,
+        previous: Position,
+        position: Position,
+        *,
+        finished: bool = False,
+        full_position_snapshot: bool = False,
     ) -> Capture | None:
         source = self.live_source()
         if not self.collecting or self.collector is None or source is None:
@@ -1102,6 +1746,13 @@ class VisionTools(QObject):
         return Capture(
             frame.copy(), grid.copy(), dict(position), dict(previous),
             self.window._board_quarter_turns, game_key, uuid4().hex, finished,
+            full_position_snapshot=full_position_snapshot,
+            projector_state=str(
+                self.window._alignment_monitor.output_mode
+            ),
+            board_illumination_percent=int(
+                getattr(self.window, "_board_illumination_percent", 20)
+            ),
         )
 
     def invalidate(self, reason: str) -> None:
@@ -1115,8 +1766,30 @@ class VisionTools(QObject):
             self.timer.start()
 
 
-def install_vision_tools(window: "CameraWindow") -> VisionTools:
+def install_vision_tools(
+    window: "CameraWindow",
+    diagnostics_menu: QMenu | None = None,
+) -> VisionTools:
     tools = VisionTools(window)
+    if diagnostics_menu is not None:
+        tools.hand_ai_action = diagnostics_menu.addAction(
+            "Hand AI percentage test"
+        )
+        tools.hand_ai_action.setCheckable(True)
+        tools.hand_ai_action.toggled.connect(tools.set_hand_ai_test_mode)
+        tools.occupancy_ai_action = diagnostics_menu.addAction(
+            "Occupancy AI live test"
+        )
+        tools.occupancy_ai_action.setCheckable(True)
+        tools.occupancy_ai_action.toggled.connect(
+            tools.set_occupancy_ai_test_mode
+        )
+        tools.occupancy_training_action = diagnostics_menu.addAction(
+            "Retrain Occupancy AI..."
+        )
+        tools.occupancy_training_action.triggered.connect(
+            tools.retrain_occupancy_ai
+        )
     menu = window.menuBar().addMenu("&Tools")
     menu.addAction("Vision data...").triggered.connect(tools.show)
     return tools
@@ -1124,7 +1797,7 @@ def install_vision_tools(window: "CameraWindow") -> VisionTools:
 
 def vision_discontinuity(window: "CameraWindow", reason: str) -> None:
     tools = getattr(window, "_vision_tools", None)
-    if tools is not None:
+    if tools is not None and tools.collecting:
         tools.invalidate(reason)
 
 
@@ -1151,6 +1824,12 @@ def vision_move_accepted(
     if capture is not None:
         tools.collector.accepted(replace(capture, finished=finished))
         tools.last_hand = None
+
+
+def vision_move_rejected(window: "CameraWindow") -> None:
+    tools = getattr(window, "_vision_tools", None)
+    if tools is not None and tools.collecting:
+        tools.pending_submission = None
 
 
 def vision_hand_observation(
@@ -1182,6 +1861,8 @@ def vision_hand_observation(
 def close_vision_tools(window: "CameraWindow") -> None:
     tools = getattr(window, "_vision_tools", None)
     if tools is not None:
+        tools.set_hand_ai_test_mode(False)
+        tools.cancel_occupancy_training()
         tools.pause()
         for collector in tools.collectors:
             collector.close()

@@ -519,6 +519,41 @@ class VisionDataset:
                 "INSERT INTO revisions VALUES (?, ?, ?)", (sample_id, label, utc_now())
             )
 
+    def accept_occupancy_labels(self, sample_ids: list[str]) -> int:
+        identifiers = tuple(dict.fromkeys(sample_ids))
+        if not identifiers:
+            return 0
+        accepted = 0
+        reviewed_at = utc_now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for sample_id in identifiers:
+                row = connection.execute(
+                    "SELECT kind, label, demo, reviewed FROM samples "
+                    "WHERE id = ?",
+                    (sample_id,),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("Missing observation.")
+                kind, label, demo, reviewed = row
+                if (
+                    kind != "occupancy"
+                    or label not in ("empty", "occupied")
+                    or bool(demo)
+                    or bool(reviewed)
+                ):
+                    continue
+                connection.execute(
+                    "UPDATE samples SET reviewed = 1 WHERE id = ?",
+                    (sample_id,),
+                )
+                connection.execute(
+                    "INSERT INTO revisions VALUES (?, ?, ?)",
+                    (sample_id, label, reviewed_at),
+                )
+                accepted += 1
+        return accepted
+
     def review_input(
         self, sample_id: str, field: SquareInputField, value: str,
     ) -> dict[str, object]:

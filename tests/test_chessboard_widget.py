@@ -516,6 +516,35 @@ def test_widget_renders_black_dot_at_occupied_square_center(
     widget.close()
 
 
+def test_occupancy_only_hides_and_restores_retained_board_state(
+    application: QApplication,
+) -> None:
+    widget = ChessboardWidget()
+    widget.resize(320, 320)
+    widget.set_pieces({(0, 0): "r"})
+    widget.set_occupied_squares({(0, 0), (0, 1)})
+    widget.set_illegal_source((0, 1))
+    widget.show()
+    application.processEvents()
+    normal = widget.grab().toImage()
+
+    widget.set_occupancy_only(True)
+    application.processEvents()
+    occupancy = widget.grab().toImage()
+
+    assert widget.occupancy_only
+    assert QColor(occupancy.pixel(20, 20)).name() == "#111111"
+    assert QColor(occupancy.pixel(60, 20)).name() == "#111111"
+    assert occupancy != normal
+    assert widget.pieces == {(0, 0): "r"}
+    assert widget.illegal_source == (0, 1)
+
+    widget.set_occupancy_only(False)
+    application.processEvents()
+    assert widget.grab().toImage() == normal
+    widget.close()
+
+
 def test_widget_renders_standard_cburnett_position(
     application: QApplication,
 ) -> None:
@@ -896,6 +925,8 @@ def test_main_commands_are_available_from_menus(
                 "_show_squares_button",
                 "_focus_and_point_cropped_button",
                 "_focus_and_point_full_button",
+                "_simple_calibration_button",
+                "_gray_calibration_button",
                 "_adaptive_calibration_button",
                 "_validate_calibration_button",
                 "_cancel_calibration_button",
@@ -914,6 +945,7 @@ def test_main_commands_are_available_from_menus(
             self._lichess_game_selector = QComboBox()
             self._lichess_game_selector.addItem("No ongoing games", None)
             self._lichess_connection_button = QPushButton()
+            self._board_widget = ChessboardWidget()
             self._create_application_menus()
 
         def _show_settings_dialog(self) -> None:
@@ -937,8 +969,15 @@ def test_main_commands_are_available_from_menus(
     diagnostics_menu = window.menuBar().actions()[5].menu()
     assert diagnostics_menu is not None
     assert [action.text() for action in diagnostics_menu.actions()] == [
-        "Capture raw camera frame"
+        "Capture raw camera frame",
+        "Show physical occupancy only",
+        "Hand AI percentage test",
+        "Occupancy AI live test",
+        "Retrain Occupancy AI...",
     ]
+    assert not window._board_widget.occupancy_only
+    window._occupancy_only_action.setChecked(True)
+    assert window._board_widget.occupancy_only
     tools_menu = window.menuBar().actions()[6].menu()
     assert tools_menu is not None
     assert [action.text() for action in tools_menu.actions()] == [
@@ -978,6 +1017,8 @@ def test_main_commands_are_available_from_menus(
         for action in calibration_menu.actions()
     ] == [
         "Focus and point camera",
+        "_simple_calibration_button",
+        "_gray_calibration_button",
         "_adaptive_calibration_button",
         "_validate_calibration_button",
         "<separator>",

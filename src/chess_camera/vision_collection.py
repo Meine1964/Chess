@@ -34,6 +34,9 @@ class Capture:
     game_key: str
     move_id: str
     finished: bool = False
+    full_position_snapshot: bool = False
+    projector_state: str = "black"
+    board_illumination_percent: int = 20
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,8 @@ class HandCapture:
     turns: int | None = None
     deduplicate: bool = True
     projector_state: str = "unknown"
+    model_probability: float | None = None
+    edge_case_candidate: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,11 +70,29 @@ def occupancy_samples(
 ) -> list[VisionSample]:
     if capture.turns not in range(4):
         raise ValueError("Invalid board orientation.")
+    if not 0 <= capture.board_illumination_percent <= 100:
+        raise ValueError("Invalid board-illumination percentage.")
     view = normalize_view(capture.frame, capture.grid)
-    selected = {
-        square for square, piece in capture.position.items()
-        if capture.previous.get(square) != piece
-    }
+    if capture.full_position_snapshot:
+        selected = {
+            (row, column) for row in range(8) for column in range(8)
+        }
+    else:
+        selected = {
+            square
+            for square in capture.previous.keys() | capture.position.keys()
+            if capture.previous.get(square) != capture.position.get(square)
+        }
+        removed = [
+            square for square in selected
+            if square in capture.previous and square not in capture.position
+        ]
+        added = [
+            square for square in selected
+            if square not in capture.previous and square in capture.position
+        ]
+        if len(selected) != 2 or len(removed) != 1 or len(added) != 1:
+            return []
     samples: list[VisionSample] = []
     for row, column in sorted(selected):
         physical = rotate_square(row, column, capture.turns)
@@ -109,10 +132,13 @@ def occupancy_samples(
                 "transform": view.transform.tolist(),
                 "camera_grid": capture.grid.tolist(),
                 "pixels_per_square": view.pixels_per_square,
-                "projector_state": "black",
+                "projector_state": capture.projector_state,
+                "board_illumination_percent": (
+                    capture.board_illumination_percent
+                ),
                 "capture_settings": "not-available",
                 "collection_phase": phase, "setup_id": setup_id,
-                "full_position_snapshot": False,
+                "full_position_snapshot": capture.full_position_snapshot,
             },
             session,
         ))
@@ -313,6 +339,13 @@ class VisionCollector:
                             "collection_phase": self.phase, "setup_id": self.setup_id,
                             "quarter_turns": value.turns,
                         }
+                        if value.model_probability is not None:
+                            if not 0.0 <= value.model_probability <= 1.0:
+                                raise ValueError("Invalid hand-model probability.")
+                            metadata.update({
+                                "hand_ai_probability": value.model_probability,
+                                "edge_case_candidate": value.edge_case_candidate,
+                            })
                         self.dataset.save([VisionSample(
                             "hand", "unknown" if value.uncertain else (
                                 "crossing" if value.crossing else "clear"

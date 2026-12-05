@@ -254,6 +254,13 @@ Restored settings are provisional until the startup checks below succeed.
    application recover the camera grid and the board position without a full
    calibration:
 
+   - During continuous monitoring, an in-plane board movement remaps the
+     projector mesh as soon as the stable camera grid moves more than 1.5
+     camera pixels. If the candidate mesh would fall outside the projector
+     display, it is not applied and does not invalidate the last valid
+     calibration. Monitoring continues from that mapping and automatically
+     follows the board once it returns to projectable coverage.
+
    - When the saved camera identity and resolution also match and the stable
      live camera grid is within 1.5 camera pixels of the saved grid, the
      saved calibration is accepted directly.
@@ -617,6 +624,15 @@ piece:
 - The normal UI shall report that synchronization is lost.
 - A diagnostic marker may identify the unmatched occupied square.
 - The application shall not invent a piece identity.
+
+The checkable Diagnostics action **Show physical occupancy only** temporarily
+renders the normal Physical position board as raw occupancy. It hides every
+piece glyph and all selected, last-move, guidance, illegal, and reconciliation
+markings, then draws the existing large black centre dot on every square in
+the current occupancy set. This is a presentation-only mode: logical pieces,
+markings, orientation, and live occupancy continue updating while hidden and
+reappear unchanged when the action is disabled. The action defaults off and is
+not persisted between application starts.
 
 ## 6. Physical-to-Logical Mapping
 

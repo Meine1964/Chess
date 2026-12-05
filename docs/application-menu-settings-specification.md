@@ -18,6 +18,15 @@ main window.
   start collection by itself. The application uses the fixed
   `vision-data/hand-detection` and `vision-data/piece-detection` directories;
   no folder or collection-phase selection is required.
+- Its collection target, quota, review target, date filter, and label filter
+  persist across application starts. Restoring those choices never restores an
+  active recording session.
+- **Piece detection** is the default recording target. Starting Piece
+  detection or Both recording automatically selects the piece review, enters
+  Board setup / diagnostic mode, and reports that target explicitly. Starting
+  Hand detection recording leaves the game mode unchanged and reports that
+  only hand images are being collected. While recording, the target selector
+  is locked and the Stop button names the active target.
 - The same window corrects piece-detection and hand-detection examples;
   labelling shall not open a separate window.
   Label selections save immediately without advancing; there is no Save button.
@@ -83,7 +92,7 @@ main window.
   shortcuts and are not stored as model labels. Pressing a number saves the
   semantic label and immediately shows the next matching image without wrapping.
   The labelling area shows the latest image by default and provides
-  **Today / All dates** and **Unlabelled / All labels** filters.
+  **Today / All dates** and **Unlabelled / Edge cases / All labels** filters.
 
 See [Neural vision data and recognition](./neural-vision-data-and-recognition-specification.md).
 
@@ -112,6 +121,8 @@ See [Neural vision data and recognition](./neural-vision-data-and-recognition-sp
   playing chess. Board setup / diagnostic is reserved for arbitrary position
   setup, camera diagnosis, and recovery when no legal history is active; it
   shall not be presented as an equivalent gameplay mode.
+  Entering Board setup / diagnostic immediately removes any projected Offline
+  or Lichess edge clocks.
 - **Lichess** contains an **Active game** submenu populated from the current
   ongoing games, a connection command, and an **Open selected game in browser**
   command for retrying or reopening the independent browser window.
@@ -167,14 +178,21 @@ poll; a changed ongoing-game set may prompt again.
 - **Focus and point camera** submenu
   - **Cropped to previous calibration...**
   - **Full screen (not cropped)...**
+- **Simple calibration (pattern only)** (fast rough mapping; no Gray code or
+  dot validation)
+- **Calibration without dots** (coded discovery and board-cropped Gray code;
+  no dot validation or local refinement)
 - **Full calibration** (works with or without pieces on the board)
 - **Validate calibration**
 - **Cancel calibration**
 
-The empty-board, populated, and quick-realignment calibrations have no menu
-action. Existing availability rules shall continue to enable and disable the
-matching menu actions. Moving a command shall not change its operational
-behavior.
+Reduced calibrations shall be identified and stored as unvalidated rather than
+receiving synthetic zero-error validation results. Full calibration remains
+the authoritative accuracy path: its independently projected dots measure
+residual camera-space error and permit bounded local mesh refinement. The
+empty-board, populated, and quick-realignment calibrations have no menu action.
+Existing availability rules shall continue to enable and disable the matching
+menu actions.
 
 ### 2.6 Diagnostics
 
@@ -191,6 +209,41 @@ behavior.
 - If no camera frame is available, the command shall save nothing and report
   that condition in the camera status. Storage failures shall be shown
   explicitly and shall not be reported as successful captures.
+- The same menu shall contain checkable **Show physical occupancy only**,
+  defaulting off on every launch. While enabled, the normal Physical position
+  board hides retained piece identities, selected/last/guidance squares, and
+  illegal/reconciliation markings, and draws the existing large black centre
+  dot on every currently detected occupied square. The toggle changes only
+  rendering: all hidden state remains current and is restored immediately when
+  disabled.
+- The same menu shall contain checkable **Hand AI percentage test**, defaulting
+  off on every launch. Enabling it loads the trained ONNX hand model and reports
+  activation errors explicitly.
+- While enabled, it shall project the current crossing probability as an
+  integer from 0 through 100 in the middle of the board and show
+  probability/threshold status without affecting gameplay. The number shall be
+  red at or above the active 30% diagnostic threshold and white below it, and
+  shall be removed when the test is disabled. When hand recording is also
+  active, uncertain predictions around that threshold shall mark those
+  unlabelled samples as edge-case candidates for rapid review.
+- The same menu shall contain checkable **Occupancy AI live test**, defaulting
+  off on every launch. Enabling it automatically enters Board setup / diagnostic
+  mode and performs one initial clean measurement. It does not refresh on a
+  timer. Deterministic board-edge hand entry removes the previous results;
+  confirmed departure starts a one-second clean measurement under normal board
+  illumination. Deterministic occupancy and the accepted piece map are not
+  references in this mode. Every thresholded AI-occupied square is filled
+  white with its probability in black; every AI-empty square remains unfilled
+  and shows only its probability in white. The result remains projected until
+  the next hand entry. The mode neither assesses correctness nor collects hard
+  examples. Disabling it removes the overlay and waits for normal board
+  illumination to settle before move tracking resumes.
+- The same menu shall contain **Retrain Occupancy AI...**. It starts the
+  session-grouped DirectML trainer in a separate process using the current
+  interpreter and shows complete progress/output in a modeless window. The
+  action is unavailable during collection, an Occupancy AI live test, or
+  another training run. Failure or cancellation preserves the current model;
+  success becomes active the next time the live test is enabled.
 
 Acceptance criteria:
 
@@ -199,6 +252,10 @@ Acceptance criteria:
 3. Invoking the command never calls the board detector.
 4. No-frame and storage-failure paths leave application state unchanged apart
    from their visible status/error reporting.
+5. Hand AI testing is non-authoritative, projects a whole-number probability,
+   and stops inference and clears the number when unchecked.
+6. Occupancy AI testing is non-authoritative, captures before projecting,
+   reports all 64 probabilities, and clears the frozen overlay when unchecked.
 
 ### 2.7 Silent pop-ups
 

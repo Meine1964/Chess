@@ -42,6 +42,7 @@ DisplayMode = Literal[
     "reconciliation",
     "promotion_choices",
     "promotion_confirmation",
+    "occupancy_ai",
 ]
 TurnIndicatorCorner = Literal[
     "top-left",
@@ -173,6 +174,12 @@ class ProjectorWindow(QWidget):
         self._expired_player: Literal["white", "black"] | None = None
         self._clock_board_quarter_turns = 0
         self._edge_activity_indicator_active = False
+        self._hand_ai_percentage: int | None = None
+        self._hand_ai_crossing = False
+        self._occupancy_ai_results: tuple[
+            tuple[int, int, int, bool],
+            ...,
+        ] | None = None
         self.setWindowTitle("Chess Projector Output")
         self.setCursor(Qt.CursorShape.BlankCursor)
 
@@ -207,6 +214,54 @@ class ProjectorWindow(QWidget):
             return
         self._edge_activity_indicator_active = active
         self.update()
+
+    def set_hand_ai_percentage(
+        self,
+        percentage: int | None,
+        *,
+        crossing: bool = False,
+    ) -> None:
+        if percentage is not None and not 0 <= percentage <= 100:
+            raise ValueError("Hand AI percentage must be between 0 and 100.")
+        if percentage is None and crossing:
+            raise ValueError("A cleared Hand AI percentage cannot be crossing.")
+        if (
+            self._hand_ai_percentage == percentage
+            and self._hand_ai_crossing == crossing
+        ):
+            return
+        self._hand_ai_percentage = percentage
+        self._hand_ai_crossing = crossing
+        self.update()
+
+    def set_occupancy_ai_results(
+        self,
+        results: tuple[tuple[int, int, int, bool], ...] | None,
+    ) -> None:
+        if results is not None:
+            squares: set[tuple[int, int]] = set()
+            for row, column, percentage, occupied in results:
+                if (
+                    not 0 <= row < 8
+                    or not 0 <= column < 8
+                    or not 0 <= percentage <= 100
+                    or type(occupied) is not bool
+                ):
+                    raise ValueError("Invalid Occupancy AI projection result.")
+                squares.add((row, column))
+            if len(results) != 64 or len(squares) != 64:
+                raise ValueError(
+                    "Occupancy AI projection requires all 64 squares."
+                )
+        if self._occupancy_ai_results == results:
+            return
+        self._occupancy_ai_results = results
+        if results is not None:
+            self._show_mode("occupancy_ai")
+        elif self._display_mode == "occupancy_ai":
+            self._show_mode("black")
+        else:
+            self.update()
 
     def set_calibration_overlays_suppressed(self, suppressed: bool) -> None:
         if self._calibration_overlays_suppressed == suppressed:
@@ -734,6 +789,43 @@ class ProjectorWindow(QWidget):
                     )
                 )
             )
+        if (
+            not self._calibration_overlays_suppressed
+            and self._display_mode in _TURN_INDICATOR_DISPLAY_MODES
+            and self._projector_grid is not None
+            and self._hand_ai_percentage is not None
+        ):
+            polygon = board_quadrilateral_polygon(
+                self._projector_grid,
+                (
+                    (3.0, 3.0),
+                    (5.0, 3.0),
+                    (5.0, 5.0),
+                    (3.0, 5.0),
+                ),
+            )
+            self._draw_hand_ai_percentage(
+                painter,
+                polygon,
+                self._hand_ai_percentage,
+                crossing=self._hand_ai_crossing,
+            )
+        if (
+            not self._calibration_overlays_suppressed
+            and self._display_mode == "occupancy_ai"
+            and self._projector_grid is not None
+            and self._occupancy_ai_results is not None
+        ):
+            polygons = square_polygons(self._projector_grid)
+            for row, column, percentage, occupied in (
+                self._occupancy_ai_results
+            ):
+                self._draw_occupancy_ai_percentage(
+                    painter,
+                    polygons[row * 8 + column],
+                    percentage,
+                    occupied=occupied,
+                )
         painter.end()
         event.accept()
 
@@ -1167,6 +1259,72 @@ class ProjectorWindow(QWidget):
             "bottom": 0.0,
             "left": 90.0,
         }[viewer_edge]
+
+    @staticmethod
+    def _draw_hand_ai_percentage(
+        painter: QPainter,
+        polygon: NDArray[np.float32],
+        percentage: int,
+        *,
+        crossing: bool,
+    ) -> None:
+        canonical_size = 256.0
+        source = QPolygonF(
+            [
+                QPointF(0.0, 0.0),
+                QPointF(canonical_size, 0.0),
+                QPointF(canonical_size, canonical_size),
+                QPointF(0.0, canonical_size),
+            ]
+        )
+        target = ProjectorWindow._polygon(polygon)
+        transform = QTransform.quadToQuad(source, target)
+        font = QFont(painter.font())
+        font.setBold(True)
+        font.setPixelSize(round(canonical_size * 0.58))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(
+            PROJECTED_ILLEGAL_MOVE if crossing else PROJECTED_LEGAL_MOVE
+        )
+        painter.setFont(font)
+        painter.setWorldTransform(transform, combine=True)
+        painter.drawText(
+            QRectF(0.0, 0.0, canonical_size, canonical_size),
+            Qt.AlignmentFlag.AlignCenter,
+            str(percentage),
+        )
+        painter.restore()
+
+    @staticmethod
+    def _draw_occupancy_ai_percentage(
+        painter: QPainter,
+        polygon: NDArray[np.float32],
+        percentage: int,
+        *,
+        occupied: bool,
+    ) -> None:
+        bounds = ProjectorWindow._polygon(polygon).boundingRect()
+        font = QFont(painter.font())
+        font.setBold(True)
+        font.setPixelSize(
+            max(8, round(min(bounds.width(), bounds.height()) * 0.48))
+        )
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(
+            Qt.GlobalColor.black if occupied else Qt.GlobalColor.white
+        )
+        if occupied:
+            painter.setBrush(Qt.GlobalColor.white)
+            painter.drawPolygon(ProjectorWindow._polygon(polygon))
+        painter.setFont(font)
+        painter.drawText(
+            bounds,
+            Qt.AlignmentFlag.AlignCenter,
+            str(percentage),
+        )
+        painter.restore()
 
     @staticmethod
     def _draw_promotion_glyph(

@@ -783,6 +783,7 @@ def test_guidance_activity_precedes_black_output_gate() -> None:
         _calibration_result=object(),
         _calibrator=SimpleNamespace(active=False),
         _camera_geometry_ready=True,
+        _vision_tools=SimpleNamespace(occupancy_ai_test_active=False),
         _startup_offline_reference_refresh_pending=False,
         _activate_offline_after_reset=False,
         _reset_to_start_requested=False,
@@ -930,6 +931,12 @@ def _edge_gate_window(gate: MagicMock) -> SimpleNamespace:
         _board_edge_hand_gate=gate,
         _board_edge_gate_blocking=False,
         _reference_move_tracker=MagicMock(),
+        _vision_tools=SimpleNamespace(
+            collecting=False,
+            hand_collector=None,
+            occupancy_ai_test_active=False,
+            occupancy_ai_hand_observation=MagicMock(),
+        ),
         _occupancy_status=MagicMock(),
         _projector_status=MagicMock(),
         _record_runtime_diagnostic=MagicMock(),
@@ -941,6 +948,7 @@ def test_board_edge_gate_blocks_tracker_and_records_transitions() -> None:
         has_baseline=True,
         released=False,
         largest_component_bounds=(1, 2, 3, 4),
+        crossing_detected=True,
     )
     gate.observe.return_value = True
     window = _edge_gate_window(gate)
@@ -948,12 +956,19 @@ def test_board_edge_gate_blocks_tracker_and_records_transitions() -> None:
     assert CameraWindow._board_edge_gate_blocks(window)
     assert CameraWindow._board_edge_gate_blocks(window)
     gate.observe.return_value = False
+    gate.crossing_detected = False
     assert not CameraWindow._board_edge_gate_blocks(window)
 
     assert window._reference_move_tracker.reset_activity.call_count == 2
     assert [
         call.args[0] for call in window._record_runtime_diagnostic.mock_calls
     ] == ["board-edge-gate-blocking", "board-edge-gate-cleared"]
+    assert [
+        call.args[0]
+        for call in (
+            window._vision_tools.occupancy_ai_hand_observation.mock_calls
+        )
+    ] == [True, True, False]
 
 
 def test_board_edge_gate_without_baseline_does_not_block() -> None:
@@ -974,11 +989,15 @@ def test_board_edge_gate_skips_ticks_that_cannot_register() -> None:
         assert not CameraWindow._board_edge_gate_blocks(window)
     gate.observe.assert_not_called()
 
+    window._vision_tools.occupancy_ai_test_active = True
+    assert CameraWindow._board_edge_gate_blocks(window)
+
+    window._vision_tools.occupancy_ai_test_active = False
     window._reference_move_tracker.last_state = "settling"
     assert CameraWindow._board_edge_gate_blocks(window)
     window._reference_move_tracker.last_state = "activity"
     assert CameraWindow._board_edge_gate_blocks(window)
-    assert gate.observe.call_count == 2
+    assert gate.observe.call_count == 3
 
 
 def test_blocking_edge_gate_skips_reference_tracker_observation() -> None:
@@ -987,6 +1006,7 @@ def test_blocking_edge_gate_skips_reference_tracker_observation() -> None:
         _calibration_result=object(),
         _calibrator=SimpleNamespace(active=False),
         _camera_geometry_ready=True,
+        _vision_tools=SimpleNamespace(occupancy_ai_test_active=False),
         _lichess_guidance_projection_active=False,
         _illegal_correction_projection_active=False,
         _startup_offline_reference_refresh_pending=False,
@@ -1024,6 +1044,7 @@ def test_edge_detector_does_not_run_on_black_board() -> None:
         _calibration_result=object(),
         _calibrator=SimpleNamespace(active=False),
         _camera_geometry_ready=True,
+        _vision_tools=SimpleNamespace(occupancy_ai_test_active=False),
         _startup_offline_reference_refresh_pending=True,
         _lichess_guidance_projection_active=False,
         _illegal_correction_projection_active=False,

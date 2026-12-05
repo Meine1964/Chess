@@ -133,6 +133,7 @@ from .vision_tools import (
     vision_discontinuity,
     vision_hand_observation,
     vision_move_accepted,
+    vision_move_rejected,
     vision_submission,
 )
 from .piece_color_classifier import PieceColorLabel, classify_piece_colors
@@ -1956,6 +1957,29 @@ class CameraWindow(QMainWindow):
         self._adaptive_calibration_button.triggered.connect(
             lambda: self._start_adaptive_projector_calibration()
         )
+        self._simple_calibration_button = QAction(
+            "Simple calibration (pattern only)",
+            self,
+        )
+        self._simple_calibration_button.setToolTip(
+            "Create a fast rough mapping without Gray code or validation dots."
+        )
+        self._simple_calibration_button.triggered.connect(
+            lambda: self._start_adaptive_projector_calibration(
+                "pattern-only"
+            )
+        )
+        self._gray_calibration_button = QAction(
+            "Calibration without dots",
+            self,
+        )
+        self._gray_calibration_button.setToolTip(
+            "Use coded discovery and cropped Gray code without validation "
+            "dots or local refinement."
+        )
+        self._gray_calibration_button.triggered.connect(
+            lambda: self._start_adaptive_projector_calibration("gray-code")
+        )
         self._focus_and_point_cropped_button = QAction(
             "Cropped to previous calibration...",
             self,
@@ -2330,6 +2354,8 @@ class CameraWindow(QMainWindow):
         )
         focus_and_point_menu.addAction(self._focus_and_point_cropped_button)
         focus_and_point_menu.addAction(self._focus_and_point_full_button)
+        calibration_menu.addAction(self._simple_calibration_button)
+        calibration_menu.addAction(self._gray_calibration_button)
         calibration_menu.addAction(self._adaptive_calibration_button)
         calibration_menu.addAction(self._validate_calibration_button)
         calibration_menu.addSeparator()
@@ -2342,7 +2368,14 @@ class CameraWindow(QMainWindow):
         self._capture_raw_frame_action.triggered.connect(
             self._capture_raw_camera_frame
         )
-        self._vision_tools = install_vision_tools(self)
+        self._occupancy_only_action = diagnostics_menu.addAction(
+            "Show physical occupancy only"
+        )
+        self._occupancy_only_action.setCheckable(True)
+        self._occupancy_only_action.toggled.connect(
+            self._board_widget.set_occupancy_only
+        )
+        self._vision_tools = install_vision_tools(self, diagnostics_menu)
 
     def _refresh_lichess_layout(self) -> None:
         game = self._latest_lichess_game
@@ -3076,6 +3109,8 @@ class CameraWindow(QMainWindow):
         self._snapshot_button.setEnabled(True)
         self._start_calibration_button.setEnabled(True)
         self._coded_calibration_button.setEnabled(True)
+        self._simple_calibration_button.setEnabled(True)
+        self._gray_calibration_button.setEnabled(True)
         self._adaptive_calibration_button.setEnabled(True)
         self._focus_and_point_cropped_button.setEnabled(True)
         self._focus_and_point_full_button.setEnabled(True)
@@ -3195,6 +3230,8 @@ class CameraWindow(QMainWindow):
         self._resume_button.setEnabled(False)
         self._start_calibration_button.setEnabled(False)
         self._coded_calibration_button.setEnabled(False)
+        self._simple_calibration_button.setEnabled(False)
+        self._gray_calibration_button.setEnabled(False)
         self._adaptive_calibration_button.setEnabled(False)
         self._focus_and_point_cropped_button.setEnabled(False)
         self._focus_and_point_full_button.setEnabled(False)
@@ -3356,11 +3393,21 @@ class CameraWindow(QMainWindow):
                 str(error),
             )
 
-    def _start_adaptive_projector_calibration(self) -> bool:
+    def _start_adaptive_projector_calibration(
+        self,
+        completion_stage: Literal[
+            "pattern-only", "gray-code", "full"
+        ] = "full",
+    ) -> bool:
+        title = {
+            "pattern-only": "Simple calibration",
+            "gray-code": "Calibration without dots",
+            "full": "Full calibration",
+        }[completion_stage]
         if self._latest_frame is None:
             _show_message(
                 self,
-                "Full calibration",
+                title,
                 "No camera frame is available yet.",
             )
             return False
@@ -3375,9 +3422,9 @@ class CameraWindow(QMainWindow):
         screen_geometry = self._screens[selected_index].geometry()
         self._record_runtime_diagnostic(
             "calibration-start-requested",
-            "Full calibration requested.",
+            f"{title} requested.",
             details={
-                "operation": "adaptive-board-cropped",
+                "operation": completion_stage,
                 "previous_calibration_available": (
                     self._calibration_result is not None
                 ),
@@ -3388,10 +3435,11 @@ class CameraWindow(QMainWindow):
             self._calibrator.start_adaptive_cropped(
                 screen_geometry.width(),
                 screen_geometry.height(),
+                completion_stage=completion_stage,
             )
         except (RuntimeError, ValueError) as error:
             self._projector_window.show_black()
-            _show_message(self, "Full calibration", str(error))
+            _show_message(self, title, str(error))
             return False
         return True
 
@@ -3571,6 +3619,8 @@ class CameraWindow(QMainWindow):
         self._calibration_progress.setVisible(active)
         self._start_calibration_button.setEnabled(not active)
         self._coded_calibration_button.setEnabled(not active)
+        self._simple_calibration_button.setEnabled(not active)
+        self._gray_calibration_button.setEnabled(not active)
         self._adaptive_calibration_button.setEnabled(not active)
         focus_enabled = not active and self._camera is not None
         self._focus_and_point_cropped_button.setEnabled(focus_enabled)
@@ -3667,11 +3717,16 @@ class CameraWindow(QMainWindow):
                 "mapping_rms_error_projector_pixels": (
                     result.mapping.rms_error
                 ),
+                "calibration_mode": result.mode,
                 "validation_rms_error_camera_pixels": (
-                    result.validation.rms_error
+                    None
+                    if result.validation is None
+                    else result.validation.rms_error
                 ),
                 "validation_maximum_error_camera_pixels": (
-                    result.validation.maximum_error
+                    None
+                    if result.validation is None
+                    else result.validation.maximum_error
                 ),
             },
             include_images=True,
@@ -3694,7 +3749,11 @@ class CameraWindow(QMainWindow):
         elif self._calibrator.coded_pattern_mode:
             operation = "Populated calibration"
         elif self._calibrator.adaptive_cropped_mode:
-            operation = "Full calibration"
+            operation = {
+                "pattern-only": "Simple calibration",
+                "gray-code": "Calibration without dots",
+                "full": "Full calibration",
+            }[self._calibrator.adaptive_completion_stage]
         else:
             operation = "Empty-board calibration"
         if (
@@ -4418,6 +4477,7 @@ class CameraWindow(QMainWindow):
             return False
         if (
             not self._board_edge_gate_blocking
+            and not self._vision_tools.occupancy_ai_test_active
             and self._reference_move_tracker.last_state
             in _BOARD_EDGE_GATE_SKIPPED_STATES
         ):
@@ -4435,6 +4495,9 @@ class CameraWindow(QMainWindow):
                 f"Board-edge hand gate unavailable: {error}"
             )
             return False
+        self._vision_tools.occupancy_ai_hand_observation(
+            gate.crossing_detected
+        )
         self._board_edge_gate_blocking = blocking
         vision_hand_observation(self, blocking)
         if blocking:
@@ -4548,6 +4611,9 @@ class CameraWindow(QMainWindow):
             self._occupancy_status.setText(
                 "Occupancy waiting for live camera-grid verification."
             )
+            return
+        if self._vision_tools.occupancy_ai_test_active:
+            self._board_edge_gate_blocks()
             return
         if (
             self._lichess_guidance_projection_active
@@ -6571,7 +6637,7 @@ class CameraWindow(QMainWindow):
         self,
         logical_squares: tuple[tuple[int, int], ...],
     ) -> None:
-        vision_discontinuity(self, "Physical move correction.")
+        vision_move_rejected(self)
         if (
             self._illegal_correction_projection_active
             or self._illegal_correction_blackout_pending
@@ -7511,6 +7577,11 @@ class CameraWindow(QMainWindow):
         self._offline_turn_inference_pending = False
         self._pending_offline_games = None
         self._game_mode = "diagnostic"
+        self._projector_window.set_edge_clocks(
+            None,
+            None,
+            board_quarter_turns=self._board_quarter_turns,
+        )
         self._game_mode_selector.blockSignals(True)
         self._game_mode_selector.setCurrentIndex(0)
         self._game_mode_selector.blockSignals(False)
@@ -7522,6 +7593,7 @@ class CameraWindow(QMainWindow):
         self._settings.setValue(_OFFLINE_TURN_INFERENCE_SETTING, False)
         self._settings.sync()
         self._update_turn_indicator()
+        self._refresh_offline_clock_display()
         self._piece_status.setText(
             "Board setup / diagnostic mode accepts unambiguous relocations."
         )
@@ -9013,6 +9085,7 @@ class CameraWindow(QMainWindow):
         if self._calibration_result is not None:
             result = self._calibration_result
             calibration_metrics = {
+                "calibration_mode": result.mode,
                 "board_confidence": result.board_detection.confidence,
                 "board_method": result.board_detection.method,
                 "board_reprojection_error_pixels": (
@@ -9028,13 +9101,19 @@ class CameraWindow(QMainWindow):
                     result.mapping.maximum_error
                 ),
                 "validation_rms_error_camera_pixels": (
-                    result.validation.rms_error
+                    None
+                    if result.validation is None
+                    else result.validation.rms_error
                 ),
                 "validation_maximum_error_camera_pixels": (
-                    result.validation.maximum_error
+                    None
+                    if result.validation is None
+                    else result.validation.maximum_error
                 ),
                 "validation_maximum_square_fraction": (
-                    result.validation.maximum_square_fraction
+                    None
+                    if result.validation is None
+                    else result.validation.maximum_square_fraction
                 ),
             }
         state: dict[str, object] = {

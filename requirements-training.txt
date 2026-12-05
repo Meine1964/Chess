@@ -1,0 +1,4 @@
+-r requirements.txt
+
+onnx==1.17.0
+torch-directml==0.2.5.dev240914

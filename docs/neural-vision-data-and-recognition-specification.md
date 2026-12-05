@@ -1,8 +1,9 @@
 # Neural Vision Data and Recognition Specification
 
-**Version:** 0.21
-**Status:** Data collection and review implemented and automated-test validated.
-Neural training, inference, and gameplay authority remain pending.
+**Version:** 0.22
+**Status:** Data collection, review, DirectML proof-of-concept training, and
+non-authoritative ONNX percentage projection is implemented and automated-test
+validated. Gameplay authority remains pending.
 **Platform:** Python on Windows
 
 ## 1. Purpose
@@ -105,12 +106,33 @@ in yellow.
 
 ### 5.2 Capture
 
-After an accepted move, collect only destination squares whose accepted piece
-differs from the prior logical position. Do not store emptied source squares,
-unchanged squares, or automatic 64-square snapshots.
+Starting piece recording may use any accepted physical position and
+automatically enters Board setup / diagnostic mode. The previous application
+mode is not restored automatically because arbitrary diagnostic relocations no
+longer constitute a valid continuation of an Offline or Lichess game. At
+recording start, capture all 64 squares once from one stable observation. Each
+square is labelled from the accepted position, so the empty/occupied totals
+depend on that position. The exact same observation replaces the camera move
+detector's reference image, so stopping and restarting establishes a new
+dataset baseline and a matching move-detection baseline.
 
-Correction, reset, or reconciliation events discard affected unverified
-session samples. The collector must not infer a verified checkpoint.
+After each unambiguous diagnostic relocation to an empty destination, capture
+the settled frame before projecting the confirmation marks. Store exactly the
+emptied source as `empty` and the destination as `occupied`; unchanged squares
+are not stored. The source/destination confirmation projection starts only
+after the clean observation has been submitted, and the next relocation is
+accepted only after that projection has returned to the normal board output.
+
+Normal configured board illumination remains present during capture. Temporary
+move-confirmation marks and calibration patterns are not training inputs.
+Collection sessions may deliberately vary the configured board-illumination
+percentage and ambient lighting, with both classes represented under every
+condition.
+
+A rejected or illegal physical observation discards only its pending,
+unaccepted capture and preserves samples from earlier accepted positions.
+Reset or reconciliation events may discard the affected unverified session.
+The collector must not infer a verified checkpoint.
 
 ### 5.3 Labels and metadata
 
@@ -120,13 +142,95 @@ Primary labels are:
 - `occupied`
 - `unknown`
 
-Piece colour is `white`, `black`, `none`, or `unknown`. Piece type is
-`king`, `queen`, `rook`, `bishop`, `knight`, `pawn`, `none`, or `unknown`.
-These fields must remain internally consistent and save atomically.
+The review UI presents these as **1: not occupied**, **2: occupied**, and
+**3: unknown**. `unknown` is a review/exclusion state rather than a model
+class. Piece colour and piece type may remain audit metadata derived from the
+accepted logical position but are not reviewer controls or occupancy-model
+targets.
+
+Piece review provides **Accept all displayed**. It atomically marks every
+currently displayed, unreviewed, non-demo `empty` or `occupied` observation as
+reviewed without changing its automatic label. Active date, label, and kind
+filters define the scope. Unknown, hand, demo, already reviewed, and
+filtered-out observations remain unchanged.
 
 Required metadata includes session, capture time, physical square, orientation,
 coverage, collection phase, setup identifier, and label provenance. Camera
-geometry and projector state are audit metadata, not output labels.
+geometry, projector state, configured board-illumination percentage, and
+whether the sample belongs to the initial full-position snapshot are audit
+metadata, not output labels.
+
+### 5.4 Occupancy proof-of-concept model and test
+
+The occupancy proof of concept uses the normalized 2 by 2 square crop plus its
+validity mask as a four-channel input and produces an occupied probability.
+Training, validation, and final test partitions are grouped by complete
+collection session. The exported ONNX metadata records all three partitions,
+the validation-selected threshold, class counts, metrics, dataset identity,
+training device, seed, and model digest.
+
+Occupancy training shall keep the complete forward and backward loss
+calculation on DirectML. It uses the numerically stable, positive-class-weighted
+binary cross-entropy identity
+`(1-y) * softplus(logit) + positive_weight * y * softplus(-logit)`, averaged
+over the batch. It shall not use `BCEWithLogitsLoss`, whose
+`log_sigmoid_forward` operation falls back to the CPU on the pinned DirectML
+backend.
+
+**Occupancy AI live test** is a non-authoritative, checkable Diagnostics
+action that works with every accepted piece position; it has no starting-
+position or legal-game requirement. Enabling it requires normal board
+illumination and a calibrated live frame and automatically enters Board setup
+/ diagnostic mode so arbitrary physical arrangements are permitted. Enabling
+the test performs one initial clean measurement. After that, the deterministic
+board-edge hand gate replaces periodic refreshes as the only measurement
+trigger. Confirmed hand entry immediately removes the previous result
+projection and restores normal uniform board illumination. When that same gate
+confirms departure, the application waits one clean second before inference.
+During this interval it requires a camera frame received after departure.
+Move/reference interpretation, deterministic occupancy, gameplay updates, and
+every other projection path remain suppressed.
+
+After the clean interval, the application requires a post-clear camera frame.
+If the camera frame is stale, the test stops visibly. Otherwise it runs all 64
+physical-square crops as one inference batch and displays the results as a
+persistent overlay until the next confirmed hand entry.
+
+The overlay is based only on the Occupancy AI prediction and never uses the
+deterministic occupancy detector or accepted logical piece map as a reference.
+Every probability is shown as a rounded 0–100 integer. A square classified as
+occupied at the model threshold is filled white with black text. A square
+classified as empty remains unfilled and shows only white text. The status bar
+reports the predicted occupied count and active threshold. Because the live
+test has no authoritative reference, it does not assess correctness and does
+not collect hard examples. Generation guards discard delayed captures after
+the action is disabled, restarted, or interrupted by renewed hand entry. The
+entry blackout and post-departure clean capture prevent the model from
+observing projected results or a present hand.
+
+The current proof-of-concept artifact was trained on DirectML with 490
+training, 166 validation, and 164 final-test observations from disjoint
+sessions. Its validation-selected threshold is 36.69%. The untouched test
+partition measured 92.07% balanced accuracy, 4.88% false-occupied rate, and
+10.98% false-empty rate.
+
+### 5.5 In-app occupancy retraining
+
+**Diagnostics > Retrain Occupancy AI...** starts the repository occupancy
+trainer with the application's current Python interpreter and repository root.
+Training runs in a separate process so camera and UI event processing remain
+responsive. A modeless progress window retains the complete combined trainer
+output and reports start, successful completion, process errors, and nonzero
+exit status explicitly.
+
+Retraining is rejected while vision collection, the Occupancy AI live test, or
+another retraining process is active. Only reviewed `empty` and `occupied`
+piece samples are consumed; unreviewed hard examples remain excluded. The
+trainer continues to use session-grouped partitions and atomic temporary-file
+export, so a failed or cancelled run cannot replace the last valid ONNX model
+and metadata. A successfully exported model is loaded the next time the live
+test is enabled; the application need not restart. Closing the application
+cancels an active trainer process without treating it as successful.
 
 ## 6. Hand-Detection Examples
 
@@ -199,6 +303,13 @@ leakage.
 **Tools > Vision data...** is one modeless collection and labelling window.
 Labelling is embedded; it does not open a second review popup.
 
+The dialog persists every visible user choice through the application's
+settings and restores it on the next application start: collection target,
+per-detection-type quota, review target, date filter, and label filter.
+Persistence never restarts collection; collection remains off at every
+application start. Invalid or unwritable saved dialog settings are reported
+visibly and reset to validated defaults.
+
 The user can:
 
 - collect Hand detection, Piece detection, or both;
@@ -206,7 +317,7 @@ The user can:
 - start or stop recording with one toggle button;
 - select the Hand detection or Piece detection dataset;
 - filter by **Today / All dates**;
-- filter by **Unlabelled / All labels**;
+- filter by **Unlabelled / Edge cases / All labels**;
 - inspect the latest matching image by default;
 - label with numbered dropdown choices or shortcuts 1, 2, and 3;
 - drag a horizontal picture-position scrollbar directly below the image;
@@ -270,14 +381,82 @@ The hand model consumes one current board-edge ring plus its validity mask and
 predicts probabilities for `clear` and `crossing`, with an inconclusive result
 when confidence is insufficient.
 
-The initial candidate architecture is a small image encoder such as
-MobileNetV3-Small. Start at 384 by 384 and compare 512 by 512 only if boundary
-detail is measurably lost. Architecture choice must follow recorded
-cross-validation rather than preference.
+The proof-of-concept model is a compact four-channel convolutional classifier:
+three colour channels plus the exact validity mask, resized to 128 by 128.
+Training uses reviewed schema-3 hand observations only. Sessions, rather than
+individual adjacent frames, are assigned wholly to training or validation.
+The trainer reports class counts, precision, recall, false-clear rate,
+false-block rate, balanced accuracy, and the selected crossing threshold.
+
+On this Windows/Intel-GPU setup, training shall require the DirectML device from
+the pinned `torch-directml` training dependencies. It shall fail explicitly
+rather than silently train on the CPU. The exported runtime artifact is ONNX so
+normal application inference uses the existing OpenCV DNN runtime and does not
+depend on PyTorch or DirectML.
+
+The model artifact and adjacent JSON metadata are stored under `models/`. The
+metadata records dataset identity, session split, class counts, input contract,
+training device, metrics, threshold, and edge-case interval. A model whose
+metadata does not match the runtime input contract is rejected.
 
 The neural model remains non-authoritative until offline replay and shadow-mode
 evaluation satisfy the acceptance criteria. The existing deterministic gate
 continues to own gameplay behavior during collection and evaluation.
+
+### 10.3 Hand AI percentage test
+
+**Diagnostics > Hand AI percentage test** is a checkable, non-authoritative
+mode. Enabling it loads the validated ONNX artifact and evaluates the latest
+verified camera/grid observation at a bounded cadence. The current crossing
+probability, rounded to the nearest whole percentage from 0 through 100, is
+projected in the middle of the board and shown with the model threshold in the
+status bar. The projected number is red when the probability is at or above the
+active diagnostic threshold and white below it. The proof-of-concept diagnostic
+threshold is 30%. The model artifact retains its training-selected threshold and
+metrics for reproducibility; the diagnostic threshold shall be recalculated
+after representative live sessions have been labelled.
+
+Disabling the mode stops inference and removes the projected percentage.
+Missing, invalid, or incompatible model artifacts prevent activation and report
+the exact error. The mode never blocks move detection, changes the deterministic
+hand gate, or changes gameplay state.
+
+When ordinary hand recording is active at the same time, each timed training
+sample records the model probability. Samples whose probability lies in the
+metadata-defined uncertainty interval around the active diagnostic threshold are marked
+`edge_case_candidate`. This provides a reviewable stream of hands just above,
+barely crossing, or visually ambiguous at the board edge without inventing
+labels. The **Edge cases** filter isolates these observations; the reviewer
+remains responsible for assigning `clear` or `crossing`.
+
+#### Validated proof-of-concept artifact
+
+The current `models/hand-detection.onnx` artifact was trained with:
+
+```powershell
+.venv\Scripts\python.exe -m scripts.train_hand_detector
+```
+
+The pinned DirectML device executed the convolutional training workload on the
+Intel Iris Xe GPU. PyTorch DirectML explicitly reported one unsupported scalar
+loss operation falling back to CPU; the trainer did not fall back to training
+the model on the CPU. The reproducibility metadata records this run as 393
+training and 102 whole-session validation observations (495 total), with 164/229
+clear/crossing training and 43/59 validation examples.
+
+At the safety-oriented threshold selected for at least 90% crossing recall,
+held-out metrics are:
+
+- precision: 87.5%;
+- recall: 94.9%;
+- false-clear rate: 5.1%;
+- false-block rate: 18.6%; and
+- balanced accuracy: 88.2%.
+
+OpenCV ONNX inference reproduced those metrics and averaged about 1.2 ms per
+image on the development machine. This proves the training/export/runtime
+pipeline, not production generalization: all observations came from one setup
+and a short collection period. The model remains beep-test-only.
 
 ## 11. Training and Evaluation
 
@@ -300,11 +479,14 @@ continues to own gameplay behavior during collection and evaluation.
 - Queue overflow: pause and report; never block gameplay.
 - Storage or transaction failure: roll back the sample and remove orphaned new
   assets.
-- Missing or corrupt PNG: disable review of that sample and show the error.
+- Missing or corrupt JPEG/PNG asset: disable review of that sample and show the
+  error.
 - Invalid label combination: reject atomically and retain prior values.
 - Orientation unknown: display it explicitly; do not guess.
 - Model unavailable, slow, or inconclusive: retain deterministic behavior and
   report the neural result as unavailable during evaluation.
+- GPU training device unavailable: abort training; never claim CPU training
+  satisfied a GPU request.
 
 ## 13. Validation
 
@@ -313,12 +495,17 @@ Focused automated tests must cover:
 - normalized geometry, orientation, masks, and edge coverage;
 - current-only hand role validation;
 - transition deduplication and stillness-release provenance;
-- fixed date-grouped PNG storage, hashing, corruption detection, and cleanup;
+- fixed date-grouped JPEG/PNG storage, hashing, corruption detection, and
+  cleanup;
 - quota and transaction rollback behavior;
 - review, filtering, latest-image selection, discard, and manifest export;
 - absence of hand reference-image controls and targets;
 - menu integration and collection defaulting to off; and
 - gameplay isolation.
+- session-grouped training splits and metric calculations;
+- strict model metadata/input validation;
+- a whole-number projected percentage during the Hand AI percentage test; and
+- uncertainty metadata on simultaneously recorded edge-case candidates.
 
 Hardware-free tests do not establish live camera, projector, external-drive
 throughput, or real-time acceptance. Those checks remain required on the
@@ -361,7 +548,9 @@ Implemented:
 - fixed task directories and date-grouped external JPEG/PNG storage;
 - opt-in bounded collection writers;
 - accepted-destination piece collection;
-- current-only transition-based hand collection;
+- current-only timed and transition-assisted hand collection;
+- DirectML GPU proof-of-concept training and ONNX export;
+- non-authoritative hand-AI percentage projection and edge-case candidate metadata;
 - embedded filtered review with latest-image selection;
 - persistent corrections, deletion, manifests, integrity checks, and quotas;
 - recorded-image demonstration generation; and
@@ -369,9 +558,9 @@ Implemented:
 
 Pending:
 
-- dataset curation and session-grouped split tooling;
-- neural training entry points;
-- offline evaluation reports;
-- shadow inference;
+- broader people, sleeve, lighting, board, and camera diversity;
+- an independently collected held-out test dataset;
+- live-hardware beep and edge-case-collection acceptance;
+- authoritative shadow-mode evaluation;
 - guarded neural assistance; and
 - live hardware acceptance.
