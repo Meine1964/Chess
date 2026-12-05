@@ -1221,6 +1221,35 @@ def test_focus_and_point_without_saved_calibration_shows_full_pattern() -> None:
     assert window._focus_guide_grid is None
 
 
+def test_focus_and_point_uncropped_ignores_saved_calibration() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from src.chess_camera.camera_app import CameraWindow
+    from src.chess_camera.projector import focus_pattern
+
+    saved = SimpleNamespace(
+        result=SimpleNamespace(
+            mapping=SimpleNamespace(
+                projector_grid=_detection(400, 200, 720, 520).grid_points,
+                camera_grid=_detection(600, 300, 1100, 800).grid_points,
+            )
+        ),
+        camera_matches=True,
+    )
+    window = _focus_window(saved)
+
+    with patch("src.chess_camera.camera_app.QMessageBox"):
+        CameraWindow._begin_focus_and_point(window, crop_to_saved=False)
+
+    np.testing.assert_array_equal(
+        window._projector_window.show_pattern.call_args.args[0],
+        focus_pattern(1280, 720),
+    )
+    assert window._focus_guide_grid is None
+    window._calibration_store.load_for_projector.assert_not_called()
+
+
 def test_focus_and_point_ok_returns_to_black_without_calibrating() -> None:
     from unittest.mock import MagicMock
 

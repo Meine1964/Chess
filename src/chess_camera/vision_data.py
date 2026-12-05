@@ -24,12 +24,35 @@ LABELS: dict[str, tuple[str, ...]] = {
     "hand": ("clear", "crossing", "unknown"),
 }
 PIECE_COLOURS = ("white", "black", "none", "unknown")
-BASELINE_LABELS = ("valid", "invalid", "unknown")
+PIECE_TYPES = ("king", "queen", "rook", "bishop", "knight", "pawn", "none", "unknown")
+SQUARE_COLOURS = ("light", "dark", "unknown")
+BOARD_ORIENTATIONS = (
+    "Unknown", "White at bottom", "White at left", "White at top", "White at right",
+)
+SquareInputField = Literal["square_colour"]
 DATASET_FILENAME = "vision.sqlite3"
+DATASET_VERSION = 3
+HAND_IMAGE_SIZE = 512
+JPEG_QUALITY = 95
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def display_quarter_turns(metadata: dict[str, object]) -> int | None:
+    if "display_orientation" in metadata:
+        orientation = metadata["display_orientation"]
+        if orientation in BOARD_ORIENTATIONS[1:]:
+            return BOARD_ORIENTATIONS.index(str(orientation)) - 1
+        return None
+    turns = metadata.get("quarter_turns")
+    return turns if type(turns) is int and turns in range(4) else None
+
+
+def square_colour_input(metadata: dict[str, object]) -> str:
+    value = metadata.get("square_colour", "unknown")
+    return str(value) if value in SQUARE_COLOURS else "unknown"
 
 
 @dataclass(frozen=True)
@@ -116,7 +139,6 @@ class VisionSample:
     metadata: dict[str, object]
     session_id: str
     demo: bool = False
-    baseline_label: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -129,66 +151,14 @@ class StoredSample:
     demo: bool
     metadata: dict[str, object]
     reviewed: bool
-
-    @property
-    def baseline_id(self) -> str | None:
-        value = self.metadata.get("baseline_id")
-        return value if isinstance(value, str) else None
-
-    @property
-    def baseline_label(self) -> str:
-        return str(self.metadata.get("baseline_label", "unknown"))
-
-    @property
-    def baseline_reviewed(self) -> bool:
-        return self.metadata.get("baseline_reviewed") is True
+    created_at: str
 
     @property
     def training_targets(self) -> dict[str, bool]:
         known = not self.demo and self.label != "unknown"
         if self.kind == "occupancy":
             return {"occupancy": known}
-        if (
-            self.baseline_label == "invalid" and not self.reviewed
-            and self.metadata.get("label_source") == "deterministic-black-board-gate"
-        ):
-            known = False
-        return {
-            "current_obstruction": known,
-            "baseline_validity": (
-                not self.demo and self.baseline_id is not None
-                and self.baseline_label != "unknown"
-            ),
-            "comparison": (
-                known and self.baseline_id is not None
-                and self.baseline_label == "valid"
-                and self.metadata.get("baseline_compatible") is True
-            ),
-        }
-
-
-def baseline_identity(image_hash: str, mask_hash: str) -> str:
-    return hashlib.sha256(f"{image_hash}:{mask_hash}".encode("ascii")).hexdigest()
-
-
-def baseline_state(metadata: dict[str, object], identity: str) -> dict[str, object]:
-    label = metadata.get("baseline_label", "unknown")
-    original = metadata.get("original_baseline_label", label)
-    history = metadata.get("baseline_revisions", [])
-    if metadata.get("baseline_schema_version", 1) != 1:
-        raise ValueError("Unsupported baseline metadata version.")
-    if label not in BASELINE_LABELS or original not in BASELINE_LABELS:
-        raise ValueError("Invalid baseline label.")
-    if not isinstance(history, list):
-        raise ValueError("Invalid baseline revision history.")
-    return {
-        "baseline_schema_version": 1, "baseline_id": identity, "baseline_label": label,
-        "original_baseline_label": original,
-        "baseline_label_source": metadata.get("baseline_label_source", "not-recorded"),
-        "baseline_label_strength": metadata.get("baseline_label_strength", "unknown"),
-        "baseline_reviewed": metadata.get("baseline_reviewed") is True,
-        "baseline_revisions": history,
-    }
+        return {"current_obstruction": known}
 
 
 class VisionDataset:
@@ -200,7 +170,7 @@ class VisionDataset:
             row = connection.execute(
                 "SELECT version, identity FROM dataset"
             ).fetchone()
-            if row is None or row[0] != 1:
+            if row is None or row[0] != DATASET_VERSION:
                 raise ValueError("Unsupported or incomplete vision dataset.")
             self.identity = UUID(str(row[1])).hex
             if self.identity != row[1]:
@@ -226,7 +196,9 @@ class VisionDataset:
                     PRAGMA foreign_keys = ON;
                     CREATE TABLE dataset(version INTEGER, identity TEXT);
                     CREATE TABLE assets(
-                        hash TEXT PRIMARY KEY, png BLOB NOT NULL);
+                        hash TEXT PRIMARY KEY,
+                        path TEXT NOT NULL UNIQUE,
+                        bytes INTEGER NOT NULL);
                     CREATE TABLE samples(
                         id TEXT PRIMARY KEY, kind TEXT NOT NULL,
                         label TEXT NOT NULL, original_label TEXT NOT NULL,
@@ -246,7 +218,8 @@ class VisionDataset:
                     """
                 )
                 connection.execute(
-                    "INSERT INTO dataset VALUES (1, ?)", (uuid4().hex,)
+                    "INSERT INTO dataset VALUES (?, ?)",
+                    (DATASET_VERSION, uuid4().hex),
                 )
         except (OSError, sqlite3.Error):
             path.unlink(missing_ok=True)
@@ -271,23 +244,24 @@ class VisionDataset:
             connection.close()
 
     def save(self, samples: list[VisionSample], quota_bytes: int) -> list[str]:
-        encoded: list[tuple[VisionSample, dict[str, tuple[str, bytes]]]] = []
+        encoded: list[
+            tuple[
+                VisionSample,
+                dict[str, ImageArray | Mask],
+                dict[str, tuple[str, bytes, str]],
+            ]
+        ] = []
         for sample in samples:
             if sample.kind not in LABELS or sample.label not in LABELS[sample.kind]:
                 raise ValueError("Invalid sample label.")
             roles = set(sample.images)
-            expected = {"crop", "valid"} if sample.kind == "occupancy" else {
-                "current", "current_valid"
-            }
-            if sample.kind == "hand" and "baseline" in roles:
-                expected |= {"baseline", "baseline_valid"}
+            expected = (
+                {"crop", "valid"}
+                if sample.kind == "occupancy"
+                else {"current", "current_valid"}
+            )
             if roles != expected:
                 raise ValueError("Missing or unexpected sample image roles.")
-            if sample.baseline_label not in BASELINE_LABELS or (
-                sample.baseline_label != "unknown"
-                and (sample.kind != "hand" or "baseline" not in roles)
-            ):
-                raise ValueError("Baseline labels require a baseline image.")
             for role, image in sample.images.items():
                 if image.dtype != np.uint8:
                     raise ValueError("Sample images must use uint8 pixels.")
@@ -300,101 +274,118 @@ class VisionDataset:
                 [("crop", "valid")] if sample.kind == "occupancy" else
                 [("current", "current_valid")]
             )
-            if sample.kind == "hand" and "baseline" in roles:
-                pairs.append(("baseline", "baseline_valid"))
             for image_role, mask_role in pairs:
                 if sample.images[image_role].shape[:2] != sample.images[mask_role].shape:
                     raise ValueError("Image and validity mask dimensions differ.")
-            if sample.kind == "hand" and "baseline" in roles and (
-                sample.images["baseline"].shape != sample.images["current"].shape
-            ):
-                raise ValueError("Baseline and current dimensions differ.")
-            assets: dict[str, tuple[str, bytes]] = {}
-            for role, image in sample.images.items():
-                success, png = cv2.imencode(".png", image)
+            stored_images = dict(sample.images)
+            if sample.kind == "hand":
+                stored_images = {
+                    role: np.asarray(cv2.resize(
+                        image,
+                        (HAND_IMAGE_SIZE, HAND_IMAGE_SIZE),
+                        interpolation=(
+                            cv2.INTER_NEAREST
+                            if "valid" in role
+                            else cv2.INTER_AREA
+                        ),
+                    ), dtype=np.uint8)
+                    for role, image in sample.images.items()
+                }
+            assets: dict[str, tuple[str, bytes, str]] = {}
+            for role, image in stored_images.items():
+                extension = ".png" if "valid" in role else ".jpg"
+                parameters = (
+                    []
+                    if extension == ".png"
+                    else [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
+                )
+                success, encoded_image = cv2.imencode(
+                    extension, image, parameters,
+                )
                 if not success:
                     raise ValueError(f"Could not encode {role}.")
-                data = png.tobytes()
-                assets[role] = (hashlib.sha256(data).hexdigest(), data)
-            encoded.append((sample, assets))
+                data = encoded_image.tobytes()
+                assets[role] = (
+                    hashlib.sha256(data).hexdigest(), data, extension,
+                )
+            encoded.append((sample, stored_images, assets))
         estimated = sum(
-            len(data) for _, assets in encoded for _, data in assets.values()
+            len(data)
+            for _, _, assets in encoded
+            for _, data, _ in assets.values()
         )
         if shutil.disk_usage(self.path.parent).free < estimated + 8_000_000:
             raise OSError("Insufficient free space on the dataset drive.")
         identifiers: list[str] = []
-        with self._connect() as connection:
-            for sample, assets in encoded:
-                identifier = uuid4().hex
-                connection.execute(
-                    "INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
-                    (identifier, sample.kind, sample.label, sample.label,
-                     sample.session_id, int(sample.demo),
-                     json.dumps({
-                         **sample.metadata,
-                         "asset_shapes": {
-                             role: list(image.shape)
-                             for role, image in sample.images.items()
-                         },
-                     }, allow_nan=False), utc_now()),
-                )
-                for role, (digest, data) in assets.items():
+        new_asset_paths: list[Path] = []
+        try:
+            with self._connect() as connection:
+                for sample, stored_images, assets in encoded:
+                    identifier = uuid4().hex
+                    captured_at = datetime.now().astimezone()
+                    created = captured_at.isoformat()
+                    date_directory = self.path.parent / captured_at.date().isoformat()
                     connection.execute(
-                        "INSERT OR IGNORE INTO assets VALUES (?, ?)", (digest, data)
+                        "INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                        (identifier, sample.kind, sample.label, sample.label,
+                         sample.session_id, int(sample.demo),
+                         json.dumps({
+                             **sample.metadata,
+                             "asset_shapes": {
+                                 role: list(image.shape)
+                                 for role, image in stored_images.items()
+                             },
+                         }, allow_nan=False), created),
                     )
-                    connection.execute(
-                        "INSERT INTO sample_assets VALUES (?, ?, ?)",
-                        (identifier, role, digest),
-                    )
-                if sample.kind == "hand":
-                    metadata = dict(sample.metadata)
-                    if "baseline" in assets:
-                        identity = baseline_identity(
-                            assets["baseline"][0], assets["baseline_valid"][0],
-                        )
-                        metadata["baseline_label"] = sample.baseline_label
-                        state = baseline_state(metadata, identity)
-                        members = self._baseline_members(connection, identifier)
-                        others = [member for member in members if member != identifier]
-                        if others:
-                            previous = json.loads(connection.execute(
-                                "SELECT metadata FROM samples WHERE id = ?", (others[0],),
-                            ).fetchone()[0])
-                            if not isinstance(previous, dict):
-                                raise ValueError("Invalid shared baseline metadata.")
-                            existing = baseline_state(previous, identity)
-                            automatic = metadata.get("baseline_label_source") == (
-                                "deterministic-baseline-proposal"
+                    for role, (digest, data, extension) in assets.items():
+                        existing = connection.execute(
+                            "SELECT path FROM assets WHERE hash=?",
+                            (digest,),
+                        ).fetchone()
+                        if existing is None:
+                            relative_path = (
+                                Path(captured_at.date().isoformat())
+                                / f"{identifier}-{role}{extension}"
                             )
-                            if (
-                                sample.baseline_label != "unknown"
-                                and existing["baseline_label"] != "unknown"
-                                and sample.baseline_label != existing["baseline_label"]
-                                and not (existing["baseline_reviewed"] and automatic)
-                            ):
-                                raise ValueError("Conflicting labels for a shared baseline.")
-                            state = existing
-                        self._write_baseline_state(connection, members, state)
-                    elif (
-                        metadata.get("baseline_label", "unknown") != "unknown"
-                        or metadata.get("baseline_id") is not None
-                    ):
-                        raise ValueError("Missing baseline cannot have a validity label.")
-                identifiers.append(identifier)
-            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
-            pages = connection.execute("PRAGMA page_count").fetchone()[0]
-            free_pages = connection.execute("PRAGMA freelist_count").fetchone()[0]
-            if (pages - free_pages) * page_size > quota_bytes:
-                raise OSError("Dataset quota reached; collection paused.")
+                            asset_path = self.path.parent / relative_path
+                            date_directory.mkdir(parents=True, exist_ok=True)
+                            temporary_path = asset_path.with_suffix(
+                                extension + ".tmp"
+                            )
+                            try:
+                                temporary_path.write_bytes(data)
+                                temporary_path.replace(asset_path)
+                            finally:
+                                temporary_path.unlink(missing_ok=True)
+                            new_asset_paths.append(asset_path)
+                            connection.execute(
+                                "INSERT INTO assets VALUES (?, ?, ?)",
+                                (digest, str(relative_path), len(data)),
+                            )
+                        connection.execute(
+                            "INSERT INTO sample_assets VALUES (?, ?, ?)",
+                            (identifier, role, digest),
+                        )
+                    identifiers.append(identifier)
+                page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+                pages = connection.execute("PRAGMA page_count").fetchone()[0]
+                free_pages = connection.execute("PRAGMA freelist_count").fetchone()[0]
+                asset_bytes = connection.execute(
+                    "SELECT COALESCE(SUM(bytes), 0) FROM assets"
+                ).fetchone()[0]
+                if asset_bytes + (pages - free_pages) * page_size > quota_bytes:
+                    raise OSError("Dataset quota reached; collection paused.")
+        except (OSError, ValueError, sqlite3.Error):
+            for path in new_asset_paths:
+                path.unlink(missing_ok=True)
+            raise
         return identifiers
 
     def records(self, *, training_only: bool = False) -> list[StoredSample]:
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT s.id, kind, label, original_label, session, demo, "
-                "metadata, reviewed, b.hash, m.hash FROM samples s "
-                "LEFT JOIN sample_assets b ON b.sample=s.id AND b.role='baseline' "
-                "LEFT JOIN sample_assets m ON m.sample=s.id AND m.role='baseline_valid' "
+                "metadata, created, reviewed FROM samples s "
                 "ORDER BY created, s.rowid"
             ).fetchall()
         result: list[StoredSample] = []
@@ -405,21 +396,9 @@ class VisionDataset:
                 or row[3] not in LABELS[row[1]] or not isinstance(metadata, dict)
             ):
                 raise ValueError("Invalid stored sample schema or label.")
-            if row[1] == "hand":
-                if (row[8] is None) != (row[9] is None):
-                    raise ValueError("Incomplete stored baseline assets.")
-                if row[8] is not None:
-                    metadata.update(baseline_state(
-                        metadata, baseline_identity(row[8], row[9]),
-                    ))
-                elif (
-                    metadata.get("baseline_label", "unknown") != "unknown"
-                    or metadata.get("baseline_id") is not None
-                ):
-                    raise ValueError("Missing baseline has a validity label.")
             item = StoredSample(
                 row[0], row[1], row[2], row[3], row[4], bool(row[5]),
-                metadata, bool(row[7]),
+                metadata, bool(row[8]), row[7],
             )
             if not training_only or any(item.training_targets.values()):
                 result.append(item)
@@ -430,8 +409,9 @@ class VisionDataset:
     ) -> dict[str, ImageArray | Mask]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT role, assets.hash, png FROM sample_assets "
-                "JOIN assets ON assets.hash = sample_assets.hash WHERE sample = ?",
+                "SELECT role, assets.hash, path FROM sample_assets "
+                "JOIN assets ON assets.hash = sample_assets.hash "
+                "WHERE sample = ?",
                 (sample_id,),
             ).fetchall()
         if roles is not None:
@@ -441,139 +421,96 @@ class VisionDataset:
         if not rows:
             raise ValueError("Sample has no image assets.")
         result: dict[str, ImageArray | Mask] = {}
-        for role, digest, data in rows:
+        for role, digest, relative_path in rows:
+            path = (self.path.parent / relative_path).resolve()
+            if not path.is_relative_to(self.path.parent):
+                raise ValueError(f"Invalid image asset path: {role}.")
+            mask = "valid" in role
+            expected_suffix = ".png" if mask else ".jpg"
+            if path.suffix.lower() != expected_suffix:
+                raise ValueError(f"Invalid image asset format: {role}.")
+            try:
+                data = path.read_bytes()
+            except OSError as error:
+                raise ValueError(
+                    f"Unreadable image asset: {role}: {error}"
+                ) from error
             if hashlib.sha256(data).hexdigest() != digest:
                 raise ValueError(f"Corrupt image asset: {role}.")
-            image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+            signature_valid = (
+                data.startswith(b"\x89PNG\r\n\x1a\n")
+                if mask
+                else data.startswith(b"\xff\xd8\xff")
+            )
+            if not signature_valid:
+                raise ValueError(f"Invalid image asset format: {role}.")
+            image = cv2.imdecode(
+                np.frombuffer(data, np.uint8),
+                cv2.IMREAD_GRAYSCALE if mask else cv2.IMREAD_COLOR,
+            )
             if image is None:
                 raise ValueError(f"Unreadable image asset: {role}.")
             result[role] = np.asarray(image, dtype=np.uint8)
         return result
 
-    def _baseline_members(
-        self, connection: sqlite3.Connection, sample_id: str,
-    ) -> tuple[str, ...]:
-        rows = connection.execute(
-            "SELECT other.sample FROM sample_assets b "
-            "JOIN sample_assets m ON m.sample=b.sample AND m.role='baseline_valid' "
-            "JOIN sample_assets other ON other.hash=b.hash AND other.role='baseline' "
-            "JOIN sample_assets om ON om.sample=other.sample "
-            "AND om.role='baseline_valid' AND om.hash=m.hash "
-            "JOIN samples s ON s.id=other.sample AND s.kind='hand' "
-            "WHERE b.sample=? AND b.role='baseline' ORDER BY other.sample",
-            (sample_id,),
-        ).fetchall()
-        return tuple(row[0] for row in rows)
-
-    def baseline_members(self, sample_id: str) -> tuple[str, ...]:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT kind FROM samples WHERE id=?", (sample_id,),
-            ).fetchone()
-            if row is None or row[0] != "hand":
-                raise ValueError("A hand observation is required.")
-            return self._baseline_members(connection, sample_id)
-
-    def _write_baseline_state(
-        self, connection: sqlite3.Connection, members: tuple[str, ...],
-        state: dict[str, object],
-    ) -> None:
-        for member in members:
-            metadata = json.loads(connection.execute(
-                "SELECT metadata FROM samples WHERE id=?", (member,),
-            ).fetchone()[0])
-            if not isinstance(metadata, dict):
-                raise ValueError("Invalid shared baseline metadata.")
-            metadata.update(state)
-            connection.execute(
-                "UPDATE samples SET metadata=? WHERE id=?",
-                (json.dumps(metadata, allow_nan=False), member),
-            )
-
     def review(
-        self, sample_id: str, label: str, *, piece_colour: str | None = None,
-        baseline_label: str | None = None,
-        confirmed_baseline_members: tuple[str, ...] | None = None,
+        self, sample_id: str, label: str | None = None, *, piece_colour: str | None = None,
+        piece_type: str | None = None,
     ) -> None:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT kind, metadata FROM samples WHERE id = ?", (sample_id,)
             ).fetchone()
-            if row is None or label not in LABELS[row[0]]:
+            if row is None or label is not None and label not in LABELS[row[0]]:
                 raise ValueError("Missing sample or invalid review label.")
+            if label is None:
+                raise ValueError("Choose a current label.")
             metadata = json.loads(row[1])
             if not isinstance(metadata, dict):
                 raise ValueError("Invalid sample metadata.")
-            if baseline_label is not None:
-                if row[0] != "hand" or baseline_label not in BASELINE_LABELS:
-                    raise ValueError("Invalid baseline review label.")
-                members = self._baseline_members(connection, sample_id)
-                if not members:
-                    raise ValueError("Cannot review a missing baseline.")
-                hashes = connection.execute(
-                    "SELECT hash FROM sample_assets WHERE sample=? "
-                    "AND role IN ('baseline', 'baseline_valid') ORDER BY role",
-                    (sample_id,),
-                ).fetchall()
-                state = baseline_state(
-                    metadata, baseline_identity(hashes[0][0], hashes[1][0]),
-                )
-                changed = baseline_label != state["baseline_label"] or (
-                    baseline_label != "unknown" and not state["baseline_reviewed"]
-                )
-                if changed:
-                    if (
-                        confirmed_baseline_members is not None
-                        and members != confirmed_baseline_members
-                        or len(members) > 1 and confirmed_baseline_members is None
-                    ):
-                        raise ValueError(
-                            "Shared baseline links need confirmation; reload and confirm "
-                            "the linked observations before saving."
-                        )
-                    history = state["baseline_revisions"]
-                    if not isinstance(history, list):
-                        raise ValueError("Invalid baseline revision history.")
-                    history.append({
-                        "previous": state["baseline_label"],
-                        "previous_source": state["baseline_label_source"],
-                        "label": baseline_label, "source": "reviewer",
-                        "created": utc_now(), "observation": sample_id,
-                    })
-                    state.update({
-                        "baseline_label": baseline_label,
-                        "baseline_label_source": "reviewer", "baseline_reviewed": True,
-                        "baseline_label_strength": "reviewed",
-                    })
-                    self._write_baseline_state(connection, members, state)
-                    metadata.update(state)
             if row[0] == "hand":
                 metadata["current_label_source"] = "reviewer"
                 metadata["current_label_strength"] = "reviewed"
-            if piece_colour is not None:
-                if row[0] != "occupancy" or piece_colour not in PIECE_COLOURS:
-                    raise ValueError("Invalid piece colour for this example.")
+            targets = (
+                ("piece_colour", piece_colour, PIECE_COLOURS, "piece colour"),
+                ("piece_type", piece_type, PIECE_TYPES, "piece type"),
+            )
+            for field, value, choices, title in targets:
+                if value is not None and (row[0] != "occupancy" or value not in choices):
+                    raise ValueError(f"Invalid {title} for this example.")
+            if row[0] == "occupancy":
+                colour = piece_colour if piece_colour is not None else metadata.get(
+                    "piece_colour", "unknown",
+                )
+                kind = piece_type if piece_type is not None else metadata.get(
+                    "piece_type", "unknown",
+                )
+                if colour not in PIECE_COLOURS or kind not in PIECE_TYPES:
+                    raise ValueError("Invalid stored piece colour or type.")
                 if (
-                    label == "empty" and piece_colour in ("white", "black")
-                    or label == "occupied" and piece_colour == "none"
+                    label == "empty" and (
+                        colour not in ("none", "unknown") or kind not in ("none", "unknown")
+                    )
+                    or label == "occupied" and (colour == "none" or kind == "none")
                 ):
                     raise ValueError(
                         "Conflicting labels: empty needs none/unknown; "
-                        "occupied needs white/black/unknown."
+                        "occupied needs a piece colour/type or unknown."
                     )
-                if piece_colour != metadata.get("piece_colour", "unknown"):
-                    history = metadata.setdefault("piece_colour_revisions", [])
+            for field, value, _choices, title in targets:
+                if value is not None and value != metadata.get(field, "unknown"):
+                    history = metadata.setdefault(f"{field}_revisions", [])
                     if not isinstance(history, list):
-                        raise ValueError("Invalid piece-colour revision history.")
+                        raise ValueError(f"Invalid {title} revision history.")
                     history.append({
-                        "previous": metadata.get("piece_colour"),
-                        "previous_source": metadata.get("piece_colour_source"),
-                        "label": piece_colour, "source": "reviewer",
+                        "previous": metadata.get(field),
+                        "previous_source": metadata.get(f"{field}_source"),
+                        "label": value, "source": "reviewer",
                         "created": utc_now(),
                     })
-                    metadata["piece_colour"] = piece_colour
-                    metadata["piece_colour_source"] = "reviewer"
+                    metadata[field] = value
+                    metadata[f"{field}_source"] = "reviewer"
             connection.execute(
                 "UPDATE samples SET label = ?, metadata = ?, reviewed = 1 WHERE id = ?",
                 (label, json.dumps(metadata, allow_nan=False), sample_id),
@@ -582,15 +519,57 @@ class VisionDataset:
                 "INSERT INTO revisions VALUES (?, ?, ?)", (sample_id, label, utc_now())
             )
 
+    def review_input(
+        self, sample_id: str, field: SquareInputField, value: str,
+    ) -> dict[str, object]:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT kind, metadata FROM samples WHERE id=?", (sample_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Missing observation.")
+            if row[0] != "occupancy":
+                raise ValueError(
+                    "Only occupancy observations have square colour input."
+                )
+            if field != "square_colour" or value not in SQUARE_COLOURS:
+                raise ValueError("Invalid input field or value.")
+            metadata = json.loads(row[1])
+            if not isinstance(metadata, dict):
+                raise ValueError("Invalid sample metadata.")
+            history = metadata.setdefault("input_revisions", [])
+            sources = metadata.setdefault("input_sources", {})
+            if not isinstance(history, list) or not isinstance(sources, dict):
+                raise ValueError("Invalid input revision metadata.")
+            source = "reviewer"
+            if value != metadata.get(field) or source != sources.get(field):
+                history.append({
+                    "field": field, "previous": metadata.get(field),
+                    "previous_source": sources.get(field, "capture-metadata"),
+                    "value": value, "source": source, "created": utc_now(),
+                })
+            sources[field] = source
+            metadata[field] = value
+            connection.execute(
+                "UPDATE samples SET metadata=? WHERE id=?",
+                (json.dumps(metadata, allow_nan=False), sample_id),
+            )
+        return metadata
+
     def summary(self) -> str:
         with self._connect() as connection:
             count = connection.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
             page_size = connection.execute("PRAGMA page_size").fetchone()[0]
             pages = connection.execute("PRAGMA page_count").fetchone()[0]
             free_pages = connection.execute("PRAGMA freelist_count").fetchone()[0]
+            asset_bytes = connection.execute(
+                "SELECT COALESCE(SUM(bytes), 0) FROM assets"
+            ).fetchone()[0]
         return (
-            f"{count} examples; {(pages - free_pages) * page_size / 1_000_000:.1f} MB "
-            f"active DB pages ({self.path.stat().st_size / 1_000_000:.1f} MB file)."
+            f"{count} examples; "
+            f"{(asset_bytes + (pages - free_pages) * page_size) / 1_000_000:.1f} MB "
+            "images and index."
         )
 
     def discard(
@@ -600,6 +579,7 @@ class VisionDataset:
         if (sample_id is None) == (session_id is None):
             raise ValueError("Choose exactly one sample or session to discard.")
         field, value = ("id", sample_id) if sample_id else ("session", session_id)
+        orphan_paths: list[Path] = []
         with self._connect() as connection:
             rows = connection.execute(
                 f"SELECT id FROM samples WHERE {field} = ?", (value,)
@@ -609,9 +589,18 @@ class VisionDataset:
                 [(row[0], reason, utc_now()) for row in rows],
             )
             connection.execute(f"DELETE FROM samples WHERE {field} = ?", (value,))
+            orphan_paths = [
+                self.path.parent / row[0]
+                for row in connection.execute(
+                    "SELECT path FROM assets WHERE hash NOT IN "
+                    "(SELECT hash FROM sample_assets)"
+                ).fetchall()
+            ]
             connection.execute(
                 "DELETE FROM assets WHERE hash NOT IN (SELECT hash FROM sample_assets)"
             )
+        for path in orphan_paths:
+            path.unlink(missing_ok=True)
         return len(rows)
 
     def export_manifest(self, destination: Path) -> None:
@@ -620,31 +609,30 @@ class VisionDataset:
         records = self.records()
         with self._connect() as connection:
             assets = connection.execute(
-                "SELECT sample, role, sample_assets.hash, length(png) "
+                "SELECT sample, role, sample_assets.hash, bytes "
                 "FROM sample_assets JOIN assets ON assets.hash = sample_assets.hash"
             ).fetchall()
         hashes: dict[str, dict[str, object]] = {}
         for sample_id, role, digest, size in assets:
             hashes.setdefault(sample_id, {})[role] = {
-                "sha256": digest, "png_bytes": size,
+                "sha256": digest, "bytes": size,
             }
         temporary = destination.with_suffix(destination.suffix + ".tmp")
         try:
             temporary.write_text(
                 "\n".join(
                     json.dumps({
-                        "schema_version": 2, "id": item.sample_id,
+                        "schema_version": DATASET_VERSION, "id": item.sample_id,
                         "kind": item.kind, "label": item.label,
                         "original_label": item.original_label,
                         "session": item.session_id, "demo": item.demo,
                         "reviewed": item.reviewed, "metadata": item.metadata,
                         "assets": hashes.get(item.sample_id, {}),
-                        "baseline_id": item.baseline_id,
-                        "baseline_present": item.baseline_id is not None,
-                        "baseline_label": item.baseline_label if item.kind == "hand" else None,
-                        "baseline_reviewed": item.baseline_reviewed,
                         "training_targets": item.training_targets,
-                        "baseline_split_group": item.baseline_id,
+                        "square_inputs": {
+                            "schema_version": DATASET_VERSION,
+                            "square_colour": square_colour_input(item.metadata),
+                        } if item.kind == "occupancy" else None,
                     }, allow_nan=False)
                     for item in records
                 ) + "\n", encoding="utf-8",
@@ -667,7 +655,6 @@ def demonstration_samples(
         "transform": view.transform.tolist(),
         "camera_grid": grid.tolist(),
         "ring_coverage": ring_coverage(view),
-        "baseline_compatible": True,
     }
     samples: list[VisionSample] = []
     for row, column in ((0, 0), (0, 7), (3, 3), (4, 4), (7, 0), (7, 7)):
@@ -678,19 +665,25 @@ def demonstration_samples(
              "parity": (row + column) % 2, "valid_fraction": coverage(valid)},
             session, True,
         ))
-    baseline, valid = view.ring()
-    current = baseline.copy()
+    clear, valid = view.ring()
+    crossing = clear.copy()
     # Deliberately artificial, for exercising review rather than training.
     p = view.pixels_per_square
-    cv2.rectangle(current, (5 * p, 0), (6 * p, 3 * p - 1), (80, 140, 190), -1)
-    current[valid == 0] = 0
+    cv2.rectangle(
+        crossing,
+        (5 * p, 0),
+        (6 * p, 3 * p - 1),
+        (80, 140, 190),
+        -1,
+    )
+    crossing[valid == 0] = 0
     for image, label, synthetic in (
-        (baseline, "clear", False), (current, "crossing", True),
+        (clear, "clear", False),
+        (crossing, "crossing", True),
     ):
         samples.append(VisionSample(
             "hand", label,
-            {"baseline": baseline, "current": image,
-             "baseline_valid": valid, "current_valid": valid},
+            {"current": image, "current_valid": valid},
             {**common, "synthetic_overlay": synthetic,
              "label_source": "demo-proposal-not-ground-truth"},
             session, True,

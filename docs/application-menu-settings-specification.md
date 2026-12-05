@@ -14,29 +14,76 @@ main window.
 ### Tools: Vision data foundation
 
 - **Vision data...** opens a modeless normalized-view and opt-in collection
-  window. It does not change gameplay, calibrate, or start collection by itself.
-- **Review vision labels...** opens the modeless image-and-label correction
-  tool for occupancy and paired hand examples, without requiring hardware.
-  Labels use dropdowns and save together with **Save and next**. Labels and
+  and embedded labelling window. It does not change gameplay, calibrate, or
+  start collection by itself. The application uses the fixed
+  `vision-data/hand-detection` and `vision-data/piece-detection` directories;
+  no folder or collection-phase selection is required.
+- The same window corrects piece-detection and hand-detection examples;
+  labelling shall not open a separate window.
+  Label selections save immediately without advancing; there is no Save button.
+  Occupancy and piece colour remain consistent, remembering the previous piece
+  colour when toggling Empty/Occupied within the same observation. This
+  temporary choice is cleared on changing observations or closing the tool. Labels and
   their semantic summary remain visible without scrolling; raw metadata is
   available separately through **Technical details...**.
-  Separate titled groups identify read-only **Model inputs** (images/masks,
-  square colour, location) and editable **Model outputs** (occupancy and piece
-  colour, or independent current-obstruction and baseline-validity labels for
-  hand examples). Projector state and colour
-  provenance remain in technical details, not the main label panel.
+  Separate titled groups identify **Model inputs** (images/masks,
+  square colour, location) and editable **Model outputs** (occupancy, piece
+  colour, and piece type, or the current-obstruction label for hand examples).
+  Projector state and colour
+  provenance remain in technical details, not the main label panel. Location
+  has side-by-side **Column** (a-h/unknown), then **Row** (1-8/unknown) entries,
+  both supporting typing and dropdown selection, above square colour. Partial locations retain
+  the missing coordinate as unknown. Only valid entries can be saved.
+  Technical details contains derived numeric
+  file/rank inputs and read-only horizontal/vertical perspective and ranged elevation,
+  with **Unknown** and a reason when calibrated angles are unavailable.
+  These are capture inputs, not editable output labels. Camera-relative
+  coordinates remain in technical details.
+  Square colour and square name are editable capture corrections and save
+  immediately without reviewing output labels. A known name also sets colour;
+  conflicting colour edits are rejected with guidance to correct/clear the name.
+  Both datasets show **unverified** square-local **Horizontal perspective**
+  (Left/Middle/Right), **Vertical perspective** (Front/Middle/Back), and
+  **Elevation** directly in the main input panel. Middle spans -15 through
+  +15 degrees on each axis. Front/back refer to the displayed crop's bottom/top
+  edges, not White/Black sides. Elevation choices show their ranges:
+  Shallow (0 to <30 deg), Oblique (30 to <70 deg), Overhead (70 to 90 deg).
+  These descriptions never substitute for
+  numeric angles. Technical details remains read-only. Input revisions preserve
+  previous values/provenance; failed writes restore stored selections.
+  Images display White at the bottom using recorded orientation. **White in
+  source** permits a remembered per-example viewing correction, including for
+  older hand/demo examples; unknown orientation is explicitly marked.
+  Perspective words rotate with the display and save back in source axes.
+  Stored pixels, square identities, and output review status remain unchanged.
+  Recorded previews remember manual orientation per image/grid contents.
+  Piece type offers king/queen/rook/bishop/knight/pawn/none/unknown for future
+  recognition training. New captures prefill it from the accepted logical
+  position; existing records without a type remain unknown. Type, colour, and
+  occupancy save atomically and consistently. Empty/Occupied toggling restores
+  the previous type/colour only within the current picture. This adds data
+  labels, not a new neural model or gameplay authority.
   There is no redundant **Images** text row. **Previous/Next** stop at the
-  filtered-list boundaries without wrapping; saving the final example stays
-  on it, with the button labelled **Save**.
-  Hand observations show **Linked baseline** on the left and **Current
-  observation** on the right, with a shared observation counter/identity.
-  Shared baseline edits require confirmation of their affected count.
-  A missing or unreadable baseline disables only its label field, leaving a
-  readable current image available for independent review.
-  The last selected dataset directory is remembered across application
-  restarts and reopened when the reviewer is invoked. Both vision dataset
-  choosers reuse it; unavailable storage is reported without creating a
-  replacement dataset or starting collection.
+  filtered-list boundaries without wrapping. A horizontal scrollbar directly
+  beneath the image moves quickly through the filtered pictures and remains
+  synchronized with the current picture. **First** jumps directly to the first
+  matching picture without changing the active filters.
+  Hand observations show only **Current observation** and the
+  **Current obstruction** label. Hand training data has no linked reference
+  image or reference-validity control. Failed writes restore stored selections
+  and report the outcome.
+  Dataset, date, and label-state filters are shown next to each other without
+  a separate **Label:** caption. One **Start recording / Stop recording**
+  toggle replaces separate start and pause controls. The coloured
+  **Stop recording** button is the sole recording-state indicator; no separate
+  **RECORDING** label duplicates it. Hand recording captures immediately and
+  then once per second without depending on gate transitions.
+  Primary labels are displayed with shortcut numbers. For hand detection these
+  are **1: clear**, **2: crossed**, and **3: unknown**; the numbers are UI
+  shortcuts and are not stored as model labels. Pressing a number saves the
+  semantic label and immediately shows the next matching image without wrapping.
+  The labelling area shows the latest image by default and provides
+  **Today / All dates** and **Unlabelled / All labels** filters.
 
 See [Neural vision data and recognition](./neural-vision-data-and-recognition-specification.md).
 
@@ -117,7 +164,9 @@ poll; a changed ongoing-game set may prompt again.
 
 ### 2.5 Calibration
 
-- **Focus and point camera...**
+- **Focus and point camera** submenu
+  - **Cropped to previous calibration...**
+  - **Full screen (not cropped)...**
 - **Full calibration** (works with or without pieces on the board)
 - **Validate calibration**
 - **Cancel calibration**
@@ -127,7 +176,31 @@ action. Existing availability rules shall continue to enable and disable the
 matching menu actions. Moving a command shall not change its operational
 behavior.
 
-### 2.6 Silent pop-ups
+### 2.6 Diagnostics
+
+- The always-visible **Diagnostics** menu shall contain **Capture raw camera
+  frame**.
+- The command shall copy and save the latest camera frame through an
+  independently testable capture service. It shall not run board detection,
+  change the displayed preview, alter gameplay, operate the projector, or
+  change calibration.
+- A successful capture shall use the existing bounded diagnostic-capture
+  storage and report the exact `diagnostics/<capture-directory>` location in
+  the camera status. Its metadata shall identify the active camera and record
+  that no board-detection result belongs to the raw capture.
+- If no camera frame is available, the command shall save nothing and report
+  that condition in the camera status. Storage failures shall be shown
+  explicitly and shall not be reported as successful captures.
+
+Acceptance criteria:
+
+1. The menu and command are available without enabling a developer setting.
+2. Capturing writes an unmodified copy of the latest frame and camera metadata.
+3. Invoking the command never calls the board detector.
+4. No-frame and storage-failure paths leave application state unchanged apart
+   from their visible status/error reporting.
+
+### 2.7 Silent pop-ups
 
 No pop-up shall play a sound, because the application runs next to a chess
 game. Message, warning, error, and confirmation pop-ups shall therefore show

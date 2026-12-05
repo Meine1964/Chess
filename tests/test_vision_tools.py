@@ -1,14 +1,16 @@
+import json
 import os
-import sqlite3
+from time import monotonic
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
+import cv2
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox,
-    QPlainTextEdit,
+    QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow,
+    QPlainTextEdit, QPushButton,
 )
 from PySide6.QtCore import QPoint, QRect, QSettings, Qt
 from PySide6.QtTest import QTest
@@ -33,6 +35,10 @@ def vision_settings(tmp_path, monkeypatch):
             super().__init__(str(tmp_path / "vision.ini"), QSettings.Format.IniFormat)
 
     monkeypatch.setattr("src.chess_camera.vision_tools.QSettings", IsolatedSettings)
+    monkeypatch.setattr(
+        "src.chess_camera.vision_tools._VISION_DATA_ROOT",
+        tmp_path / "vision-data",
+    )
     return IsolatedSettings()
 
 
@@ -48,6 +54,160 @@ def dataset(tmp_path):
     return result
 
 
+def choose(combo, text):
+    index = combo.findText(text)
+    if index < 0:
+        index = combo.findData(text)
+    assert index >= 0
+    combo.setCurrentIndex(index)
+    combo.activated.emit(index)
+
+
+def oriented_sample(kind, turns):
+    size = 512 if kind == "hand" else 32
+    scale = size // 32
+    image = np.full((size, size, 3), 80, np.uint8)
+    image[2 * scale:5 * scale, 14 * scale:19 * scale] = 20
+    image[27 * scale:30 * scale, 14 * scale:19 * scale] = 255
+    valid = np.full((size, size), 255, np.uint8)
+    valid[scale, scale] = 0
+    if kind == "hand":
+        image[8 * scale:24 * scale, 8 * scale:24 * scale] = 0
+        valid[8 * scale:24 * scale, 8 * scale:24 * scale] = 0
+    image = np.ascontiguousarray(np.rot90(image, -turns))
+    valid = np.ascontiguousarray(np.rot90(valid, -turns))
+    images = (
+        {"crop": image, "valid": valid} if kind == "occupancy" else
+        {"current": image, "current_valid": valid}
+    )
+    return VisionSample(kind, "unknown", images, {"quarter_turns": turns}, "oriented")
+
+
+@pytest.mark.parametrize("kind", ["occupancy", "hand"])
+@pytest.mark.parametrize("turns", range(4))
+def test_review_rotates_pictures_and_masks_without_changing_source(
+    application, tmp_path, kind, turns,
+):
+    dataset = VisionDataset.create(tmp_path)
+    original = oriented_sample(kind, turns)
+    dataset.save([original], 20_000_000)
+    dialog = VisionReviewDialog(dataset=dataset)
+    try:
+        for control in [dialog.after]:
+            rendered = control.original.toImage()
+            scale = 16 if kind == "hand" else 1
+            assert rendered.pixelColor(16 * scale, 28 * scale).red() >= 250
+            assert rendered.pixelColor(16 * scale, 3 * scale).red() <= 25
+            assert rendered.pixelColor(scale, scale).getRgb()[:3] == (
+                (120, 0, 120) if kind == "occupancy" else (60, 0, 60)
+            )
+        assert "White at bottom" in dialog.observation_group.title()
+        stored = dataset.records()[0]
+        assert stored.metadata["quarter_turns"] == turns
+        assert not stored.reviewed
+        for role, image in dataset.images(stored.sample_id).items():
+            if "valid" in role:
+                assert np.array_equal(image, original.images[role])
+            else:
+                difference = np.abs(
+                    image.astype(np.int16)
+                    - original.images[role].astype(np.int16)
+                )
+                assert float(np.mean(difference)) < 3
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_live_preview_rotates_images_and_overlays_in_all_modes(
+    application, monkeypatch, mode,
+):
+    window = QMainWindow()
+    tools = install_vision_tools(window)
+    frame = np.full((300, 300, 3), 80, np.uint8)
+    frame[:100] = 200
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(80, 220, 9)[None, :]
+    grid[:, :, 1] = np.linspace(80, 220, 9)[:, None]
+    monkeypatch.setattr(tools, "live_source", lambda: (frame, grid))
+    images = []
+    monkeypatch.setattr(
+        "src.chess_camera.vision_tools.show_image",
+        lambda label, image: images.append(image.copy()),
+    )
+    dialog = VisionDataDialog(tools)
+    try:
+        dialog.show()
+        dialog.view_mode.setCurrentIndex(mode)
+        dialog.refresh_preview()
+        unknown = images[-1]
+        assert "Orientation unknown" in dialog.details.text()
+        window._board_quarter_turns = 2
+        dialog.refresh_preview()
+        actual = images[-1].copy()
+        expected = np.rot90(unknown, 2).copy()
+        if mode == 0:
+            yellow = (0, 255, 255)
+            # Upright text is redrawn; exclude its antialiased yellow pixels.
+            text_pixels = (
+                ((actual[:, :, 1] == actual[:, :, 2]) & (actual[:, :, 1] > actual[:, :, 0]))
+                | ((expected[:, :, 1] == expected[:, :, 2])
+                   & (expected[:, :, 1] > expected[:, :, 0]))
+            )
+            actual[text_pixels] = expected[text_pixels] = 0
+            glyph = np.zeros((30, 50, 3), np.uint8)
+            cv2.putText(glyph, "0,0", (4, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.4, yellow, 1)
+            assert np.array_equal(
+                np.all(images[-1][900:930, 900:950] == yellow, axis=2),
+                np.all(glyph == yellow, axis=2),
+            )
+        assert np.array_equal(actual, expected)
+        assert "White at bottom" in dialog.details.text()
+    finally:
+        dialog.preview_timer.stop()
+        dialog.close()
+        window.close()
+
+
+def test_recorded_preview_remembers_orientation_only_for_matching_contents(
+    application, tmp_path, monkeypatch,
+):
+    window = QMainWindow()
+    tools = install_vision_tools(window)
+    frame = np.full((300, 300, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(80, 220, 9)[None, :]
+    grid[:, :, 1] = np.linspace(80, 220, 9)[:, None]
+    image_path, grid_path = tmp_path / "frame.png", tmp_path / "grid.json"
+    assert cv2.imwrite(str(image_path), frame)
+    grid_path.write_text(json.dumps({"board": {"camera_grid": grid.tolist()}}))
+    paths = iter([str(image_path), str(grid_path)] * 3)
+    monkeypatch.setattr(
+        QFileDialog, "getOpenFileName", lambda *args, **kwargs: (next(paths), ""),
+    )
+    dialog = VisionDataDialog(tools)
+    try:
+        dialog.load_recorded()
+        choose(dialog.preview_orientation, "White at top")
+    finally:
+        dialog.preview_timer.stop()
+        dialog.close()
+    reopened = VisionDataDialog(tools)
+    try:
+        reopened.load_recorded()
+        assert reopened.preview_orientation.currentText() == "White at top"
+        assert reopened.preview_turns() == 2
+        frame[0, 0] = 100
+        assert cv2.imwrite(str(image_path), frame)
+        reopened.load_recorded()
+        assert reopened.preview_orientation.currentIndex() == 0
+        assert reopened.preview_turns() is None
+    finally:
+        reopened.preview_timer.stop()
+        reopened.close()
+        window.close()
+
+
 def test_tools_menu_is_passive_until_explicit_user_action(application):
     window = QMainWindow()
     tools = install_vision_tools(window)
@@ -58,9 +218,11 @@ def test_tools_menu_is_passive_until_explicit_user_action(application):
         assert not tools.timer.isActive()
         menu = window.menuBar().actions()[0].menu()
         assert [action.text() for action in menu.actions()] == [
-            "Vision data...", "Review vision labels...",
+            "Vision data...",
         ]
-        menu.actions()[1].trigger()
+        menu.actions()[0].trigger()
+        assert tools.dialog is not None
+        assert tools.dialog.isVisible()
         assert tools.reviewer is not None
         assert tools.reviewer.isVisible()
         assert tools.collector is None
@@ -106,13 +268,13 @@ def test_review_reopen_next_and_empty_dataset(application, dataset, tmp_path):
     empty = VisionReviewDialog(dataset=VisionDataset.create(tmp_path / "empty"))
     try:
         assert len(reopened.records) == 8
-        assert not empty.accept_button.isEnabled()
+        assert not empty.primary_label.isEnabled()
         assert not empty.previous_button.isEnabled()
         assert not empty.next_button.isEnabled()
         empty.navigate(-1)
         empty.navigate(1)
         assert empty.current() is None
-        empty.accept_label()
+        empty.set_label(0)
         empty.discard()
     finally:
         reopened.close()
@@ -128,48 +290,224 @@ def test_disabled_observers_do_not_access_gameplay_state():
     assert vars(window) == {}
 
 
-def test_review_buttons_and_keyboard_do_not_close_the_dialog(application, dataset):
+@pytest.mark.parametrize(
+    "mode, has_lichess",
+    [("diagnostic", False), ("offline-game", False), ("offline-game", True)],
+)
+def test_collection_snapshot_and_hand_capture_work_in_all_modes(
+    application, monkeypatch, mode, has_lichess,
+):
+    window = QMainWindow()
+    tools = install_vision_tools(window)
+    window._vision_tools = tools
+    frame = np.full((300, 300, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(50, 250, 9)[None, :]
+    grid[:, :, 1] = np.linspace(50, 250, 9)[:, None]
+    window._alignment_monitor = SimpleNamespace(output_mode="black")
+    window._lichess_game_controller = (
+        SimpleNamespace(game_id="game123") if has_lichess else None
+    )
+    window._game_mode = mode
+    window._legal_game = SimpleNamespace()
+    window._piece_synchronizer = SimpleNamespace()
+    window._board_quarter_turns = 0
+    window._board_edge_hand_gate = SimpleNamespace(released=False)
+    monkeypatch.setattr(tools, "live_source", lambda: (frame, grid))
+    hand_calls = []
+    tools.collector = SimpleNamespace()
+    tools.hand_collector = SimpleNamespace(
+        active=True,
+        hand=lambda item: hand_calls.append(item),
+    )
+    tools.collecting = True
+    try:
+        capture = tools.snapshot({(6, 4): "P"}, {(4, 4): "P"})
+        assert capture is not None
+        assert capture.position == {(4, 4): "P"}
+        assert capture.previous == {(6, 4): "P"}
+        vision_hand_observation(window, True)
+        vision_hand_observation(window, False)
+        assert [item.crossing for item in hand_calls] == [True, False]
+        assert all(item.turns == 0 for item in hand_calls)
+        assert all(np.array_equal(item.frame, frame) for item in hand_calls)
+        assert all(np.array_equal(item.grid, grid) for item in hand_calls)
+    finally:
+        window.close()
+
+
+def test_user_selection_saves_immediately_without_save_button_or_advancing(
+    application, dataset,
+):
     dialog = VisionReviewDialog(dataset=dataset)
     try:
         dialog.kind.setCurrentIndex(1)
         dialog.show()
         application.processEvents()
         identifier = dialog.current().sample_id
-        dialog.primary_label.setCurrentText("occupied")
-        QTest.mouseClick(dialog.accept_button, Qt.MouseButton.LeftButton)
+        dialog.primary_label.setFocus()
+        QTest.keyClick(dialog.primary_label, Qt.Key.Key_Up)
         stored = next(item for item in dataset.records() if item.sample_id == identifier)
         assert stored.label == "occupied"
-        next_identifier = dialog.current().sample_id
+        assert dialog.current().sample_id == identifier
+        assert not any("Save" in button.text() for button in dialog.findChildren(QPushButton))
         QTest.keyClick(dialog, Qt.Key.Key_Return)
         application.processEvents()
-        stored = next(item for item in dataset.records() if item.sample_id == next_identifier)
-        assert stored.reviewed
+        assert dialog.current().sample_id == identifier
         assert dialog.isVisible()
     finally:
         dialog.close()
 
 
-def test_dropdown_drafts_save_together_and_navigation_discards(application, dataset):
+def test_dropdowns_save_consistent_labels_and_navigation_preserves_them(application, dataset):
     dialog = VisionReviewDialog(dataset=dataset)
     try:
         dialog.kind.setCurrentIndex(1)
         identifier = dialog.current().sample_id
-        dialog.primary_label.setCurrentText("occupied")
-        dialog.piece_colour.setCurrentText("white")
-        assert not dataset.records()[0].reviewed
+        choose(dialog.piece_colour, "white")
+        stored = dataset.records()[0]
+        assert stored.reviewed
+        assert stored.label == "occupied"
+        assert stored.metadata["piece_colour"] == "white"
         dialog.navigate(1)
         dialog.navigate(-1)
-        assert dialog.primary_label.currentText() == "unknown"
-        assert dialog.piece_colour.currentText() == "unknown"
-        dialog.primary_label.setCurrentText("occupied")
-        dialog.piece_colour.setCurrentText("black")
-        dialog.accept_label()
+        assert dialog.primary_label.currentData() == "occupied"
+        assert dialog.piece_colour.currentText() == "white"
+        choose(dialog.piece_colour, "black")
         stored = next(item for item in dataset.records() if item.sample_id == identifier)
         assert stored.label == "occupied"
         assert stored.metadata["piece_colour"] == "black"
         assert stored.metadata["piece_colour_source"] == "reviewer"
-        dialog.navigate(-1)
         assert dialog.piece_colour.currentText() == "black"
+        assert dialog.current().sample_id == identifier
+        choose(dialog.piece_colour, "none")
+        assert dataset.records()[0].label == "empty"
+        choose(dialog.primary_label, "occupied")
+        assert dataset.records()[0].metadata["piece_colour"] == "black"
+        choose(dialog.piece_colour, "unknown")
+        assert dataset.records()[0].label == "occupied"
+        choose(dialog.primary_label, "unknown")
+        assert dataset.records()[0].label == "unknown"
+        assert dataset.records()[0].metadata["piece_colour"] == "unknown"
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize("colour", ["white", "black"])
+def test_empty_occupied_remembers_colour_and_type_only_until_another_picture(
+    application, dataset, tmp_path, colour,
+):
+    source = dataset.records()[0]
+    labelled = VisionDataset.create(tmp_path / "colours")
+    labelled.save([VisionSample(
+        "occupancy", "occupied", dataset.images(source.sample_id),
+        {"piece_colour": colour, "piece_type": "knight"}, "colours",
+    ), VisionSample(
+        "occupancy", "empty", dataset.images(source.sample_id),
+        {"piece_colour": "none", "piece_type": "none"}, "colours",
+    )], 20_000_000)
+    dialog = VisionReviewDialog(dataset=labelled)
+    try:
+        choose(dialog.primary_label, "empty")
+        stored = labelled.records()[0]
+        assert stored.label == "empty" and stored.metadata["piece_colour"] == "none"
+        assert stored.metadata["piece_type"] == "none"
+        choose(dialog.primary_label, "occupied")
+        stored = labelled.records()[0]
+        assert stored.label == "occupied" and stored.metadata["piece_colour"] == colour
+        assert stored.metadata["piece_type"] == "knight"
+        choose(dialog.primary_label, "empty")
+        dialog.navigate(1)
+        choose(dialog.primary_label, "occupied")
+        assert labelled.records()[1].metadata["piece_colour"] == "unknown"
+        assert labelled.records()[1].metadata["piece_type"] == "unknown"
+        dialog.navigate(-1)
+        choose(dialog.primary_label, "occupied")
+        assert labelled.records()[0].metadata["piece_colour"] == "unknown"
+        assert labelled.records()[0].metadata["piece_type"] == "unknown"
+        choose(dialog.piece_colour, colour)
+        choose(dialog.piece_type, "rook")
+        choose(dialog.primary_label, "empty")
+    finally:
+        dialog.close()
+    reopened = VisionReviewDialog(dataset=labelled)
+    try:
+        choose(reopened.primary_label, "occupied")
+        assert labelled.records()[0].metadata["piece_colour"] == "unknown"
+        assert labelled.records()[0].metadata["piece_type"] == "unknown"
+    finally:
+        reopened.close()
+
+
+def test_piece_type_edits_save_immediately_and_keep_output_labels_consistent(application, dataset):
+    dialog = VisionReviewDialog(dataset=dataset)
+    try:
+        identifier = dialog.current().sample_id
+        before = dataset.records()
+        assert dialog.piece_type.currentText() == "unknown"
+        assert dataset.records() == before
+        choose(dialog.piece_type, "king")
+        assert dialog.current().label == "occupied"
+        assert dialog.current().metadata["piece_type"] == "king"
+        choose(dialog.piece_colour, "white")
+        choose(dialog.piece_type, "none")
+        assert dialog.current().label == "empty"
+        assert dialog.piece_colour.currentText() == "none"
+        choose(dialog.piece_type, "pawn")
+        assert dialog.current().label == "occupied"
+        assert dialog.piece_colour.currentText() == "white"
+        choose(dialog.primary_label, "unknown")
+        assert dialog.piece_type.currentText() == "unknown"
+        assert dialog.piece_colour.currentText() == "unknown"
+        assert dialog.current().sample_id == identifier
+        assert dataset.records()[1:] == before[1:]
+    finally:
+        dialog.close()
+
+
+def test_square_colour_saves_immediately_without_reviewing_outputs_and_restores_on_failure(
+    application, dataset, monkeypatch,
+):
+    dialog = VisionReviewDialog(dataset=dataset)
+    try:
+        identifier = dialog.current().sample_id
+        before = dataset.records()[0]
+        choose(dialog.square_colour, "dark")
+        stored = dataset.records()[0]
+        assert stored.metadata["square_colour"] == "dark"
+        assert stored.metadata["input_sources"]["square_colour"] == "reviewer"
+        assert dialog.current().sample_id == identifier
+        assert stored.label == before.label and stored.reviewed == before.reviewed
+        before_failure = dataset.records()
+
+        def fail(*args):
+            raise OSError("Drive disconnected")
+
+        monkeypatch.setattr(dataset, "review_input", fail)
+        choose(dialog.square_colour, "light")
+        assert dialog.square_colour.currentText() == "dark"
+        assert "Drive disconnected" in dialog.status.text()
+        assert dataset.records() == before_failure
+    finally:
+        dialog.close()
+
+
+def test_invalid_saved_square_colour_can_be_corrected(application, dataset, tmp_path):
+    source = dataset.records()[0]
+    invalid = VisionDataset.create(tmp_path / "invalid-input")
+    invalid.save([VisionSample(
+        "occupancy", "unknown", dataset.images(source.sample_id),
+        {"square_colour": "incorrect-value"}, "invalid-input",
+    )], 20_000_000)
+    dialog = VisionReviewDialog(dataset=invalid)
+    try:
+        assert dialog.square_colour.isEnabled()
+        assert "Invalid saved square colour" in dialog.status.text()
+        choose(dialog.square_colour, "light")
+        stored = invalid.records()[0]
+        assert stored.metadata["square_colour"] == "light"
+        assert stored.metadata["input_revisions"][0]["previous"] == "incorrect-value"
+        assert not stored.reviewed
     finally:
         dialog.close()
 
@@ -194,33 +532,37 @@ def test_review_labels_fit_without_scrolling_and_details_are_separate(
         assert dialog.size().height() == 640
         for field in (
             dialog.output_group, dialog.observation_group, dialog.after_caption,
-            dialog.primary_label, dialog.primary_label_title,
-            dialog.accept_button, dialog.description, dialog.status,
-            *((dialog.input_group, dialog.piece_colour, dialog.square_colour, dialog.location)
+            dialog.picture_scrollbar, dialog.primary_label, dialog.primary_label_title,
+            dialog.description, dialog.status,
+            *((dialog.input_group, dialog.piece_colour, dialog.piece_type,
+               dialog.square_colour)
               if kind == 1 else ()),
-            *((dialog.before_caption, dialog.baseline_label) if kind == 2 else ()),
         ):
             bounds = QRect(field.mapTo(dialog, QPoint()), field.size())
             assert field.isVisible()
             assert dialog.rect().contains(bounds)
         assert dialog.piece_colour.isEnabled() == (kind == 1)
         assert dialog.piece_colour.isVisible() == (kind == 1)
+        assert dialog.piece_type.isEnabled() == (kind == 1)
+        assert dialog.piece_type.isVisible() == (kind == 1)
         assert dialog.square_colour.isVisible() == (kind == 1)
-        assert dialog.location.isVisible() == (kind == 1)
         assert dialog.input_group.isVisible() == (kind == 1)
         assert "Images:" not in [label.text() for label in dialog.findChildren(QLabel)]
         assert dialog.primary_label_title.text() == (
-            "Occupancy:" if kind == 1 else "Current obstruction:"
+            "Piece present:" if kind == 1 else "Current obstruction:"
         )
-        assert dialog.baseline_label.isVisible() == (kind == 2)
-        assert dialog.before_panel.isVisible() == (kind == 2)
+        assert not dialog.before_panel.isVisible()
+        layout = dialog.layout()
+        assert (
+            layout.indexOf(dialog.picture_scrollbar)
+            == layout.indexOf(dialog.observation_group) + 1
+        )
         assert dialog.after_caption.text().startswith(
             "Square image" if kind == 1 else "Current observation"
         )
         assert not dialog.findChildren(QPlainTextEdit)
         if kind == 1:
-            assert dialog.location.text() == "Corner: top, left"
-            assert dialog.square_colour.text() == "Not recorded"
+            assert dialog.square_colour.currentText() == "unknown"
         for image in (dialog.before, dialog.after):
             pixmap = image.pixmap()
             if pixmap is not None and not pixmap.isNull():
@@ -249,27 +591,36 @@ def test_navigation_and_saving_stop_at_filtered_boundaries(application, dataset,
         application.processEvents()
         first = dialog.current().sample_id
         assert not dialog.previous_button.isEnabled()
+        assert not dialog.first_button.isEnabled()
         assert dialog.next_button.isEnabled()
-        draft = "occupied" if kind == 1 else "crossing"
-        dialog.primary_label.setCurrentText(draft)
+        assert dialog.picture_scrollbar.minimum() == 0
+        assert dialog.picture_scrollbar.maximum() == len(dialog.records) - 1
+        assert dialog.picture_scrollbar.value() == 0
+        last_by_scrollbar = dialog.records[-1].sample_id
+        dialog.picture_scrollbar.setValue(dialog.picture_scrollbar.maximum())
+        assert dialog.current().sample_id == last_by_scrollbar
+        assert dialog.first_button.isEnabled()
+        dialog.first_button.click()
+        assert dialog.current().sample_id == first
+        assert dialog.picture_scrollbar.value() == 0
+        label = "occupied" if kind == 1 else "crossing"
+        choose(dialog.primary_label, label)
         dialog.navigate(-1)
         QTest.keyClick(dialog, Qt.Key.Key_Left)
         assert dialog.current().sample_id == first
-        assert dialog.primary_label.currentText() == draft
+        assert dialog.primary_label.currentData() == label
         dialog.navigate(len(dialog.records))
         last = dialog.current().sample_id
         assert dialog.previous_button.isEnabled()
         assert not dialog.next_button.isEnabled()
-        assert dialog.accept_button.text() == "Save (Enter)"
-        dialog.primary_label.setCurrentText(draft)
+        choose(dialog.primary_label, label)
         dialog.navigate(1)
         QTest.keyClick(dialog, Qt.Key.Key_Right)
         assert dialog.current().sample_id == last
-        assert dialog.primary_label.currentText() == draft
-        dialog.accept_label()
+        assert dialog.primary_label.currentData() == label
         assert dialog.current().sample_id == last
         stored = next(item for item in dataset.records() if item.sample_id == last)
-        assert stored.label == draft
+        assert stored.label == label
         assert stored.reviewed
         dialog.discard()
         assert dialog.index == len(dialog.records) - 1
@@ -289,8 +640,7 @@ def test_single_example_can_save_without_navigation(application, dataset, tmp_pa
         identifier = dialog.current().sample_id
         assert not dialog.previous_button.isEnabled()
         assert not dialog.next_button.isEnabled()
-        dialog.primary_label.setCurrentText("occupied")
-        dialog.accept_label()
+        choose(dialog.primary_label, "occupied")
         assert dialog.current().sample_id == identifier
         assert single.records()[0].label == "occupied"
         assert not dialog.previous_button.isEnabled()
@@ -314,14 +664,13 @@ def test_stored_inputs_and_targets_are_grouped_without_exposing_audit_fields(
     dialog = VisionReviewDialog(dataset=labelled)
     try:
         assert dialog.input_group.isAncestorOf(dialog.square_colour)
-        assert dialog.input_group.isAncestorOf(dialog.location)
-        assert not dialog.input_group.findChildren(QComboBox)
+        assert dialog.input_group.findChildren(QComboBox) == [dialog.square_colour]
         assert dialog.output_group.isAncestorOf(dialog.primary_label)
         assert dialog.output_group.isAncestorOf(dialog.piece_colour)
-        assert dialog.primary_label.currentText() == "occupied"
+        assert dialog.output_group.isAncestorOf(dialog.piece_type)
+        assert dialog.primary_label.currentData() == "occupied"
         assert dialog.piece_colour.currentText() == "black"
-        assert dialog.square_colour.text() == "dark"
-        assert dialog.location.text() == "Corner: top, right"
+        assert dialog.square_colour.currentText() == "dark"
         main_texts = [label.text() for label in dialog.findChildren(QLabel)]
         assert "Colour source:" not in main_texts
         assert "Projector state:" not in main_texts
@@ -336,135 +685,64 @@ def test_stored_inputs_and_targets_are_grouped_without_exposing_audit_fields(
         dialog.close()
 
 
-def test_hand_captions_and_navigation_follow_current_images_and_their_references(
+def test_hand_captions_and_navigation_follow_current_images(
     application, tmp_path,
 ):
-    dataset = VisionDataset.create(tmp_path / "linked")
+    dataset = VisionDataset.create(tmp_path / "current")
     samples = []
     mask = np.full((48, 48), 255, np.uint8)
-    for baseline_colour, current_colour in ((20, 80), (40, 160), (20, 180)):
+    for current_colour in (80, 160, 180):
         samples.append(VisionSample(
             "hand", "unknown",
-            {"baseline": np.full((48, 48, 3), baseline_colour, np.uint8),
-             "current": np.full((48, 48, 3), current_colour, np.uint8),
-             "baseline_valid": mask, "current_valid": mask},
-            {}, "linked", True,
+            {"current": np.full((48, 48, 3), current_colour, np.uint8),
+             "current_valid": mask},
+            {}, "current", True,
         ))
     identifiers = dataset.save(samples, 1_000_000)
     dialog = VisionReviewDialog(dataset=dataset)
     try:
-        for index, (baseline_colour, current_colour) in enumerate(
-            ((20, 80), (40, 160), (20, 180))
-        ):
+        for index, current_colour in enumerate((80, 160, 180)):
             assert dialog.current().sample_id == identifiers[index]
-            assert dialog.before.original.toImage().pixelColor(0, 0).red() == baseline_colour
             assert dialog.after.original.toImage().pixelColor(0, 0).red() == current_colour
-            assert dialog.before_caption.text().startswith("Linked baseline")
             assert dialog.after_caption.text() == "Current observation"
             assert f"Observation {index + 1} of 3" in dialog.observation_group.title()
-            assert f"({2 if index != 1 else 1} observations)" in dialog.before_caption.text()
             dialog.navigate(1)
         assert dialog.current().sample_id == identifiers[-1]
     finally:
         dialog.close()
 
 
-def test_shared_baseline_review_confirmation_can_cancel_without_saving(
-    application, dataset, monkeypatch,
-):
-    dialog = VisionReviewDialog(dataset=dataset)
-    try:
-        dialog.kind.setCurrentIndex(2)
-        dialog.index = 0
-        dialog.display()
-        identifier = dialog.current().sample_id
-        before = dataset.records()
-        dialog.primary_label.setCurrentText("crossing")
-        dialog.baseline_label.setCurrentText("invalid")
-        questions = []
-
-        def decline(*args):
-            questions.append(args[2])
-            return QMessageBox.StandardButton.No
-
-        monkeypatch.setattr(QMessageBox, "question", decline)
-        dialog.accept_label()
-        assert "2 observations" in questions[0]
-        assert dataset.records() == before
-        assert dialog.current().sample_id == identifier
-        assert dialog.baseline_label.currentText() == "invalid"
-        monkeypatch.setattr(
-            QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes,
-        )
-        other = next(
-            item for item in dialog.records if item.sample_id != identifier
-        )
-        dialog.accept_label()
-        records = {item.sample_id: item for item in dataset.records()}
-        assert records[identifier].label == "crossing"
-        assert records[other.sample_id].label == other.label
-        assert all(item.baseline_label == "invalid" for item in records.values()
-                   if item.kind == "hand")
-        assert len(records) == 8
-    finally:
-        dialog.close()
-
-
-@pytest.mark.parametrize("corrupt", [False, True])
-def test_unavailable_baseline_does_not_prevent_current_label_review(
-    application, dataset, tmp_path, corrupt,
-):
-    source = next(item for item in dataset.records() if item.label == "crossing")
-    images = dataset.images(source.sample_id)
-    if not corrupt:
-        images = {role: image for role, image in images.items() if role.startswith("current")}
-    isolated = VisionDataset.create(tmp_path / "unavailable")
-    identifier = isolated.save([VisionSample(
-        "hand", "unknown", images, {}, "unavailable",
-    )], 20_000_000)[0]
-    if corrupt:
-        with sqlite3.connect(isolated.path) as connection:
-            connection.execute(
-                "UPDATE assets SET png=? WHERE hash=(SELECT hash FROM sample_assets "
-                "WHERE sample=? AND role='baseline')", (b"corrupt", identifier),
-            )
-    dialog = VisionReviewDialog(dataset=isolated)
-    try:
-        assert dialog.primary_label.isEnabled()
-        assert dialog.accept_button.isEnabled()
-        assert not dialog.baseline_label.isEnabled()
-        assert "current image can" in dialog.status.text()
-        assert "baseline" in dialog.before.text().lower()
-        dialog.primary_label.setCurrentText("clear")
-        dialog.accept_label()
-        stored = isolated.records()[0]
-        assert stored.label == "clear"
-        assert stored.baseline_label == "unknown"
-        assert stored.training_targets["current_obstruction"]
-        assert not stored.training_targets["baseline_validity"]
-    finally:
-        dialog.close()
-
-
-def test_review_save_failure_keeps_draft_and_current_sample(
+def test_review_save_failure_restores_stored_labels_and_allows_retry(
     application, dataset, monkeypatch,
 ):
     dialog = VisionReviewDialog(dataset=dataset)
     try:
         dialog.kind.setCurrentIndex(1)
         identifier = dialog.current().sample_id
-        dialog.primary_label.setCurrentText("occupied")
-        dialog.piece_colour.setCurrentText("white")
+        choose(dialog.piece_colour, "white")
+        choose(dialog.piece_type, "king")
+        review = dataset.review
+        before = dataset.records()
 
         def fail(*args, **kwargs):
             raise OSError("Drive disconnected")
 
         monkeypatch.setattr(dataset, "review", fail)
-        dialog.accept_label()
+        choose(dialog.primary_label, "empty")
         assert dialog.current().sample_id == identifier
-        assert dialog.primary_label.currentText() == "occupied"
+        assert dialog.primary_label.currentData() == "occupied"
         assert dialog.piece_colour.currentText() == "white"
+        assert dialog.piece_type.currentText() == "king"
         assert "Drive disconnected" in dialog.status.text()
+        assert dataset.records() == before
+        monkeypatch.setattr(dataset, "review", review)
+        choose(dialog.primary_label, "empty")
+        assert dataset.records()[0].label == "empty"
+        assert dataset.records()[0].metadata["piece_colour"] == "none"
+        assert dataset.records()[0].metadata["piece_type"] == "none"
+        choose(dialog.primary_label, "occupied")
+        assert dataset.records()[0].metadata["piece_colour"] == "white"
+        assert dataset.records()[0].metadata["piece_type"] == "king"
     finally:
         dialog.close()
 
@@ -475,7 +753,7 @@ def test_hand_coverage_warning_ignores_masked_centre(
 ):
     hand = next(item for item in dataset.records() if item.kind == "hand")
     images = dataset.images(hand.sample_id)
-    for role in ("baseline_valid", "current_valid"):
+    for role in ("current_valid",):
         mask = images[role]
         height, width = mask.shape
         mask[:] = 255
@@ -491,123 +769,161 @@ def test_hand_coverage_warning_ignores_masked_centre(
         dialog.close()
 
 
-def test_review_remembers_dataset_across_instances_and_honours_explicit_dataset(
-    application, dataset, tmp_path, monkeypatch,
-):
-    directories = []
-
-    def choose(_parent, _title, directory):
-        directories.append(directory)
-        return str(dataset.path.parent)
-
-    monkeypatch.setattr(QFileDialog, "getExistingDirectory", choose)
-    first = VisionReviewDialog()
-    try:
-        first.open_dataset()
-        assert first.dataset.path == dataset.path
-        first.open_dataset()
-        assert directories == ["", str(dataset.path.parent)]
-    finally:
-        first.close()
-    restored = VisionReviewDialog()
-    explicit = VisionDataset.create(tmp_path / "explicit")
-    supplied = VisionReviewDialog(dataset=explicit)
-    try:
-        assert restored.dataset.path == dataset.path
-        assert len(restored.records) == 8
-        assert supplied.dataset.path == explicit.path
-        assert supplied.records == []
-    finally:
-        restored.close()
-        supplied.close()
-
-
-def test_cancelled_and_invalid_dataset_selections_preserve_remembered_directory(
-    application, dataset, tmp_path, monkeypatch, vision_settings,
-):
-    key = "vision/lastDatasetDirectory"
-    vision_settings.setValue(key, str(dataset.path.parent))
-    dialog = VisionReviewDialog()
-    try:
-        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: "")
-        dialog.open_dataset()
-        assert vision_settings.value(key) == str(dataset.path.parent)
-        invalid = tmp_path / "missing"
-        monkeypatch.setattr(
-            QFileDialog, "getExistingDirectory", lambda *args: str(invalid),
-        )
-        dialog.open_dataset()
-        assert "Could not open dataset" in dialog.status.text()
-        assert vision_settings.value(key) == str(dataset.path.parent)
-        assert dialog.dataset.path == dataset.path
-        assert not invalid.exists()
-    finally:
-        dialog.close()
-
-
-def test_unavailable_remembered_dataset_is_reported_without_recreation(
-    application, dataset, vision_settings,
-):
-    key = "vision/lastDatasetDirectory"
-    vision_settings.setValue(key, str(dataset.path.parent))
-    dataset.path.unlink()
-    dialog = VisionReviewDialog()
-    try:
-        assert dialog.dataset is None
-        assert dialog.records == []
-        assert "Could not reopen dataset" in dialog.status.text()
-        assert str(dataset.path.parent) in dialog.status.text()
-        assert not dataset.path.exists()
-        assert vision_settings.value(key) == str(dataset.path.parent)
-    finally:
-        dialog.close()
-
-
-def test_collection_and_review_share_last_directory_without_starting_collection(
-    application, dataset, tmp_path, monkeypatch, vision_settings,
-):
-    key = "vision/lastDatasetDirectory"
-    vision_settings.setValue(key, str(dataset.path.parent))
-    selected = VisionDataset.create(tmp_path / "chosen")
-    directories = []
-
-    def choose(_parent, _title, directory):
-        directories.append(directory)
-        return str(selected.path.parent)
-
-    monkeypatch.setattr(QFileDialog, "getExistingDirectory", choose)
+def test_fixed_detection_folders_and_embedded_labelling(application):
     window = QMainWindow()
     tools = install_vision_tools(window)
     dialog = VisionDataDialog(tools)
     try:
-        dialog.select_dataset()
-        assert directories == [str(dataset.path.parent)]
-        assert tools.dataset.path == selected.path
-        assert vision_settings.value(key) == str(selected.path.parent)
-        tools.show_review()
-        assert tools.reviewer.dataset.path == selected.path
+        assert tools.dataset.path.parent.name == "piece-detection"
+        assert tools.hand_dataset.path.parent.name == "hand-detection"
+        assert tools.dataset.path.parent.parent.name == "vision-data"
+        assert tools.hand_dataset.path.parent.parent.name == "vision-data"
+        assert tools.reviewer is dialog.embedded_review
+        assert not dialog.embedded_review.isWindow()
+        assert dialog.embedded_review.date_filter.currentText() == "Today"
+        assert (
+            dialog.embedded_review.label_filter.currentText()
+            == "Unlabelled"
+        )
+        filters = dialog.embedded_review.filter_layout
+        assert filters.indexOf(dialog.review_target) < filters.indexOf(
+            dialog.embedded_review.date_filter
+        ) < filters.indexOf(dialog.embedded_review.label_filter)
+        assert "Label:" not in [
+            label.text() for label in dialog.findChildren(QLabel)
+        ]
+        assert dialog.recording_button.text() == "Start recording"
+        assert not hasattr(dialog, "recording_status")
         assert tools.collector is None
+        assert tools.hand_collector is None
         assert not tools.collecting
-        assert not tools.timer.isActive()
     finally:
         dialog.preview_timer.stop()
         dialog.close()
-        if tools.reviewer is not None:
-            tools.reviewer.close()
         window.close()
 
 
-def test_dataset_location_write_failure_is_visible(application, dataset, monkeypatch):
-    dialog = VisionReviewDialog()
+def test_embedded_labelling_defaults_to_latest_unlabelled_image_today(
+    application,
+):
+    window = QMainWindow()
+    tools = install_vision_tools(window)
+    first = oriented_sample("hand", 0)
+    second = oriented_sample("hand", 0)
+    second.images["current"] = np.full_like(second.images["current"], 160)
+    identifiers = tools.hand_dataset.save(
+        [first, second],
+        20_000_000,
+    )
+    tools.hand_dataset.review(identifiers[0], "clear")
+    dialog = VisionDataDialog(tools)
     try:
-        monkeypatch.setattr(
-            QFileDialog, "getExistingDirectory", lambda *args: str(dataset.path.parent),
-        )
-        monkeypatch.setattr(
-            dialog.settings, "status", lambda: QSettings.Status.AccessError,
-        )
-        dialog.open_dataset()
-        assert dialog.dataset.path == dataset.path
-        assert "location was not saved" in dialog.status.text()
+        review = dialog.embedded_review
+        assert [item.sample_id for item in review.records] == [
+            identifiers[1]
+        ]
+        assert review.current().sample_id == identifiers[1]
+        assert review.after.original.toImage().pixelColor(0, 0).red() == 160
+
+        review.label_filter.setCurrentText("All labels")
+
+        assert [item.sample_id for item in review.records] == identifiers
     finally:
         dialog.close()
+        window.close()
+
+
+def test_numbered_hand_shortcut_saves_and_advances(application, tmp_path):
+    dataset = VisionDataset.create(tmp_path / "shortcuts")
+    identifiers = dataset.save(
+        [oriented_sample("hand", 0), oriented_sample("hand", 0)],
+        20_000_000,
+    )
+    dialog = VisionReviewDialog(dataset=dataset)
+    try:
+        dialog.kind.setCurrentIndex(2)
+        dialog.index = 0
+        dialog.display()
+        dialog.show()
+        application.processEvents()
+        assert [
+            dialog.primary_label.itemText(index)
+            for index in range(dialog.primary_label.count())
+        ] == ["1: clear", "2: crossed", "3: unknown"]
+        assert dialog.current().sample_id == identifiers[0]
+
+        QTest.keyClick(dialog, Qt.Key.Key_2)
+
+        stored = {
+            item.sample_id: item for item in dataset.records()
+        }
+        assert stored[identifiers[0]].label == "crossing"
+        assert dialog.current().sample_id == identifiers[1]
+    finally:
+        dialog.close()
+
+
+def test_recording_uses_one_coloured_toggle_and_captures_immediately(
+    application, tmp_path, monkeypatch,
+):
+    window = QMainWindow()
+    tools = install_vision_tools(window)
+    frame = np.full((400, 400, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(100, 300, 9)[None, :]
+    grid[:, :, 1] = np.linspace(100, 300, 9)[:, None]
+    monkeypatch.setattr(tools, "live_source", lambda: (frame, grid))
+    tools.hand_dataset = VisionDataset.create(tmp_path / "hand-recording")
+    dialog = VisionDataDialog(tools)
+    try:
+        dialog.collection_target.setCurrentText("Hand detection")
+        dialog.recording_button.click()
+        assert tools.collecting
+        assert dialog.recording_button.text() == "Stop recording"
+        assert "#b71c1c" in dialog.recording_button.styleSheet()
+        assert tools.hand_capture_timer.isActive()
+        assert tools.hand_capture_timer.interval() == 1000
+        deadline = monotonic() + 3
+        while not tools.hand_dataset.records() and monotonic() < deadline:
+            QTest.qWait(20)
+        records = tools.hand_dataset.records()
+        assert len(records) == 1
+        assert records[0].label == "unknown"
+        assert records[0].metadata["projector_state"] == "unknown"
+
+        dialog.recording_button.click()
+        assert not tools.collecting
+        assert dialog.recording_button.text() == "Start recording"
+        assert not dialog.recording_button.styleSheet()
+        assert not tools.hand_capture_timer.isActive()
+    finally:
+        tools.pause()
+        for collector in tools.collectors:
+            collector.close(wait=True)
+        dialog.close()
+        window.close()
+
+
+def test_hand_collection_can_run_without_a_piece_dataset(
+    application, tmp_path, monkeypatch,
+):
+    window = QMainWindow()
+    tools = install_vision_tools(window)
+    frame = np.full((300, 300, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(50, 250, 9)[None, :]
+    grid[:, :, 1] = np.linspace(50, 250, 9)[:, None]
+    monkeypatch.setattr(tools, "live_source", lambda: (frame, grid))
+    tools.hand_dataset = VisionDataset.create(tmp_path / "hand-only")
+    try:
+        tools.start(20_000_000, target="hand")
+
+        assert tools.collector is None
+        assert tools.hand_collector is not None
+        assert tools.hand_collector.active
+        assert tools.collecting
+    finally:
+        tools.pause()
+        if tools.hand_collector is not None:
+            tools.hand_collector.close(wait=True)
+        window.close()

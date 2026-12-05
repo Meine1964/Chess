@@ -175,6 +175,93 @@ def test_stable_menu_preferences_are_persisted() -> None:
     window._update_projected_turn_indicator.assert_called_once_with()
 
 
+def test_raw_camera_capture_uses_service_without_changing_preview() -> None:
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    frame = np.full((2, 3, 3), 17, dtype=np.uint8)
+    device = MagicMock()
+    device.description.return_value = "Test Camera"
+    capture = MagicMock()
+    capture.capture.return_value = Path("diagnostics/capture-1")
+    window = SimpleNamespace(
+        _latest_frame=frame,
+        _devices=[device],
+        _active_device_index=0,
+        _raw_camera_capture=capture,
+        _device_key=MagicMock(return_value="test-id"),
+        _camera_status=MagicMock(),
+    )
+
+    CameraWindow._capture_raw_camera_frame(window)
+
+    capture.capture.assert_called_once_with(
+        frame,
+        camera_name="Test Camera",
+        camera_id="test-id",
+    )
+    window._camera_status.setText.assert_called_once_with(
+        "Raw camera frame saved to diagnostics/capture-1."
+    )
+
+
+def test_raw_camera_capture_requires_an_available_frame() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    window = SimpleNamespace(
+        _latest_frame=None,
+        _camera_status=MagicMock(),
+    )
+
+    CameraWindow._capture_raw_camera_frame(window)
+
+    window._camera_status.setText.assert_called_once_with(
+        "No camera frame is available for a raw capture."
+    )
+
+
+def test_raw_camera_capture_reports_storage_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    device = MagicMock()
+    device.description.return_value = "Test Camera"
+    capture = MagicMock()
+    capture.capture.side_effect = OSError("disk unavailable")
+    show_message = MagicMock()
+    monkeypatch.setattr(
+        "src.chess_camera.camera_app._show_message",
+        show_message,
+    )
+    window = SimpleNamespace(
+        _latest_frame=np.zeros((2, 3, 3), dtype=np.uint8),
+        _devices=[device],
+        _active_device_index=0,
+        _raw_camera_capture=capture,
+        _device_key=MagicMock(return_value="test-id"),
+        _camera_status=MagicMock(),
+    )
+
+    CameraWindow._capture_raw_camera_frame(window)
+
+    window._camera_status.setText.assert_called_once_with(
+        "Raw camera capture failed: disk unavailable"
+    )
+    show_message.assert_called_once_with(
+        window,
+        "Diagnostic capture failed",
+        "disk unavailable",
+    )
+
+
 def test_created_ai_game_follows_exact_returned_id() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock

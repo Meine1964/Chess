@@ -219,6 +219,8 @@ class BoardDetector:
     """Detect an 8x8 playing plane and reconstruct its equal-square grid."""
 
     _INNER_PATTERN = (7, 7)
+    _MINIMUM_GRID_STEP = 4.0
+    _MAX_QUADRILATERAL_CANDIDATES = 24
     _DETECTION_FLAGS = (
         cv2.CALIB_CB_EXHAUSTIVE
         | cv2.CALIB_CB_ACCURACY
@@ -258,6 +260,11 @@ class BoardDetector:
                 for existing in detections
             ):
                 detections.append(detection)
+
+        if not detections:
+            middle_detection = self._detect_from_visible_middle(gray)
+            if middle_detection is not None:
+                detections.append(middle_detection)
 
         if not detections:
             return None
@@ -352,6 +359,226 @@ class BoardDetector:
             flags=self._FALLBACK_FLAGS,
         )
 
+    def _find_visible_middle_corners(
+        self,
+        gray: ImageArray,
+    ) -> list[FloatArray]:
+        lattices: list[FloatArray] = []
+        for source, flags in (
+            (gray, self._DETECTION_FLAGS),
+            (
+                cv2.createCLAHE(
+                    clipLimit=2.0,
+                    tileGridSize=(8, 8),
+                ).apply(gray),
+                self._FALLBACK_FLAGS,
+            ),
+        ):
+            for pattern in ((7, 5), (5, 7)):
+                found, corners = cv2.findChessboardCornersSB(
+                    source,
+                    pattern,
+                    flags=flags,
+                )
+                if not found or corners is None:
+                    continue
+                points = np.asarray(corners, dtype=np.float32).reshape(
+                    pattern[1],
+                    pattern[0],
+                    2,
+                )
+                if pattern == (5, 7):
+                    points = np.ascontiguousarray(points.transpose(1, 0, 2))
+                lattices.append(points)
+            if lattices:
+                break
+        return lattices
+
+    def _detect_from_visible_middle(
+        self,
+        gray: ImageArray,
+    ) -> BoardDetection | None:
+        lattices = self._find_visible_middle_corners(gray)
+        if not lattices:
+            return None
+
+        grid_model = np.array(
+            [(column, row) for row in range(9) for column in range(9)],
+            dtype=np.float32,
+        )
+        best_key: tuple[float, float] | None = None
+        best_detection: BoardDetection | None = None
+
+        for lattice in lattices:
+            image_points = lattice.reshape(-1, 2)
+            for row_start in (1, 2, 3):
+                model_points = np.array(
+                    [
+                        (column, row)
+                        for row in range(row_start, row_start + 5)
+                        for column in range(1, 8)
+                    ],
+                    dtype=np.float32,
+                )
+                homography, inlier_mask = cv2.findHomography(
+                    model_points,
+                    image_points,
+                    method=cv2.RANSAC,
+                    ransacReprojThreshold=2.0,
+                )
+                if homography is None or inlier_mask is None:
+                    continue
+                typed_inlier_mask = np.asarray(inlier_mask, dtype=np.uint8)
+                if float(np.mean(typed_inlier_mask)) < 0.7:
+                    continue
+
+                grid_points = np.asarray(
+                    cv2.perspectiveTransform(
+                        grid_model.reshape(-1, 1, 2),
+                        homography,
+                    ),
+                    dtype=np.float32,
+                ).reshape(9, 9, 2)
+                if not self._is_valid_grid(grid_points, gray.shape):
+                    continue
+
+                projected_inner = cv2.perspectiveTransform(
+                    model_points.reshape(-1, 1, 2),
+                    homography,
+                ).reshape(-1, 2)
+                residuals = np.linalg.norm(
+                    projected_inner - image_points,
+                    axis=1,
+                )
+                reprojection_error = float(
+                    np.sqrt(np.mean(np.square(residuals)))
+                )
+                if reprojection_error > 4.0:
+                    continue
+
+                placement_score = self._score_visible_middle_placement(
+                    gray,
+                    homography,
+                    row_start,
+                )
+                if placement_score is None:
+                    continue
+
+                candidate_key = (placement_score, -reprojection_error)
+                if best_key is None or candidate_key > best_key:
+                    best_key = candidate_key
+                    confidence = self._calculate_confidence(
+                        grid_points,
+                        typed_inlier_mask,
+                        reprojection_error,
+                        gray.shape,
+                    )
+                    best_detection = BoardDetection(
+                        grid_points=grid_points.astype(np.float32),
+                        confidence=confidence,
+                        reprojection_error=reprojection_error,
+                        method="visible middle corners",
+                        grid_alignment=1.0,
+                    )
+
+        return best_detection
+
+    @staticmethod
+    def _score_visible_middle_placement(
+        gray: ImageArray,
+        homography: cv2.typing.MatLike,
+        row_start: int,
+    ) -> float | None:
+        square_size = 64
+        warped_size = square_size * 10
+        padded_model = np.array(
+            [[-1, -1], [9, -1], [9, 9], [-1, 9]],
+            dtype=np.float32,
+        )
+        padded_camera = np.asarray(
+            cv2.perspectiveTransform(
+                padded_model.reshape(-1, 1, 2),
+                homography,
+            ),
+            dtype=np.float32,
+        ).reshape(4, 2)
+        padded_target = np.array(
+            [
+                [0, 0],
+                [warped_size - 1, 0],
+                [warped_size - 1, warped_size - 1],
+                [0, warped_size - 1],
+            ],
+            dtype=np.float32,
+        )
+        warped = cv2.warpPerspective(
+            gray,
+            cv2.getPerspectiveTransform(padded_camera, padded_target),
+            (warped_size, warped_size),
+        )
+
+        square_medians = np.zeros((8, 8), dtype=np.float32)
+        inset = 8
+        for row in range(8):
+            y0 = (row + 1) * square_size + inset
+            y1 = (row + 2) * square_size - inset
+            for column in range(8):
+                x0 = (column + 1) * square_size + inset
+                x1 = (column + 2) * square_size - inset
+                square_medians[row, column] = float(
+                    np.median(warped[y0:y1, x0:x1])
+                )
+
+        parity = (np.arange(8)[:, None] + np.arange(8)[None, :]) % 2
+        band_medians = square_medians[row_start : row_start + 4, :]
+        band_parity = parity[row_start : row_start + 4, :]
+        first_level = float(np.median(band_medians[band_parity == 0]))
+        second_level = float(np.median(band_medians[band_parity == 1]))
+        band_contrast = abs(second_level - first_level)
+        if band_contrast < 15.0:
+            return None
+
+        contrast_sign = 1.0 if second_level >= first_level else -1.0
+        row_contrast_sum = 0.0
+        for row in range(8):
+            row_first = float(
+                np.median(square_medians[row, parity[row] == 0])
+            )
+            row_second = float(
+                np.median(square_medians[row, parity[row] == 1])
+            )
+            signed = (row_second - row_first) * contrast_sign
+            row_contrast_sum += min(1.0, max(0.0, signed / band_contrast))
+
+        vertical_gradient = np.abs(cv2.Sobel(warped, cv2.CV_32F, 0, 1, ksize=3))
+        top_edge = float(
+            np.median(
+                np.max(
+                    vertical_gradient[
+                        square_size - 2 : square_size + 3,
+                        square_size : warped_size - square_size,
+                    ],
+                    axis=0,
+                )
+            )
+        )
+        bottom_edge = float(
+            np.median(
+                np.max(
+                    vertical_gradient[
+                        warped_size - square_size - 2 : warped_size - square_size + 3,
+                        square_size : warped_size - square_size,
+                    ],
+                    axis=0,
+                )
+            )
+        )
+        boundary_support = min(
+            1.0,
+            min(top_edge, bottom_edge) / (band_contrast + 1.0),
+        )
+        return row_contrast_sum + boundary_support
+
     def _detect_by_quadrilateral(
         self,
         frame: ImageArray,
@@ -369,7 +596,7 @@ class BoardDetector:
             tileGridSize=(8, 8),
         ).apply(gray)
 
-        detections: list[BoardDetection] = []
+        candidates: list[tuple[float, FloatArray]] = []
         kernel = np.ones((3, 3), dtype=np.uint8)
         for source in (gray, normalized):
             for low_threshold, high_threshold in ((30, 90), (50, 150), (80, 200)):
@@ -382,7 +609,15 @@ class BoardDetector:
                 )
                 for contour in contours:
                     contour_area = abs(float(cv2.contourArea(contour)))
-                    if not image_area * 0.04 <= contour_area <= image_area * 0.8:
+                    if contour_area > image_area * 0.8:
+                        continue
+                    _left, _top, contour_width, contour_height = (
+                        cv2.boundingRect(contour)
+                    )
+                    minimum_board_span = (
+                        8 * self._MINIMUM_GRID_STEP
+                    )
+                    if min(contour_width, contour_height) < minimum_board_span:
                         continue
 
                     perimeter = cv2.arcLength(contour, True)
@@ -404,30 +639,59 @@ class BoardDetector:
                                 dtype=np.float32,
                             ).reshape(4, 2)
                         )
-                        corners, grid_alignment = self._refine_grid_corners(
-                            color_frame,
-                            corners,
-                        )
-                        (
-                            corners,
-                            score,
-                            separation,
-                            edge_consistency,
-                        ) = self._best_grid_hypothesis(
-                            color_frame,
-                            corners,
-                        )
-                        detection = self._detection_from_quadrilateral(
-                            corners,
-                            score,
-                            separation,
-                            edge_consistency,
-                            grid_alignment,
-                            gray.shape,
-                        )
-                        if detection is not None:
-                            detections.append(detection)
+                        candidates.append((contour_area, corners))
                         break
+
+        unique_candidates: list[FloatArray] = []
+        for _area, corners in sorted(
+            candidates,
+            key=lambda item: item[0],
+            reverse=True,
+        ):
+            span = float(np.max(np.ptp(corners, axis=0)))
+            duplicate_tolerance = max(4.0, span * 0.03)
+            if any(
+                float(
+                    np.max(
+                        np.linalg.norm(corners - existing, axis=1)
+                    )
+                )
+                <= duplicate_tolerance
+                for existing in unique_candidates
+            ):
+                continue
+            unique_candidates.append(corners)
+            if (
+                len(unique_candidates)
+                >= self._MAX_QUADRILATERAL_CANDIDATES
+            ):
+                break
+
+        detections: list[BoardDetection] = []
+        for corners in unique_candidates:
+            corners, grid_alignment = self._refine_grid_corners(
+                color_frame,
+                corners,
+            )
+            (
+                corners,
+                score,
+                separation,
+                edge_consistency,
+            ) = self._best_grid_hypothesis(
+                color_frame,
+                corners,
+            )
+            detection = self._detection_from_quadrilateral(
+                corners,
+                score,
+                separation,
+                edge_consistency,
+                grid_alignment,
+                gray.shape,
+            )
+            if detection is not None:
+                detections.append(detection)
         return detections
 
     def _detection_from_quadrilateral(
@@ -944,18 +1208,13 @@ class BoardDetector:
         ):
             return False
 
-        outer = grid_points[[0, 0, 8, 8], [0, 8, 8, 0]]
-        board_area = abs(float(cv2.contourArea(outer)))
-        if board_area < width * height * 0.05:
-            return False
-
         horizontal_steps = np.linalg.norm(np.diff(grid_points, axis=1), axis=2)
         vertical_steps = np.linalg.norm(np.diff(grid_points, axis=0), axis=2)
         all_steps = np.concatenate(
             [horizontal_steps.reshape(-1), vertical_steps.reshape(-1)]
         )
         median_step = float(np.median(all_steps))
-        if median_step < 4.0:
+        if median_step < BoardDetector._MINIMUM_GRID_STEP:
             return False
 
         return bool(

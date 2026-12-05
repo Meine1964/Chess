@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -14,6 +15,7 @@ from src.chess_camera.vision_collection import (
 )
 from src.chess_camera.vision_data import (
     VisionDataset, VisionSample, demonstration_samples, normalize_view,
+    display_quarter_turns,
 )
 
 
@@ -36,17 +38,66 @@ def sample(session="session", *, demo=False):
     )
 
 
-def hand_sample(label="unknown", *, baseline=True, baseline_label="unknown", demo=False):
+@pytest.mark.parametrize("metadata, expected", [
+    ({}, None), ({"quarter_turns": True}, None), ({"quarter_turns": 4}, None),
+    ({"quarter_turns": 0}, 0), ({"quarter_turns": 2}, 2),
+    ({"quarter_turns": 2, "display_orientation": "Unknown"}, None),
+    ({"quarter_turns": 2, "display_orientation": "White at left"}, 1),
+    ({"quarter_turns": 2, "display_orientation": "invalid"}, None),
+])
+def test_display_orientation_prefers_explicit_annotation_without_guessing(metadata, expected):
+    assert display_quarter_turns(metadata) == expected
+
+
+def test_hand_orientation_is_retained_for_current_images(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
+    image, grid = recorded_board()
+    grid = grid * 0.6 + 60
+    try:
+        collector.hand(HandCapture(image, grid, False, turns=2))
+        collector.hand(HandCapture(image, grid, True, turns=2))
+        collector.hand(HandCapture(image, grid, False, turns=1))
+        wait_for(lambda: len(dataset.records()) == 3 or collector.failed.is_set())
+        assert not collector.failed.is_set()
+        records = dataset.records()
+        assert [item.metadata["quarter_turns"] for item in records] == [2, 2, 1]
+        assert all(
+            set(dataset.images(item.sample_id))
+            == {"current", "current_valid"}
+            for item in records
+        )
+    finally:
+        collector.close(wait=True)
+
+
+def test_recorded_demo_retains_selected_orientation(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
+    image, grid = recorded_board()
+    try:
+        collector.recorded_demo(image, grid * 0.6 + 60, turns=2)
+        wait_for(lambda: collector.closed.is_set())
+        assert not collector.failed.is_set()
+        records = dataset.records()
+        assert records and all(item.demo for item in records)
+        assert all(item.metadata["quarter_turns"] == 2 for item in records)
+    finally:
+        collector.close(wait=True)
+
+
+def hand_sample(label="unknown", *, demo=False):
     image = np.full((48, 48, 3), 80, np.uint8)
     mask = np.full((48, 48), 255, np.uint8)
     image[12:36, 12:36] = 0
     mask[12:36, 12:36] = 0
-    images = {"current": image.copy(), "current_valid": mask.copy()}
-    if baseline:
-        images.update({"baseline": image, "baseline_valid": mask})
     return VisionSample(
-        "hand", label, images, {"baseline_compatible": baseline}, "hand", demo,
-        baseline_label,
+        "hand",
+        label,
+        {"current": image, "current_valid": mask},
+        {},
+        "hand",
+        demo,
     )
 
 
@@ -112,7 +163,29 @@ def test_dataset_transaction_hash_review_and_reference_safe_discard(tmp_path):
     assert reloaded.images(identifiers[1])["crop"].shape == (32, 32, 3)
     with sqlite3.connect(dataset.path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 2
-        connection.execute("UPDATE assets SET png = ?", (b"corrupt",))
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(assets)")
+        }
+        assert columns == {"hash", "path", "bytes"}
+        asset_paths = {
+            role: tmp_path / path
+            for role, path in connection.execute(
+                "SELECT role, path FROM sample_assets "
+                "JOIN assets ON assets.hash = sample_assets.hash "
+                "WHERE sample = ?",
+                (identifiers[1],),
+            ).fetchall()
+        }
+    assert all(
+        path.parent.name == datetime.now().astimezone().date().isoformat()
+        for path in asset_paths.values()
+    )
+    assert asset_paths["crop"].suffix == ".jpg"
+    assert asset_paths["valid"].suffix == ".png"
+    assert all(path.is_file() for path in asset_paths.values())
+    for path in asset_paths.values():
+        path.write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="Corrupt"):
         reloaded.images(identifiers[1])
 
@@ -180,165 +253,107 @@ def test_hand_review_rejects_piece_colour(tmp_path):
     assert not dataset.records()[0].reviewed
 
 
-def test_shared_baseline_review_is_atomic_and_preserves_other_current_labels(tmp_path):
+def test_piece_type_correction_preserves_provenance_and_exports_for_future_training(tmp_path):
     dataset = VisionDataset.create(tmp_path)
-    identifiers = dataset.save([
-        hand_sample("clear"), hand_sample("crossing"),
-    ], 1_000_000)
-    members = dataset.baseline_members(identifiers[0])
-    assert set(members) == set(identifiers)
-    before = dataset.records()
-    with pytest.raises(ValueError, match="confirmation"):
-        dataset.review(identifiers[0], "crossing", baseline_label="invalid")
-    assert dataset.records() == before
-    with pytest.raises(ValueError, match="piece colour"):
-        dataset.review(
-            identifiers[0], "crossing", baseline_label="invalid", piece_colour="white",
-            confirmed_baseline_members=members,
-        )
-    assert dataset.records() == before
-    dataset.review(
-        identifiers[0], "clear", baseline_label="invalid",
-        confirmed_baseline_members=members,
-    )
-    reopened = VisionDataset(tmp_path)
-    records = {item.sample_id: item for item in reopened.records()}
-    assert records[identifiers[0]].label == "clear"
-    assert records[identifiers[1]].label == "crossing"
-    assert not records[identifiers[1]].reviewed
-    assert len({item.baseline_id for item in records.values()}) == 1
-    for item in records.values():
-        assert item.baseline_label == "invalid" and item.baseline_reviewed
-        assert item.metadata["baseline_label_strength"] == "reviewed"
-        assert item.training_targets["current_obstruction"]
-        assert item.training_targets["baseline_validity"]
-        assert not item.training_targets["comparison"]
-        assert item.metadata["original_baseline_label"] == "unknown"
-        assert item.metadata["baseline_revisions"][0]["previous"] == "unknown"
-    dataset.discard(sample_id=identifiers[0], reason="test")
-    assert "baseline" in dataset.images(identifiers[1])
-    assert dataset.records()[0].baseline_label == "invalid"
-
-
-def test_shared_baseline_link_changes_require_fresh_confirmation(tmp_path):
-    dataset = VisionDataset.create(tmp_path)
-    identifiers = dataset.save([hand_sample(), hand_sample()], 1_000_000)
-    confirmed = dataset.baseline_members(identifiers[0])
-    dataset.save([hand_sample()], 1_000_000)
-    with pytest.raises(ValueError, match="confirmation"):
-        dataset.review(
-            identifiers[0], "clear", baseline_label="valid",
-            confirmed_baseline_members=confirmed,
-        )
-    assert all(item.label == "unknown" and item.baseline_label == "unknown"
-               for item in dataset.records())
-
-
-def test_invalid_baseline_masks_only_unreviewed_dependent_current_targets(tmp_path):
-    dataset = VisionDataset.create(tmp_path)
-    automatic = replace(hand_sample("crossing"), metadata={
-        "label_source": "deterministic-black-board-gate", "baseline_compatible": True,
-    })
-    identifiers = dataset.save([automatic, automatic], 1_000_000)
-    dataset.review(
-        identifiers[0], "clear", baseline_label="invalid",
-        confirmed_baseline_members=dataset.baseline_members(identifiers[0]),
-    )
-    records = {item.sample_id: item for item in dataset.records()}
-    assert records[identifiers[0]].training_targets["current_obstruction"]
-    assert records[identifiers[1]].label == "crossing"
-    assert not records[identifiers[1]].training_targets["current_obstruction"]
-    assert records[identifiers[1]].training_targets["baseline_validity"]
-    dataset.review(identifiers[1], "crossing")
-    assert all(item.training_targets["current_obstruction"] for item in dataset.records())
-
-
-def test_new_observation_inherits_reviewed_baseline_not_automatic_proposal(tmp_path):
-    dataset = VisionDataset.create(tmp_path)
-    identifier = dataset.save([hand_sample("clear")], 1_000_000)[0]
-    dataset.review(identifier, "clear", baseline_label="invalid")
-    automatic = replace(
-        hand_sample("crossing", baseline_label="valid"),
-        metadata={"baseline_label_source": "deterministic-baseline-proposal"},
-    )
-    new_id = dataset.save([automatic], 1_000_000)[0]
-    new = next(item for item in dataset.records() if item.sample_id == new_id)
-    assert new.baseline_label == "invalid"
-    assert new.metadata["baseline_label_source"] == "reviewer"
-    assert new.metadata["baseline_revisions"][0]["label"] == "invalid"
+    identifier = dataset.save([replace(sample(), label="occupied", metadata={
+        "piece_colour": "white", "piece_type": "queen",
+        "piece_type_source": "logical-position",
+    })], 1_000_000)[0]
+    dataset.review(identifier, "occupied", piece_type="queen")
+    assert dataset.records()[0].metadata["piece_type_source"] == "logical-position"
+    dataset.review(identifier, "occupied", piece_type="rook")
+    stored = VisionDataset(tmp_path).records()[0]
+    history = stored.metadata["piece_type_revisions"]
+    assert history[0]["previous"] == "queen"
+    assert history[0]["previous_source"] == "logical-position"
+    assert history[0]["label"] == "rook" and history[0]["created"]
+    assert stored.metadata["piece_type_source"] == "reviewer"
+    dataset.review(identifier, "occupied", piece_type="rook")
+    assert dataset.records()[0].metadata["piece_type_revisions"] == history
+    before_invalid = dataset.records()
     with pytest.raises(ValueError, match="Conflicting"):
-        dataset.save([hand_sample(baseline_label="valid")], 1_000_000)
-    assert len(dataset.records()) == 2
-
-
-def test_independent_hand_targets_and_manifest_support_missing_or_bad_baselines(tmp_path):
-    dataset = VisionDataset.create(tmp_path)
-    current_only = hand_sample("clear", baseline=False)
-    invalid_reference = hand_sample(baseline_label="invalid")
-    unknown = replace(hand_sample(), session_id="unlabelled", images={
-        **hand_sample().images,
-        "baseline": np.full((48, 48, 3), 100, np.uint8),
-    })
-    identifiers = dataset.save([
-        current_only, invalid_reference, unknown, replace(current_only, demo=True),
-    ], 1_000_000)
-    eligible = {item.sample_id: item for item in dataset.records(training_only=True)}
-    assert set(eligible) == set(identifiers[:2])
-    assert eligible[identifiers[0]].baseline_id is None
-    assert eligible[identifiers[0]].training_targets == {
-        "current_obstruction": True, "baseline_validity": False, "comparison": False,
-    }
-    assert eligible[identifiers[1]].training_targets == {
-        "current_obstruction": False, "baseline_validity": True, "comparison": False,
-    }
+        dataset.review(identifier, "empty")
+    assert dataset.records() == before_invalid
     destination = tmp_path / "manifest.jsonl"
     dataset.export_manifest(destination)
-    exported = {row["id"]: row for row in map(json.loads, destination.read_text().splitlines())}
-    assert exported[identifiers[0]]["schema_version"] == 2
-    assert set(exported[identifiers[0]]["assets"]) == {"current", "current_valid"}
-    assert exported[identifiers[1]]["baseline_split_group"] == (
-        eligible[identifiers[1]].baseline_id
-    )
-    assert exported[identifiers[1]]["training_targets"]["baseline_validity"]
+    exported = json.loads(destination.read_text())
+    assert exported["metadata"]["piece_type"] == "rook"
+    assert exported["metadata"]["piece_type_revisions"] == history
+    assert exported["training_targets"] == {"occupancy": True}
+    assert "piece_type" not in exported["square_inputs"]
 
 
-def test_legacy_baseline_is_unknown_without_rewriting_dataset_on_open(tmp_path):
+@pytest.mark.parametrize("label, piece_type", [
+    ("empty", "king"), ("occupied", "none"), ("occupied", "dragon"),
+])
+def test_invalid_type_corrections_roll_back_all_outputs(tmp_path, label, piece_type):
     dataset = VisionDataset.create(tmp_path)
-    dataset.save([hand_sample("clear")], 1_000_000)
+    identifier = dataset.save([sample()], 1_000_000)[0]
+    before = dataset.records()
+    with pytest.raises(ValueError):
+        dataset.review(identifier, label, piece_colour="unknown", piece_type=piece_type)
+    assert dataset.records() == before
     with sqlite3.connect(dataset.path) as connection:
-        connection.execute("UPDATE samples SET metadata='{}'")
-    reopened = VisionDataset(tmp_path)
-    stored = reopened.records()[0]
-    assert stored.baseline_id is not None
-    assert stored.baseline_label == "unknown"
-    assert stored.training_targets["current_obstruction"]
-    assert not stored.training_targets["comparison"]
-    with sqlite3.connect(dataset.path) as connection:
-        assert connection.execute("SELECT metadata FROM samples").fetchone()[0] == "{}"
-        assert connection.execute("SELECT version FROM dataset").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 0
 
 
-def test_hand_asset_validation_and_isolated_current_reads(tmp_path):
+def test_hand_piece_type_rejection_rolls_back_current_review(tmp_path):
     dataset = VisionDataset.create(tmp_path)
-    missing_mask = hand_sample(baseline=False)
-    missing_mask.images["baseline"] = np.zeros((48, 48, 3), np.uint8)
-    with pytest.raises(ValueError, match="roles"):
-        dataset.save([missing_mask], 1_000_000)
-    with pytest.raises(ValueError, match="Baseline labels"):
-        dataset.save([hand_sample(baseline=False, baseline_label="valid")], 1_000_000)
-    original = hand_sample("clear")
-    original.images["baseline"] = np.full((48, 48, 3), 120, np.uint8)
-    identifier = dataset.save([original], 1_000_000)[0]
-    with sqlite3.connect(dataset.path) as connection:
-        connection.execute(
-            "UPDATE assets SET png=? WHERE hash=(SELECT hash FROM sample_assets "
-            "WHERE sample=? AND role='baseline')", (b"bad baseline", identifier),
-        )
-    assert set(dataset.images(identifier, roles=("current", "current_valid"))) == {
-        "current", "current_valid",
+    identifier = dataset.save([hand_sample()], 1_000_000)[0]
+    before = dataset.records()
+    with pytest.raises(ValueError, match="piece type"):
+        dataset.review(identifier, "clear", piece_type="king")
+    assert dataset.records() == before
+
+
+def test_current_only_hand_targets_and_manifest(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    identifiers = dataset.save([
+        hand_sample("clear"),
+        hand_sample("crossing"),
+        hand_sample(),
+        replace(hand_sample("clear"), demo=True),
+    ], 1_000_000)
+    eligible = {
+        item.sample_id: item
+        for item in dataset.records(training_only=True)
     }
+    assert set(eligible) == set(identifiers[:2])
+    assert all(
+        item.training_targets == {"current_obstruction": True}
+        for item in eligible.values()
+    )
+    destination = tmp_path / "manifest.jsonl"
+    dataset.export_manifest(destination)
+    exported = {
+        row["id"]: row
+        for row in map(json.loads, destination.read_text().splitlines())
+    }
+    assert set(exported[identifiers[0]]["assets"]) == {
+        "current",
+        "current_valid",
+    }
+    assert exported[identifiers[0]]["training_targets"] == {
+        "current_obstruction": True
+    }
+    assert "baseline_id" not in exported[identifiers[0]]
+
+
+def test_hand_asset_validation_and_current_corruption(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    unexpected = hand_sample()
+    unexpected.images["baseline"] = np.zeros((48, 48, 3), np.uint8)
+    with pytest.raises(ValueError, match="roles"):
+        dataset.save([unexpected], 1_000_000)
+    identifier = dataset.save([hand_sample("clear")], 1_000_000)[0]
+    with sqlite3.connect(dataset.path) as connection:
+        current_path = tmp_path / connection.execute(
+            "SELECT path FROM assets WHERE hash=(SELECT hash FROM sample_assets "
+            "WHERE sample=? AND role='current')", (identifier,),
+        ).fetchone()[0]
+    current_path.write_bytes(b"bad current image")
     with pytest.raises(ValueError, match="Corrupt"):
-        dataset.images(identifier, roles=("baseline", "baseline_valid"))
+        dataset.images(identifier)
 
 
 def test_dataset_identity_rejects_replaced_database(tmp_path):
@@ -348,6 +363,29 @@ def test_dataset_identity_rejects_replaced_database(tmp_path):
     assert new.identity != old.identity
     with pytest.raises(ValueError, match="identity"):
         old.records()
+
+
+def test_dataset_rejects_legacy_schema_and_colour_png_paths(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    identifier = dataset.save([sample()], 1_000_000)[0]
+    with sqlite3.connect(dataset.path) as connection:
+        jpeg_path = tmp_path / connection.execute(
+            "SELECT path FROM assets WHERE hash=("
+            "SELECT hash FROM sample_assets WHERE sample=? AND role='crop')",
+            (identifier,),
+        ).fetchone()[0]
+        png_path = jpeg_path.with_suffix(".png")
+        jpeg_path.rename(png_path)
+        connection.execute(
+            "UPDATE assets SET path=? WHERE path=?",
+            (str(png_path.relative_to(tmp_path)), str(jpeg_path.relative_to(tmp_path))),
+        )
+    with pytest.raises(ValueError, match="format"):
+        dataset.images(identifier)
+    with sqlite3.connect(dataset.path) as connection:
+        connection.execute("UPDATE dataset SET version=2")
+    with pytest.raises(ValueError, match="Unsupported"):
+        VisionDataset(tmp_path)
 
 
 def test_recorded_demos_are_excluded_even_after_manual_label_review(tmp_path):
@@ -364,26 +402,55 @@ def test_recorded_demos_are_excluded_even_after_manual_label_review(tmp_path):
     assert any(item.metadata["synthetic_overlay"] for item in hand)
     for item in hand:
         images = dataset.images(item.sample_id)
-        assert np.all(images["current"][300:900, 300:900] == 0)
+        assert images["current"].shape == (512, 512, 3)
+        assert images["current_valid"].shape == (512, 512)
+        assert np.max(images["current"][140:372, 140:372]) <= 3
 
 
 @pytest.mark.parametrize("turns", range(4))
-def test_occupancy_sampling_balances_and_includes_unchanged_occupancy_capture(turns):
+def test_occupancy_sampling_stores_only_moved_piece_destination_squares(turns):
     image, grid = recorded_board()
     before: Position = {(6, 0): "P", (6, 1): "P", (7, 4): "K", (0, 4): "k"}
     after = {**before, (4, 0): "P"}
     del after[(6, 0)]
     capture = Capture(image, grid, after, before, turns, "game", "move")
     samples = occupancy_samples(capture, "session", 1)
-    assert len(samples) == 6
-    assert sum(item.label == "empty" for item in samples) == 3
-    assert sum(item.label == "occupied" for item in samples) == 3
+    assert len(samples) == 1
+    assert samples[0].label == "occupied"
+    assert samples[0].metadata["algebraic_square"] == "a4"
+    assert samples[0].metadata["piece_colour"] == "white"
+    assert samples[0].metadata["piece_type"] == "pawn"
+    assert samples[0].metadata["square_colour"] == "light"
+    # Capture on destination square still records only that destination square.
     capture = replace(capture, previous={(4, 0): "p"}, position={(4, 0): "P"})
-    assert any(item.metadata["algebraic_square"] == "a4"
-               for item in occupancy_samples(capture, "session", 2))
+    captured = occupancy_samples(capture, "session", 2)
+    assert len(captured) == 1
+    assert captured[0].metadata["algebraic_square"] == "a4"
+    assert captured[0].metadata["piece_colour"] == "white"
 
 
-def test_delayed_commit_and_final_pending_discard(tmp_path):
+def test_collection_records_all_piece_types_for_moved_destinations():
+    image, grid = recorded_board()
+    names = ("king", "queen", "rook", "bishop", "knight", "pawn")
+    position = {
+        (row, column): piece for row, symbols in enumerate(("KQRBNP", "kqrbnp"))
+        for column, piece in enumerate(symbols)
+    }
+    capture = Capture(image, grid, position, {}, 0, "game", "move")
+    samples = occupancy_samples(capture, "session", 50)
+    assert len(samples) == len(position)
+    for item in samples:
+        square = tuple(item.metadata["physical_square"])
+        row, column = square
+        assert item.label == "occupied"
+        assert item.metadata["piece_type"] == names[column]
+        assert item.metadata["piece_colour"] == ("white" if row == 0 else "black")
+        assert item.metadata["piece_type_source"] == "logical-position"
+        assert item.metadata["label_strength"] == "weak"
+        assert item.metadata["full_position_snapshot"] is False
+
+
+def test_accepted_move_saves_immediately(tmp_path):
     dataset = VisionDataset.create(tmp_path / "data")
     collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
     image, grid = recorded_board()
@@ -392,16 +459,18 @@ def test_delayed_commit_and_final_pending_discard(tmp_path):
     try:
         collector.accepted(first)
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
-        assert dataset.records() == []
+        records = dataset.records()
+        assert len(records) == 1
+        assert records[0].metadata["move"] == "first"
+        assert records[0].metadata["algebraic_square"] == "a4"
         collector.accepted(replace(
             first, previous=first.position, position={(3, 0): "P"},
             move_id="second", finished=True,
         ))
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
         records = dataset.records()
-        assert records
-        assert all(item.metadata["confirmed_by"] == "second" for item in records)
-        assert all(item.metadata["move"] == "first" for item in records)
+        assert len(records) == 2
+        assert {item.metadata["move"] for item in records} == {"first", "second"}
     finally:
         collector.close(wait=True)
 
@@ -489,12 +558,12 @@ def test_invalidation_prevents_queued_old_history_from_reentering_dataset(tmp_pa
             first, previous=first.position, position={(3, 0): "P"}, move_id="second",
         ))
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
-        assert dataset.records() == []
+        assert [item.metadata["move"] for item in dataset.records()] == ["second"]
     finally:
         collector.close(wait=True)
 
 
-def test_end_game_discards_pending_without_deleting_confirmed_examples(tmp_path):
+def test_end_game_preserves_saved_examples(tmp_path):
     dataset = VisionDataset.create(tmp_path / "data")
     collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
     image, grid = recorded_board()
@@ -508,13 +577,7 @@ def test_end_game_discards_pending_without_deleting_confirmed_examples(tmp_path)
         collector.accepted(second)
         collector.end_game()
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
-        confirmed_count = len(dataset.records())
-        assert confirmed_count > 0
-        collector.accepted(replace(
-            first, game_key="new-game", move_id="new-first",
-        ))
-        wait_for(lambda: collector.jobs.unfinished_tasks == 0)
-        assert len(dataset.records()) == confirmed_count
+        assert len(dataset.records()) == 2
     finally:
         collector.close(wait=True)
 
@@ -526,12 +589,63 @@ def test_dataset_cannot_use_diagnostic_retention_tree(tmp_path, monkeypatch):
     assert not (tmp_path / "diagnostics").exists()
 
 
-def test_periodic_complete_snapshot_retains_all_64_squares():
-    image, grid = recorded_board()
-    capture = Capture(image, grid, {(4, 0): "P"}, {(6, 0): "P"}, 0, "game", "move")
-    samples = occupancy_samples(capture, "session", 50)
-    assert len(samples) == 64
-    assert all(item.metadata["full_position_snapshot"] for item in samples)
+def test_square_input_export_includes_only_square_colour(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    samples = [
+        replace(sample(), metadata={"square_colour": "light"}),
+        replace(sample(), metadata={"square_colour": "dark"}),
+        sample(),
+        replace(sample(), metadata={"square_colour": "invalid"}),
+        hand_sample(),
+    ]
+    dataset.save(samples, 1_000_000)
+    before = dataset.records()
+    destination = tmp_path / "manifest.jsonl"
+    dataset.export_manifest(destination)
+    rows = [json.loads(line) for line in destination.read_text().splitlines()]
+    assert [row["square_inputs"] for row in rows] == [
+        {"schema_version": 3, "square_colour": "light"},
+        {"schema_version": 3, "square_colour": "dark"},
+        {"schema_version": 3, "square_colour": "unknown"},
+        {"schema_version": 3, "square_colour": "unknown"},
+        None,
+    ]
+    assert VisionDataset(tmp_path).records() == before
+
+
+def test_square_colour_input_correction_preserves_outputs_and_rejects_other_fields(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    identifiers = dataset.save([replace(sample(), metadata={
+        "square_colour": "dark", "piece_colour": "none",
+    }), sample()], 1_000_000)
+    before = dataset.records()
+    result = dataset.review_input(identifiers[0], "square_colour", "light")
+    stored, other = VisionDataset(tmp_path).records()
+    assert result == stored.metadata
+    assert stored.metadata["square_colour"] == "light"
+    assert stored.metadata["input_sources"]["square_colour"] == "reviewer"
+    assert stored.metadata["input_revisions"][-1]["previous"] == "dark"
+    assert stored.label == before[0].label and not stored.reviewed
+    assert stored.original_label == before[0].original_label
+    assert stored.metadata["piece_colour"] == "none"
+    assert other == before[1]
+    with sqlite3.connect(dataset.path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 0
+    unchanged = dataset.records()
+    with pytest.raises(ValueError, match="Invalid input"):
+        dataset.review_input(identifiers[0], "square_colour", "green")
+    with pytest.raises(ValueError, match="Invalid input"):
+        dataset.review_input(identifiers[0], "square_location", "h1")  # type: ignore[arg-type]
+    assert dataset.records() == unchanged
+
+
+def test_hand_observations_reject_input_edits(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    identifier = dataset.save([hand_sample("clear")], 1_000_000)[0]
+    before = dataset.records()
+    with pytest.raises(ValueError, match="Only occupancy"):
+        dataset.review_input(identifier, "square_colour", "light")
+    assert dataset.records() == before
 
 
 def test_hand_transitions_and_stillness_release_remain_reviewable(tmp_path):
@@ -540,7 +654,7 @@ def test_hand_transitions_and_stillness_release_remain_reviewable(tmp_path):
     image, grid = recorded_board()
     image = np.pad(image, ((0, 10), (0, 10), (0, 0)))
     try:
-        collector.hand(HandCapture(image, grid, False, baseline=True))
+        collector.hand(HandCapture(image, grid, False))
         collector.hand(HandCapture(image, grid, True))
         collector.hand(HandCapture(image, grid, False, uncertain=True))
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
@@ -549,7 +663,11 @@ def test_hand_transitions_and_stillness_release_remain_reviewable(tmp_path):
         uncertain = next(item for item in records if item.label == "unknown")
         assert uncertain.metadata["stillness_release"] is True
         assert all(item.metadata["label_strength"] == "weak" for item in records)
-        assert all(item.metadata["baseline_label_strength"] == "weak" for item in records)
+        assert all(
+            set(dataset.images(item.sample_id))
+            == {"current", "current_valid"}
+            for item in records
+        )
     finally:
         collector.close(wait=True)
 
@@ -558,7 +676,7 @@ def test_hand_collection_explicitly_rejects_insufficient_halo(tmp_path):
     dataset = VisionDataset.create(tmp_path / "data")
     collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
     image, grid = recorded_board()
-    collector.hand(HandCapture(image, grid, False, baseline=True))
+    collector.hand(HandCapture(image, grid, False))
     wait_for(collector.closed.is_set)
     assert collector.failed.is_set()
     assert "99% edge coverage" in collector.messages.get_nowait()
@@ -566,7 +684,7 @@ def test_hand_collection_explicitly_rejects_insufficient_halo(tmp_path):
     collector.close(wait=True)
 
 
-def test_hand_collection_keeps_current_observations_without_a_baseline(tmp_path):
+def test_hand_collection_keeps_current_observations_and_deduplicates_state(tmp_path):
     dataset = VisionDataset.create(tmp_path / "data")
     collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
     image, grid = recorded_board()
@@ -577,21 +695,21 @@ def test_hand_collection_keeps_current_observations_without_a_baseline(tmp_path)
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
         first = dataset.records()[0]
         assert first.label == "crossing"
-        assert first.baseline_id is None
         assert first.training_targets["current_obstruction"]
-        collector.hand(HandCapture(image, grid, False, baseline=True))
+        collector.hand(HandCapture(image, grid, True))
+        wait_for(lambda: collector.jobs.unfinished_tasks == 0)
+        assert len(dataset.records()) == 1
+        collector.hand(HandCapture(image, grid, False))
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
         collector.hand(HandCapture(image, grid + 1, True))
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
         records = dataset.records()
         assert len(records) == 3
-        assert records[-1].baseline_id is None
         assert records[-1].label == "crossing"
-        collector.hand(HandCapture(image, grid + 1, False, baseline=True))
-        collector.hand(HandCapture(image[:280, :280], grid + 1, False, baseline=True))
+        collector.hand(HandCapture(image, grid + 1, False))
+        collector.hand(HandCapture(image[:280, :280], grid + 1, False))
         collector.hand(HandCapture(image, grid + 1, True))
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
-        assert dataset.records()[-1].baseline_id is None
         assert dataset.records()[-1].label == "crossing"
         assert not collector.failed.is_set()
     finally:

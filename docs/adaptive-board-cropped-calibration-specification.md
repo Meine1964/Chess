@@ -183,7 +183,30 @@ unfiltered dense fit was rejected with "33% inliers, 1.30 px RMS error".
 
 ### Board lattice with pieces
 
-Discovery first refines the rough camera board grid from the black reference.
+Initial black-frame board detection (`BoardDetector.detect`) first tries all
+7×7 interior corners and then the alternating-color quadrilateral detector.
+When pieces cover the outer ranks (for example in the starting position),
+neither all 7×7 corners nor 85% perimeter color consistency may hold. In that
+case, `BoardDetector.detect` falls back to locating the 8×8 board from a
+visible 7×5 (or 5×7) block of interior corners:
+
+- Detect `(7, 5)` and `(5, 7)` interior-corner lattices on grayscale (with a
+  CLAHE fallback).
+- For each detected 5×7 lattice, evaluate the three valid 8×8 board
+  placements along the 5-corner axis (`row_start` in `1, 2, 3`, spanning rows
+  `1..5`, `2..6`, or `3..7`, and columns `1..7`) with a RANSAC homography.
+- Reject candidates whose extrapolated 9×9 grid fails `_is_valid_grid`, whose
+  RANSAC inlier ratio is below `0.7`, whose reprojection error exceeds
+  `4.0` px, or whose detected 4×8 band has light/dark median contrast below
+  `15.0` grey levels.
+- Score each valid placement by combining (a) the sum across all 8 rows of
+  each row's positive alternating contrast normalized by the detected 4×8
+  band contrast, and (b) the minimum Sobel edge strength along the two
+  extrapolated outer borders (`row = 0` and `row = 8`), capped at `1.0` of
+  the band contrast. Pick the highest-scoring placement as
+  `method="visible middle corners"`.
+
+Discovery then refines the rough camera board grid from the black reference.
 The existing method needs an unbroken 7×5 block of interior corners, which
 only a nearly empty middle board provides. Field evidence: with about 35
 pieces spread over the board, discovery failed with "The visible 7x5
@@ -359,30 +382,37 @@ Every board-cropped failure shows an instruction that matches its category
   No dialog is shown.
 - This calibration is the menu action **Calibration > Full calibration**.
   It works with or without pieces on the board.
-- **Calibration > Focus and point camera...** shows the focus pattern so the
-  player can focus the camera and the projector and point the camera at the
-  board:
-  - When a saved calibration exists for the selected projector display and
-    resolution, the pattern is limited to the saved board area, enlarged by
-    one square on every side. Everything else stays black.
-  - Without such a saved calibration, the full-screen focus pattern is shown.
-  - When the saved calibration also matches the camera and its resolution,
-    the live camera preview outlines the saved board position in green, so
-    the player can aim the camera until the board fills the outline.
-  - A non-modal silent pop-up, "Focus and point the camera", explains this
-    and offers **OK**. The live preview keeps updating behind it.
-  - **OK** turns the projector black and removes the outline. It does not
+- **Calibration > Focus and point camera** is a submenu with two actions so
+  the player can focus the camera and the projector and point the camera at
+  the board:
+  - **Cropped to previous calibration...**: when a saved calibration exists
+    for the selected projector display and resolution, the focus pattern is
+    limited to the saved board area enlarged by one square on every side
+    (everything else stays black). Without such a saved calibration, the
+    full-screen focus pattern is shown. When the saved calibration also
+    matches the camera and its resolution, the live camera preview outlines
+    the saved board position in green, so the player can aim the camera until
+    the board fills the outline.
+  - **Full screen (not cropped)...**: always shows the full-screen focus
+    pattern without cropping to a saved calibration and without a saved-board
+    camera guide outline.
+  - Both actions open the same non-modal silent pop-up, "Focus and point the
+    camera", offering **OK**. The live preview keeps updating behind it.
+  - **OK** turns the projector black and removes any outline. It does not
     start a calibration.
   - Restarting the camera or changing the projector closes an open pop-up.
-  - The action is unavailable while a calibration runs.
+  - Both actions are unavailable while a calibration runs or no camera is
+    active.
 - On success, a calibration is activated and saved. On failure, the
   previous verified calibration stays active when there is one; otherwise
   the application stays uncalibrated.
 
 ## Isolation
 
-- The Calibration menu offers only **Focus and point camera...**, **Full
-  calibration**, **Validate calibration**, and **Cancel calibration**.
+- The Calibration menu offers only the **Focus and point camera** submenu
+  (**Cropped to previous calibration...** and **Full screen (not
+  cropped)...**), **Full calibration**, **Validate calibration**, and
+  **Cancel calibration**.
 - The empty-board, populated, and quick-realignment calibration code stays in
   place but has no menu action. Its removal is a separate decision.
 - Saved calibration data uses the existing `CalibrationResult` and
@@ -423,16 +453,36 @@ Every board-cropped failure shows an instruction that matches its category
     from individually visible corners to within one camera pixel. When too
     few corners are visible, the failure outlines the squares to clear in the
     camera view and names that action.
-15. Calibration > Focus and point camera... shows the focus pattern cropped
-    to the saved board area plus one square, or full-screen without a saved
-    calibration. The camera preview outlines the saved board when the camera
-    matches. OK returns the projector to black without calibrating.
+15. Calibration > Focus and point camera offers **Cropped to previous
+    calibration...** (crops the focus pattern to the saved board area plus
+    one square, or full-screen without a saved calibration, and outlines the
+    saved board when the camera matches) and **Full screen (not cropped)...**
+    (always shows the full-screen focus pattern without cropping or a
+    saved-board outline). In both modes, OK returns the projector to black
+    without calibrating.
 16. Camera frames that still show the coded discovery pattern after the
     first Gray-code pattern appears are not accepted as Gray-code captures,
     and a recaptured pair is not compared with a stale reference.
 17. Each failure shows the instruction for its category. Camera and
     unreliable-capture failures are retried automatically up to three
     attempts in total before the player is asked to act.
+18. When pieces cover the outer ranks so that neither 7×7 inner corners nor
+    85% perimeter color consistency succeeds, `BoardDetector.detect` locates
+    the 8×8 board from a visible 7×5 or 5×7 interior-corner lattice, picking
+    the true 8×8 placement (`row_start` in `1, 2, 3`) to within a few camera
+    pixels.
+19. Board discovery and grid validation impose no lower bound on the board's
+    area relative to the camera image. A small but detectable board may
+    calibrate. The board must still be fully inside the camera image and pass
+    convexity, grid-spacing consistency, corner evidence, and reprojection
+    checks; removing the relative-area floor does not turn an undetectable
+    board into a successful calibration.
+20. Removing the relative-area floor shall not make calibration perform
+    unbounded expensive analysis of camera noise. Quadrilateral discovery
+    deduplicates equivalent contours across threshold passes, ranks candidates
+    by geometric area, and applies expensive grid scoring to a bounded set.
+    This work bound is independent of the candidate's percentage of the camera
+    image and therefore does not reintroduce the small-board rejection.
 
 ## Implementation Status
 
@@ -482,13 +532,22 @@ dialog. Automated tests confirm that a saved calibration is activated without
 live verification and with the occupied squares for camera-grid recovery,
 and that its absence leaves the app uncalibrated with no pop-up.
 
-The **Calibration > Focus and point camera...** action is implemented and
-validated by automated tests: the pattern is cropped to the enlarged saved
-board area or shown full-screen without a saved calibration, the camera guide
-outline is set only when the saved calibration matches the camera, the dialog
-offers only OK, OK returns the projector to black without calibrating, and a
-stale dialog is ignored. The dialog interaction and the preview outline await
-hardware confirmation.
+The **Calibration > Focus and point camera** submenu (**Cropped to previous
+calibration...** and **Full screen (not cropped)...**) is implemented and
+validated by automated tests: the cropped action crops the pattern to the
+enlarged saved board area (or falls back to full-screen without a saved
+calibration) and sets the camera guide outline only when the saved calibration
+matches the camera; the full-screen action always shows the full-screen
+pattern without cropping or a camera guide outline even when a saved
+calibration exists; the dialog offers only OK, OK returns the projector to
+black without calibrating, and a stale dialog is ignored. The dialog
+interaction and the preview outline await hardware confirmation.
+
+Visible-middle board localization (`BoardDetector._detect_from_visible_middle`)
+is implemented and validated by automated tests (populated starting position
+and shifted 7×5 visible lattice) and against the captured black-reference
+field frame (`runtime-calibration-black.png`, matching the saved calibration
+within 1 camera pixel).
 
 All pop-ups use no icon so Windows plays no alert sound; an automated test
 confirms that the shared helpers set no icon and that confirmations return

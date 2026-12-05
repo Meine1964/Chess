@@ -894,7 +894,8 @@ def test_main_commands_are_available_from_menus(
                 "_close_projector_button",
                 "_show_grid_button",
                 "_show_squares_button",
-                "_focus_and_point_button",
+                "_focus_and_point_cropped_button",
+                "_focus_and_point_full_button",
                 "_adaptive_calibration_button",
                 "_validate_calibration_button",
                 "_cancel_calibration_button",
@@ -924,11 +925,24 @@ def test_main_commands_are_available_from_menus(
         action.menu().title()
         for action in window.menuBar().actions()
         if action.menu() is not None
-    ] == ["&File", "&Camera", "&Game", "&Projector", "&Calibration", "&Tools"]
-    tools_menu = window.menuBar().actions()[5].menu()
+    ] == [
+        "&File",
+        "&Camera",
+        "&Game",
+        "&Projector",
+        "&Calibration",
+        "&Diagnostics",
+        "&Tools",
+    ]
+    diagnostics_menu = window.menuBar().actions()[5].menu()
+    assert diagnostics_menu is not None
+    assert [action.text() for action in diagnostics_menu.actions()] == [
+        "Capture raw camera frame"
+    ]
+    tools_menu = window.menuBar().actions()[6].menu()
     assert tools_menu is not None
     assert [action.text() for action in tools_menu.actions()] == [
-        "Vision data...", "Review vision labels...",
+        "Vision data...",
     ]
     assert window._settings_action.text() == "Settings..."
     camera_actions = {
@@ -963,11 +977,17 @@ def test_main_commands_are_available_from_menus(
         "<separator>" if action.isSeparator() else action.text()
         for action in calibration_menu.actions()
     ] == [
-        "_focus_and_point_button",
+        "Focus and point camera",
         "_adaptive_calibration_button",
         "_validate_calibration_button",
         "<separator>",
         "_cancel_calibration_button",
+    ]
+    focus_and_point_menu = calibration_menu.actions()[0].menu()
+    assert focus_and_point_menu is not None
+    assert [action.text() for action in focus_and_point_menu.actions()] == [
+        "_focus_and_point_cropped_button",
+        "_focus_and_point_full_button",
     ]
     game_menu = window.menuBar().actions()[2].menu()
     assert game_menu is not None

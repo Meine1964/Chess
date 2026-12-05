@@ -3,12 +3,13 @@
 import json
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Empty, Full, Queue, SimpleQueue
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
+import chess
 import cv2
 import numpy as np
 
@@ -40,14 +41,17 @@ class HandCapture:
     frame: ImageArray
     grid: FloatArray
     crossing: bool
-    baseline: bool = False
     uncertain: bool = False
+    turns: int | None = None
+    deduplicate: bool = True
+    projector_state: str = "unknown"
 
 
 @dataclass(frozen=True)
 class RecordedDemo:
     frame: ImageArray
     grid: FloatArray
+    turns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -62,24 +66,10 @@ def occupancy_samples(
     if capture.turns not in range(4):
         raise ValueError("Invalid board orientation.")
     view = normalize_view(capture.frame, capture.grid)
-    changed = {
-        square for square in capture.position.keys() | capture.previous.keys()
-        if capture.position.get(square) != capture.previous.get(square)
+    selected = {
+        square for square, piece in capture.position.items()
+        if capture.previous.get(square) != piece
     }
-    selected = set(changed)
-    squares = [(r, c) for r in range(8) for c in range(8)]
-    full_snapshot = sequence % 50 == 0
-    if full_snapshot:
-        selected.update(squares)
-    offset = sequence * 7 % 64
-    ordered = squares[offset:] + squares[:offset]
-    for occupied in (False, True):
-        candidates = [
-            square for square in ordered
-            if square not in changed
-            and (square in capture.position) == occupied
-        ]
-        selected.update(candidates[:2])
     samples: list[VisionSample] = []
     for row, column in sorted(selected):
         physical = rotate_square(row, column, capture.turns)
@@ -110,6 +100,11 @@ def occupancy_samples(
                     "white" if piece.isupper() else "black"
                 ),
                 "piece_colour_source": "logical-position",
+                "piece_type": (
+                    chess.piece_name(chess.Piece.from_symbol(piece).piece_type)
+                    if piece is not None else "none"
+                ),
+                "piece_type_source": "logical-position",
                 "valid_fraction": coverage(valid),
                 "transform": view.transform.tolist(),
                 "camera_grid": capture.grid.tolist(),
@@ -117,7 +112,7 @@ def occupancy_samples(
                 "projector_state": "black",
                 "capture_settings": "not-available",
                 "collection_phase": phase, "setup_id": setup_id,
-                "full_position_snapshot": full_snapshot,
+                "full_position_snapshot": False,
             },
             session,
         ))
@@ -181,8 +176,10 @@ class VisionCollector:
     def hand(self, capture: HandCapture) -> None:
         self._submit("hand", capture)
 
-    def recorded_demo(self, frame: ImageArray, grid: FloatArray) -> None:
-        self._submit("demo", RecordedDemo(frame.copy(), grid.copy()))
+    def recorded_demo(
+        self, frame: ImageArray, grid: FloatArray, turns: int | None = None,
+    ) -> None:
+        self._submit("demo", RecordedDemo(frame.copy(), grid.copy(), turns))
 
     def end_game(self) -> None:
         self._submit("finish", EndGame())
@@ -260,8 +257,6 @@ class VisionCollector:
         self.session = uuid4().hex
 
     def _run(self) -> None:
-        pending: tuple[Capture, list[VisionSample]] | None = None
-        baseline: tuple[ImageArray, FloatArray, str, str] | None = None
         last_hand: bool | None = None
         sequence = 0
         try:
@@ -269,7 +264,6 @@ class VisionCollector:
             while True:
                 while not self.controls.empty():
                     _, reason = self.controls.get_nowait()
-                    pending, baseline = None, None
                     last_hand = None
                     self._discard_session(reason)
                 if self.stopped.is_set():
@@ -280,59 +274,27 @@ class VisionCollector:
                     continue
                 try:
                     if self.failed.is_set() or generation != self.generation:
-                        pending = None
                         continue
                     if kind == "accepted" and isinstance(value, Capture):
                         sequence += 1
-                        if pending is not None:
-                            previous, samples = pending
-                            continuous = (
-                                previous.position == value.previous
-                                and previous.game_key == value.game_key
-                                and previous.turns == value.turns
-                                and np.array_equal(previous.grid, value.grid)
+                        samples = occupancy_samples(
+                            value, self.session, sequence,
+                            phase=self.phase, setup_id=self.setup_id,
+                        )
+                        if samples:
+                            self.dataset.save(samples, self.quota_bytes)
+                            self.messages.put(
+                                f"Stored {len(samples)} occupancy sample(s). "
+                                + self.dataset.summary()
                             )
-                            if continuous:
-                                samples = [
-                                    VisionSample(
-                                        item.kind, item.label, item.images,
-                                        {**item.metadata, "confirmed_by": value.move_id,
-                                         "confirmed_at": utc_now()},
-                                        item.session_id, item.demo,
-                                    ) for item in samples
-                                ]
-                                self.dataset.save(samples, self.quota_bytes)
-                                self.messages.put(
-                                    f"Stored {len(samples)} implicitly confirmed occupancy samples. "
-                                    + self.dataset.summary()
-                                )
-                            else:
-                                self._discard_session("Position history or geometry changed.")
-                                baseline = None
-                        pending = (
-                            None if value.finished else
-                            (value, occupancy_samples(
-                                value, self.session, sequence,
-                                phase=self.phase, setup_id=self.setup_id,
-                            ))
-                        )
                     elif kind == "hand" and isinstance(value, HandCapture):
-                        captured_at = utc_now()
-                        proposed = (
-                            value.frame, value.grid, captured_at,
-                            "unknown" if value.uncertain else "valid",
-                        )
-                        if value.baseline and (baseline is None or last_hand is not True):
-                            baseline = proposed
-                        if baseline is not None and not np.array_equal(
-                            baseline[1], value.grid,
+                        if value.turns is not None and (
+                            type(value.turns) is not int or value.turns not in range(4)
                         ):
-                            baseline = None
-                            last_hand = None
-                        if last_hand == value.crossing:
-                            if value.baseline:
-                                baseline = proposed
+                            raise ValueError("Invalid hand-capture orientation.")
+                        if value.deduplicate and last_hand == value.crossing:
                             continue
+                        captured_at = utc_now()
                         current = normalize_view(value.frame, value.grid)
                         edges = ring_coverage(current)
                         if min(edges.values()) < 0.99:
@@ -346,45 +308,30 @@ class VisionCollector:
                             "transform": current.transform.tolist(),
                             "camera_grid": value.grid.tolist(),
                             "pixels_per_square": current.pixels_per_square,
-                            "projector_state": "black",
+                            "projector_state": value.projector_state,
                             "stillness_release": value.uncertain,
                             "collection_phase": self.phase, "setup_id": self.setup_id,
-                            "baseline_compatible": False,
+                            "quarter_turns": value.turns,
                         }
-                        baseline_label = "unknown"
-                        if baseline is not None:
-                            frame, grid, baseline_at, baseline_label = baseline
-                            before = normalize_view(frame, grid)
-                            if min(ring_coverage(before).values()) >= 0.99:
-                                old_image, old_mask = before.ring()
-                                images.update({
-                                    "baseline": old_image, "baseline_valid": old_mask,
-                                })
-                                metadata.update({
-                                    "baseline_compatible": True,
-                                    "baseline_captured_at": baseline_at,
-                                    "baseline_label_source": "deterministic-baseline-proposal",
-                                    "baseline_label_strength": "weak",
-                                })
-                            else:
-                                baseline = None
-                                baseline_label = "unknown"
-                                self.messages.put(
-                                    "Baseline excluded: insufficient edge coverage. "
-                                    "Retaining the current-only hand observation."
-                                )
                         self.dataset.save([VisionSample(
                             "hand", "unknown" if value.uncertain else (
                                 "crossing" if value.crossing else "clear"
                             ),
-                            images, metadata, self.session, baseline_label=baseline_label,
+                            images, metadata, self.session,
                         )], self.quota_bytes)
-                        last_hand = value.crossing
+                        if value.deduplicate:
+                            last_hand = value.crossing
                         self.messages.put("Stored hand-gate transition for review.")
-                        if value.baseline:
-                            baseline = proposed
                     elif kind == "demo" and isinstance(value, RecordedDemo):
+                        if value.turns is not None and (
+                            type(value.turns) is not int or value.turns not in range(4)
+                        ):
+                            raise ValueError("Invalid demonstration orientation.")
                         _, samples = demonstration_samples(value.frame, value.grid)
+                        samples = [
+                            replace(item, metadata={**item.metadata, "quarter_turns": value.turns})
+                            for item in samples
+                        ]
                         self.dataset.save(samples, self.quota_bytes)
                         self.messages.put(
                             f"Stored {len(samples)} demonstration-only samples. "
@@ -392,7 +339,6 @@ class VisionCollector:
                         )
                         self.stopped.set()
                     elif kind == "finish" and isinstance(value, EndGame):
-                        pending, baseline = None, None
                         last_hand = None
                     else:
                         raise ValueError("Invalid vision collection job.")
@@ -406,7 +352,7 @@ class VisionCollector:
                 "any recorded deletion intent must complete before training."
             )
         finally:
-            pending, baseline = None, None
+            pending = None
             while True:
                 try:
                     self.jobs.get_nowait()

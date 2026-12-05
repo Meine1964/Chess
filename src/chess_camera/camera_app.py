@@ -79,7 +79,11 @@ from .chess_position import (
 )
 from .chessboard_widget import ChessboardWidget, rotate_square
 from .detection_timing import DetectionTimingMonitor
-from .diagnostics import DiagnosticStore, RuntimeDiagnosticLog
+from .diagnostics import (
+    DiagnosticStore,
+    RawCameraCaptureService,
+    RuntimeDiagnosticLog,
+)
 from .guidance_activity import (
     BlackoutSettlingDetector,
     BoardEdgeActivityDetector,
@@ -1335,6 +1339,9 @@ class CameraWindow(QMainWindow):
             _PROJECT_ROOT / "diagnostics",
             max_captures=100,
         )
+        self._raw_camera_capture = RawCameraCaptureService(
+            self._diagnostic_store
+        )
         self._runtime_diagnostics = RuntimeDiagnosticLog(
             _PROJECT_ROOT / "diagnostics"
         )
@@ -1949,17 +1956,35 @@ class CameraWindow(QMainWindow):
         self._adaptive_calibration_button.triggered.connect(
             lambda: self._start_adaptive_projector_calibration()
         )
-        self._focus_and_point_button = QAction(
-            "Focus and point camera...",
+        self._focus_and_point_cropped_button = QAction(
+            "Cropped to previous calibration...",
             self,
         )
-        self._focus_and_point_button.setToolTip(
-            "Project a focus pattern on the board while aiming the camera."
+        self._focus_and_point_cropped_button.setToolTip(
+            "Project a focus pattern cropped to the previously calibrated "
+            "board while aiming the camera."
         )
-        self._focus_and_point_button.triggered.connect(
-            lambda: CameraWindow._begin_focus_and_point(self)
+        self._focus_and_point_cropped_button.triggered.connect(
+            lambda: CameraWindow._begin_focus_and_point(
+                self,
+                crop_to_saved=True,
+            )
         )
-        self._focus_and_point_button.setEnabled(False)
+        self._focus_and_point_cropped_button.setEnabled(False)
+        self._focus_and_point_full_button = QAction(
+            "Full screen (not cropped)...",
+            self,
+        )
+        self._focus_and_point_full_button.setToolTip(
+            "Project a full-screen focus pattern while aiming the camera."
+        )
+        self._focus_and_point_full_button.triggered.connect(
+            lambda: CameraWindow._begin_focus_and_point(
+                self,
+                crop_to_saved=False,
+            )
+        )
+        self._focus_and_point_full_button.setEnabled(False)
         self._quick_verify_button = QAction(
             "Quick realign / assess",
             self,
@@ -2300,11 +2325,23 @@ class CameraWindow(QMainWindow):
         projector_menu.addAction(self._show_squares_button)
 
         calibration_menu = self.menuBar().addMenu("&Calibration")
-        calibration_menu.addAction(self._focus_and_point_button)
+        focus_and_point_menu = calibration_menu.addMenu(
+            "Focus and point camera"
+        )
+        focus_and_point_menu.addAction(self._focus_and_point_cropped_button)
+        focus_and_point_menu.addAction(self._focus_and_point_full_button)
         calibration_menu.addAction(self._adaptive_calibration_button)
         calibration_menu.addAction(self._validate_calibration_button)
         calibration_menu.addSeparator()
         calibration_menu.addAction(self._cancel_calibration_button)
+
+        diagnostics_menu = self.menuBar().addMenu("&Diagnostics")
+        self._capture_raw_frame_action = diagnostics_menu.addAction(
+            "Capture raw camera frame"
+        )
+        self._capture_raw_frame_action.triggered.connect(
+            self._capture_raw_camera_frame
+        )
         self._vision_tools = install_vision_tools(self)
 
     def _refresh_lichess_layout(self) -> None:
@@ -3040,7 +3077,8 @@ class CameraWindow(QMainWindow):
         self._start_calibration_button.setEnabled(True)
         self._coded_calibration_button.setEnabled(True)
         self._adaptive_calibration_button.setEnabled(True)
-        self._focus_and_point_button.setEnabled(True)
+        self._focus_and_point_cropped_button.setEnabled(True)
+        self._focus_and_point_full_button.setEnabled(True)
         self._resume_button.setEnabled(False)
         self._settings.setValue(_CAMERA_SETTING, self._device_key(device))
         self._settings.setValue(
@@ -3158,7 +3196,8 @@ class CameraWindow(QMainWindow):
         self._start_calibration_button.setEnabled(False)
         self._coded_calibration_button.setEnabled(False)
         self._adaptive_calibration_button.setEnabled(False)
-        self._focus_and_point_button.setEnabled(False)
+        self._focus_and_point_cropped_button.setEnabled(False)
+        self._focus_and_point_full_button.setEnabled(False)
         message = "Waiting for an external USB camera."
         if detail is not None:
             message = f"{message} {detail}"
@@ -3533,9 +3572,9 @@ class CameraWindow(QMainWindow):
         self._start_calibration_button.setEnabled(not active)
         self._coded_calibration_button.setEnabled(not active)
         self._adaptive_calibration_button.setEnabled(not active)
-        self._focus_and_point_button.setEnabled(
-            not active and self._camera is not None
-        )
+        focus_enabled = not active and self._camera is not None
+        self._focus_and_point_cropped_button.setEnabled(focus_enabled)
+        self._focus_and_point_full_button.setEnabled(focus_enabled)
         self._quick_verify_button.setEnabled(
             not active and self._calibration_result is not None
         )
@@ -4452,7 +4491,7 @@ class CameraWindow(QMainWindow):
         except (ValueError, RuntimeError, cv2.error):
             self._board_edge_hand_gate.reset()
         else:
-            vision_hand_observation(self, False, baseline=True)
+            vision_hand_observation(self, False)
 
     def _timed_occupancy_tick(self) -> None:
         edge_detector = self._board_edge_activity_detector
@@ -9638,14 +9677,14 @@ class CameraWindow(QMainWindow):
         if dialog is not None:
             dialog.close()
 
-    def _begin_focus_and_point(self) -> None:
+    def _begin_focus_and_point(self, *, crop_to_saved: bool = True) -> None:
         if not self._open_projector():
             return
         CameraWindow._close_focus_dialog(self)
         selected_screen = self._screens[self._projector_selector.currentIndex()]
         geometry = selected_screen.geometry()
         saved = None
-        if self._latest_frame is not None:
+        if crop_to_saved and self._latest_frame is not None:
             camera_height, camera_width = self._latest_frame.shape[:2]
             active_device = self._devices[self._active_device_index]
             try:
@@ -9700,6 +9739,7 @@ class CameraWindow(QMainWindow):
             "focus-and-point-shown",
             self._projector_status.text(),
             details={
+                "crop_to_saved": crop_to_saved,
                 "saved_board_area": saved is not None,
                 "camera_guide": self._focus_guide_grid is not None,
             },
@@ -10064,6 +10104,32 @@ class CameraWindow(QMainWindow):
         self._snapshot_button.setEnabled(False)
         self._resume_button.setEnabled(True)
         self._display_frame(snapshot)
+
+    def _capture_raw_camera_frame(self) -> None:
+        if self._latest_frame is None:
+            self._camera_status.setText(
+                "No camera frame is available for a raw capture."
+            )
+            return
+
+        active_device = self._devices[self._active_device_index]
+        try:
+            capture_directory = self._raw_camera_capture.capture(
+                self._latest_frame,
+                camera_name=active_device.description(),
+                camera_id=self._device_key(active_device),
+            )
+        except OSError as error:
+            self._camera_status.setText(
+                f"Raw camera capture failed: {error}"
+            )
+            _show_message(self, "Diagnostic capture failed", str(error))
+            return
+
+        self._camera_status.setText(
+            "Raw camera frame saved to "
+            f"diagnostics/{capture_directory.name}."
+        )
 
     def _resume_live_camera(self) -> None:
         self._snapshot_visible = False

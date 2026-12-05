@@ -110,6 +110,26 @@ class DiagnosticStore:
             expired_directory.rmdir()
 
 
+class RawCameraCaptureService:
+    def __init__(self, store: DiagnosticStore) -> None:
+        self._store = store
+
+    def capture(
+        self,
+        frame: ImageArray,
+        *,
+        camera_name: str,
+        camera_id: str,
+    ) -> Path:
+        return self._store.save(
+            original=frame.copy(),
+            overlay=None,
+            detection=None,
+            camera_name=camera_name,
+            camera_id=camera_id,
+        )
+
+
 class RuntimeDiagnosticLog:
     def __init__(
         self,

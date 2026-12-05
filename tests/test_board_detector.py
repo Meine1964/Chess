@@ -13,7 +13,10 @@ from src.chess_camera.camera_app import (
     _resolve_camera_index,
     _snapshot_board_detection,
 )
-from src.chess_camera.diagnostics import DiagnosticStore
+from src.chess_camera.diagnostics import (
+    DiagnosticStore,
+    RawCameraCaptureService,
+)
 
 
 def _perspective_board() -> tuple[np.ndarray, np.ndarray]:
@@ -147,10 +150,146 @@ def test_detects_full_grid_from_inner_corners() -> None:
     assert np.any(overlay != image)
 
 
+def test_detects_board_below_former_relative_area_floor() -> None:
+    image = np.full((720, 1280, 3), 140, dtype=np.uint8)
+    expected_corners = np.asarray(
+        [[550, 250], [720, 255], [715, 390], [545, 385]],
+        dtype=np.float32,
+    )
+    _place_board(image, expected_corners)
+    area_ratio = abs(float(cv2.contourArea(expected_corners))) / (
+        image.shape[0] * image.shape[1]
+    )
+    assert area_ratio < 0.04
+
+    detection = BoardDetector().detect(image)
+
+    assert detection is not None
+    corner_error = np.linalg.norm(
+        detection.outer_corners - expected_corners,
+        axis=1,
+    )
+    assert float(np.max(corner_error)) < 8.0
+
+
 def test_returns_none_when_no_board_is_present() -> None:
     image = np.full((720, 1280, 3), 140, dtype=np.uint8)
 
     assert BoardDetector().detect(image) is None
+
+
+def _board_with_covered_outer_bands(
+    *,
+    cover_top_rows: float,
+    cover_bottom_rows: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    board = np.full((800, 800, 3), (75, 100, 125), dtype=np.uint8)
+    square = 80
+    origin = 80
+    for row in range(8):
+        for column in range(8):
+            color = (225, 225, 225) if (row + column) % 2 == 0 else (70, 70, 70)
+            cv2.rectangle(
+                board,
+                (origin + column * square, origin + row * square),
+                (origin + (column + 1) * square, origin + (row + 1) * square),
+                color,
+                -1,
+            )
+    if cover_top_rows > 0:
+        cv2.rectangle(
+            board,
+            (origin, origin),
+            (origin + 8 * square, origin + int(cover_top_rows * square)),
+            (210, 210, 200),
+            -1,
+        )
+    if cover_bottom_rows > 0:
+        cv2.rectangle(
+            board,
+            (origin, origin + int((8 - cover_bottom_rows) * square)),
+            (origin + 8 * square, origin + 8 * square),
+            (35, 35, 35),
+            -1,
+        )
+    frame = np.full((720, 1280, 3), 160, dtype=np.uint8)
+    src = np.array([[0, 0], [800, 0], [800, 800], [0, 800]], dtype=np.float32)
+    dst = np.array(
+        [[360, 100], [920, 110], [950, 620], [330, 610]],
+        dtype=np.float32,
+    )
+    transform = cv2.getPerspectiveTransform(src, dst)
+    warped = cv2.warpPerspective(board, transform, (1280, 720))
+    mask = cv2.warpPerspective(
+        np.full((800, 800), 255, dtype=np.uint8),
+        transform,
+        (1280, 720),
+    )
+    frame[mask > 0] = warped[mask > 0]
+    expected_outer = np.asarray(
+        cv2.perspectiveTransform(
+            np.array(
+                [
+                    [origin, origin],
+                    [origin + 8 * square, origin],
+                    [origin + 8 * square, origin + 8 * square],
+                    [origin, origin + 8 * square],
+                ],
+                dtype=np.float32,
+            ).reshape(-1, 1, 2),
+            transform,
+        ),
+        dtype=np.float32,
+    ).reshape(4, 2)
+    return frame, expected_outer
+
+
+def _min_outer_corner_error(
+    detected: np.ndarray,
+    expected: np.ndarray,
+) -> float:
+    errors = [
+        float(np.max(np.linalg.norm(np.roll(detected, shift, axis=0) - expected, axis=1)))
+        for shift in range(4)
+    ]
+    errors.extend(
+        float(
+            np.max(
+                np.linalg.norm(
+                    np.roll(detected[::-1], shift, axis=0) - expected,
+                    axis=1,
+                )
+            )
+        )
+        for shift in range(4)
+    )
+    return min(errors)
+
+
+def test_detects_board_from_visible_middle_when_outer_ranks_are_covered() -> None:
+    image, expected_corners = _board_with_covered_outer_bands(
+        cover_top_rows=1.3,
+        cover_bottom_rows=1.3,
+    )
+
+    detection = BoardDetector().detect(image)
+
+    assert detection is not None
+    assert detection.method == "visible middle corners"
+    assert _min_outer_corner_error(detection.outer_corners, expected_corners) < 4.0
+
+
+def test_detects_board_from_shifted_visible_middle_band() -> None:
+    image, expected_corners = _board_with_covered_outer_bands(
+        cover_top_rows=0.0,
+        cover_bottom_rows=2.3,
+    )
+
+    detection = BoardDetector().detect(image)
+
+    assert detection is not None
+    assert detection.method == "visible middle corners"
+    assert _min_outer_corner_error(detection.outer_corners, expected_corners) < 4.0
 
 
 def test_snapshot_uses_verified_grid_when_detection_is_inconclusive() -> None:
@@ -491,3 +630,27 @@ def test_saves_diagnostics_and_enforces_retention(tmp_path: Path) -> None:
     assert metadata["detection"]["success"] is True
     assert metadata["detection"]["method"] == detection.method
     assert len(metadata["detection"]["grid_points"]) == 9
+
+
+def test_raw_camera_capture_saves_an_unchanged_frame(tmp_path: Path) -> None:
+    frame, _ = _perspective_board()
+    original = frame.copy()
+    service = RawCameraCaptureService(DiagnosticStore(tmp_path))
+
+    capture = service.capture(
+        frame,
+        camera_name="Test Camera",
+        camera_id="test-id",
+    )
+
+    saved = cv2.imread(str(capture / "original.png"))
+    assert saved is not None
+    assert np.array_equal(saved, original)
+    metadata = json.loads(
+        (capture / "detection.json").read_text(encoding="utf-8")
+    )
+    assert metadata["camera"] == {
+        "name": "Test Camera",
+        "id": "test-id",
+    }
+    assert metadata["detection"] == {"success": False}
