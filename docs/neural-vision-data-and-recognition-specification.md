@@ -225,7 +225,15 @@ every other projection path remain suppressed.
 After the clean interval, the application requires a post-clear camera frame.
 If the camera frame is stale, the test stops visibly. Otherwise it runs all 64
 physical-square crops as one inference batch and displays the results as a
-persistent overlay until the next confirmed hand entry.
+persistent overlay until the next confirmed hand entry. While that result is
+displayed, the Physical board's occupancy markers shall show the same predicted
+occupied squares after physical-to-UI orientation mapping. Clearing or
+disabling the live result restores the accepted logical position's occupancy
+markers and pieces. During the preview, accepted piece icons remain only on
+squares that are still predicted occupied; newly occupied squares remain
+type-unknown dots. An exact standard starting occupancy may show the standard
+starting pieces as a non-authoritative preview. The preview never changes
+accepted pieces or game state.
 
 The same Piece Colour AI artifact is the sole runtime White/Black classifier
 for gameplay move verification and physical reconciliation. Runtime colour
@@ -384,7 +392,7 @@ physical camera coordinates, batches only Occupancy AI-confirmed occupied
 squares, and returns `empty` from occupancy rather than colour inference. Its
 orientation, batching, missing-occupancy, gameplay, matcher, and reconciliation
 contracts are automated-test validated; the repository quality gate passes
-with 730 tests. Live camera performance and accuracy remain subject to the
+with 731 tests. Live camera performance and accuracy remain subject to the
 hardware-validation limitation in section 10.
 
 ### 5.7 In-app occupancy retraining

@@ -468,7 +468,7 @@ only after stable Occupancy AI evidence is available. Exact ordinary geometry
 remains colour-free, and the deterministic reference-feature classifier has
 been removed. Focused coverage includes the physical `Rb1xb4` capture shape:
 White destination inference accepts it, while Black or uncertain colour does
-not. The repository quality gate passes with 730 tests.
+not. The repository quality gate passes with 731 tests.
 
 ## 13. Targeted Vacancy Tests
 

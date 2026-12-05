@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from queue import Empty
@@ -28,12 +29,19 @@ from PySide6.QtWidgets import (
 )
 
 from .board_detector import FloatArray, ImageArray
+from .chess_position import (
+    Position,
+    standard_position,
+    starting_occupied_squares,
+)
 from .chessboard_widget import rotate_square
 from .hand_ai import HAND_AI_DIAGNOSTIC_THRESHOLD, HandAiModel
 from .occupancy_ai import OccupancyAiModel
 from .piece_colour_ai import PieceColourAiModel
+from .projector_calibration import CalibrationError, detect_board_orientation
 from .vision_collection import (
-    COLLECTION_ERRORS, AiOccupancyCapture, HandCapture, PieceColourAiCapture,
+    COLLECTION_ERRORS, AiOccupancyCapture, Capture, HandCapture,
+    InterestingSquare, InterestingSquareCapture, PieceColourAiCapture,
     VisionCollector, ai_occupancy_correction_samples,
     piece_colour_correction_samples,
 )
@@ -49,6 +57,7 @@ if TYPE_CHECKING:
 
 _VISION_DATA_ROOT = Path(__file__).resolve().parents[2] / "vision-data"
 _OCCUPANCY_AI_SETTLE_MS = 1000
+_INTERESTING_CANDIDATE_LIMIT = 8
 _VISION_DIALOG_SETTINGS_PREFIX = "vision/dialog"
 _LABEL_DISPLAY: dict[str, tuple[str, ...]] = {
     "occupancy": ("not occupied", "occupied", "unknown"),
@@ -77,6 +86,19 @@ def show_image(label: QLabel, image: ImageArray) -> None:
 
 def white_bottom_image(image: ImageArray, turns: int | None) -> ImageArray:
     return np.ascontiguousarray(np.rot90(image, turns or 0), dtype=np.uint8)
+
+
+def _candidate_descriptor(image: ImageArray) -> np.ndarray:
+    height, width = image.shape[:2]
+    target = image[
+        height // 4 : 3 * height // 4,
+        width // 4 : 3 * width // 4,
+    ]
+    gray = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY)
+    return np.asarray(
+        cv2.resize(gray, (16, 16), interpolation=cv2.INTER_AREA),
+        dtype=np.float32,
+    )
 
 
 class ReviewImage(QLabel):
@@ -223,7 +245,9 @@ class VisionReviewDialog(QDialog):
         self.piece_type.addItems(PIECE_TYPES)
         self.output_form.addRow("Piece type:", self.piece_type)
         self.primary_label.activated.connect(lambda: self.save_labels("primary"))
-        self.piece_colour.activated.connect(lambda: self.save_labels("piece"))
+        self.piece_colour.activated.connect(
+            lambda: self.save_labels("piece")
+        )
         self.piece_type.activated.connect(lambda: self.save_labels("type"))
         self.coverage_warning = QLabel()
         self.coverage_warning.setWordWrap(True)
@@ -266,6 +290,8 @@ class VisionReviewDialog(QDialog):
             ("1", lambda: self.set_label(0)),
             ("2", lambda: self.set_label(1)),
             ("3", lambda: self.set_label(2)),
+            ("B", lambda: self.set_piece_colour_shortcut("black")),
+            ("W", lambda: self.set_piece_colour_shortcut("white")),
         ):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.activated.connect(action)
@@ -397,7 +423,7 @@ class VisionReviewDialog(QDialog):
             review_problem = ""
             turns = display_quarter_turns(item.metadata)
             orientation_status = (
-                "White at bottom" if turns is not None
+                BOARD_ORIENTATIONS[turns + 1] if turns is not None
                 else "Orientation unknown"
             )
             self.observation_group.setTitle(
@@ -457,8 +483,8 @@ class VisionReviewDialog(QDialog):
                 self.after.set_image(image, turns)
             self.status.setText(
                 (review_problem + "\n" if review_problem else "")
-                + "Label selections save immediately without advancing. "
-                "Shortcuts 1/2/3 save the primary label and show the next image."
+                + "Label selections save immediately. B/W commit occupied "
+                "+ colour; shortcuts B/W/1/2/3 show the next image."
             )
         except (KeyError, *COLLECTION_ERRORS) as error:
             self.primary_label.setEnabled(False)
@@ -521,6 +547,17 @@ class VisionReviewDialog(QDialog):
         if item is not None and self.primary_label.isEnabled():
             self.primary_label.setCurrentIndex(index)
             self.save_labels("primary", advance=True)
+
+    def set_piece_colour_shortcut(self, colour: Literal["black", "white"]) -> None:
+        item = self.current()
+        if (
+            item is None
+            or item.kind != "occupancy"
+            or not self.piece_colour.isEnabled()
+        ):
+            return
+        self.piece_colour.setCurrentText(colour)
+        self.save_labels("piece", advance=True)
 
     def save_labels(
         self,
@@ -668,6 +705,10 @@ class VisionDataDialog(QDialog):
         toolbar.addWidget(QLabel("Collect:"))
         self.collection_target = QComboBox()
         self.collection_target.addItem("Piece detection", "piece")
+        self.collection_target.addItem(
+            "Interesting piece candidates",
+            "candidates",
+        )
         self.collection_target.addItem("Hand detection", "hand")
         self.collection_target.addItem("Both", "both")
         toolbar.addWidget(self.collection_target)
@@ -774,7 +815,25 @@ class VisionDataDialog(QDialog):
                 invalid = True
             combo.setCurrentIndex(index)
 
-        restore_index(self.collection_target, "collectionTarget", 0)
+        raw_target = settings.value(
+            f"{_VISION_DIALOG_SETTINGS_PREFIX}/collectionTarget",
+            "piece",
+        )
+        if isinstance(raw_target, str):
+            target_index = self.collection_target.findData(raw_target)
+        else:
+            legacy_targets = ("piece", "hand", "both")
+            try:
+                legacy_index = int(raw_target)
+                legacy_target = legacy_targets[legacy_index]
+            except (TypeError, ValueError, IndexError):
+                target_index = -1
+            else:
+                target_index = self.collection_target.findData(legacy_target)
+        if target_index < 0:
+            target_index = self.collection_target.findData("piece")
+            invalid = True
+        self.collection_target.setCurrentIndex(target_index)
         raw_quota = settings.value(
             f"{_VISION_DIALOG_SETTINGS_PREFIX}/quotaGb",
             20,
@@ -808,7 +867,7 @@ class VisionDataDialog(QDialog):
     def _save_dialog_choices(self, _value: object = None) -> None:
         settings = self.tools.settings
         values = {
-            "collectionTarget": self.collection_target.currentIndex(),
+            "collectionTarget": self.collection_target.currentData(),
             "quotaGb": self.quota.value(),
             "reviewTarget": self.review_target.currentIndex(),
             "dateFilter": self.embedded_review.date_filter.currentIndex(),
@@ -1037,6 +1096,7 @@ class VisionTools(QObject):
         self.collecting = False
         self.dialog: VisionDataDialog | None = None
         self.reviewer: VisionReviewDialog | None = None
+        self.pending_submission: Capture | None = None
         self.timer = QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self.poll)
@@ -1055,6 +1115,12 @@ class VisionTools(QObject):
         self.occupancy_training_action: QAction | None = None
         self.occupancy_training_process: QProcess | None = None
         self.occupancy_training_dialog: OccupancyTrainingDialog | None = None
+        self.hand_training_action: QAction | None = None
+        self.hand_training_process: QProcess | None = None
+        self.hand_training_dialog: OccupancyTrainingDialog | None = None
+        self.piece_colour_training_action: QAction | None = None
+        self.piece_colour_training_process: QProcess | None = None
+        self.piece_colour_training_dialog: OccupancyTrainingDialog | None = None
         self.occupancy_ai_model: OccupancyAiModel | None = None
         self.piece_colour_ai_model: PieceColourAiModel | None = None
         self.occupancy_ai_clear_frame: ImageArray | None = None
@@ -1062,11 +1128,19 @@ class VisionTools(QObject):
         self.piece_colour_ai_last_capture: PieceColourAiCapture | None = None
         self.occupancy_ai_generation = 0
         self.occupancy_ai_hand_present = False
-        self.last_recorded_ai_occupancy: frozenset[
-            tuple[int, int]
-        ] | None = None
         self.last_hand: tuple[bool, bool, bool] | None = None
         self.game_end_seen = False
+        self.recording_light_square_parity: int | None = None
+        self.collection_target: Literal[
+            "hand", "piece", "both", "candidates",
+        ] | None = None
+        self.candidate_hand_present = False
+        self.candidate_generation = 0
+        self.candidate_clear_frame: ImageArray | None = None
+        self.candidate_previous_descriptors: tuple[
+            np.ndarray, ...
+        ] | None = None
+        self.candidate_seen_descriptors: list[np.ndarray] = []
 
     def message(self, text: str) -> None:
         if self.dialog is not None:
@@ -1102,6 +1176,18 @@ class VisionTools(QObject):
             self.message(
                 "Disable the Occupancy AI live test before retraining."
             )
+            return
+        if self.hand_ai_test_active:
+            self.message(
+                "Disable the Hand AI percentage test before retraining "
+                "Occupancy AI."
+            )
+            return
+        if self.hand_training_process is not None:
+            self.message("Wait for Hand AI retraining to finish.")
+            return
+        if self.piece_colour_training_process is not None:
+            self.message("Wait for Piece Colour AI retraining to finish.")
             return
         if self.occupancy_training_process is not None:
             self.message("Occupancy AI retraining is already running.")
@@ -1212,6 +1298,285 @@ class VisionTools(QObject):
                 "was preserved."
             )
 
+    @property
+    def hand_ai_test_active(self) -> bool:
+        return (
+            self.hand_ai_model is not None
+            and self.hand_ai_action is not None
+            and self.hand_ai_action.isChecked()
+        )
+
+    def retrain_hand_ai(self) -> None:
+        if self.collecting:
+            self.message(
+                "Stop vision-data collection before retraining Hand AI."
+            )
+            return
+        if self.hand_ai_test_active:
+            self.message(
+                "Disable the Hand AI percentage test before retraining."
+            )
+            return
+        if self.occupancy_ai_test_active:
+            self.message(
+                "Disable the Occupancy AI live test before retraining Hand AI."
+            )
+            return
+        if self.occupancy_training_process is not None:
+            self.message("Wait for Occupancy AI retraining to finish.")
+            return
+        if self.piece_colour_training_process is not None:
+            self.message("Wait for Piece Colour AI retraining to finish.")
+            return
+        if self.hand_training_process is not None:
+            self.message("Hand AI retraining is already running.")
+            if self.hand_training_dialog is not None:
+                self.hand_training_dialog.show()
+                self.hand_training_dialog.raise_()
+            return
+
+        dialog = OccupancyTrainingDialog(self.window)
+        dialog.setWindowTitle("Retrain Hand AI")
+        dialog.status.setText("Preparing Hand AI training...")
+        process = QProcess(self)
+        process.setWorkingDirectory(
+            str(Path(__file__).resolve().parents[2])
+        )
+        process.setProcessChannelMode(
+            QProcess.ProcessChannelMode.MergedChannels
+        )
+        process.readyReadStandardOutput.connect(
+            self._read_hand_training_output
+        )
+        process.started.connect(self._hand_training_started)
+        process.errorOccurred.connect(self._hand_training_error)
+        process.finished.connect(self._hand_training_finished)
+        self.hand_training_dialog = dialog
+        self.hand_training_process = process
+        if self.hand_training_action is not None:
+            self.hand_training_action.setEnabled(False)
+        dialog.show()
+        process.start(
+            sys.executable,
+            ["-u", "-m", "scripts.train_hand_detector"],
+        )
+        self.message("Starting Hand AI retraining...")
+
+    def _hand_training_started(self) -> None:
+        if self.hand_training_dialog is not None:
+            self.hand_training_dialog.status.setText(
+                "Training Hand AI. The current model remains active until "
+                "export succeeds."
+            )
+
+    def _read_hand_training_output(self) -> None:
+        process = self.hand_training_process
+        dialog = self.hand_training_dialog
+        if process is None or dialog is None:
+            return
+        text = bytes(process.readAllStandardOutput()).decode(
+            "utf-8",
+            errors="replace",
+        )
+        dialog.append_output(text)
+
+    def _hand_training_error(
+        self,
+        error: QProcess.ProcessError,
+    ) -> None:
+        process = self.hand_training_process
+        dialog = self.hand_training_dialog
+        if process is None or dialog is None:
+            return
+        message = f"Hand AI trainer process error: {process.errorString()}"
+        dialog.append_output(f"\n{message}\n")
+        if error == QProcess.ProcessError.FailedToStart:
+            self._complete_hand_training(message)
+
+    def _hand_training_finished(
+        self,
+        exit_code: int,
+        exit_status: QProcess.ExitStatus,
+    ) -> None:
+        self._read_hand_training_output()
+        detail = (
+            "Hand AI retraining completed successfully. The new model will "
+            "load when the percentage test is next enabled."
+            if (
+                exit_status == QProcess.ExitStatus.NormalExit
+                and exit_code == 0
+            )
+            else (
+                "Hand AI retraining failed "
+                f"(exit code {exit_code}); the previous model was preserved."
+            )
+        )
+        self._complete_hand_training(detail)
+
+    def _complete_hand_training(self, detail: str) -> None:
+        process = self.hand_training_process
+        self.hand_training_process = None
+        if process is not None:
+            process.deleteLater()
+        if self.hand_training_action is not None:
+            self.hand_training_action.setEnabled(True)
+        if self.hand_training_dialog is not None:
+            self.hand_training_dialog.status.setText(detail)
+            self.hand_training_dialog.close_button.setEnabled(True)
+        self.message(detail)
+
+    def cancel_hand_training(self) -> None:
+        process = self.hand_training_process
+        if process is None:
+            return
+        process.terminate()
+        if not process.waitForFinished(3000):
+            process.kill()
+            process.waitForFinished(3000)
+        if self.hand_training_process is process:
+            self._complete_hand_training(
+                "Hand AI retraining was cancelled; the previous model was "
+                "preserved."
+            )
+
+    def retrain_piece_colour_ai(self) -> None:
+        if self.collecting:
+            self.message(
+                "Stop vision-data collection before retraining Piece Colour AI."
+            )
+            return
+        if self.hand_ai_test_active:
+            self.message(
+                "Disable the Hand AI percentage test before retraining "
+                "Piece Colour AI."
+            )
+            return
+        if self.occupancy_ai_test_active:
+            self.message(
+                "Disable the Occupancy AI live test before retraining "
+                "Piece Colour AI."
+            )
+            return
+        if self.occupancy_training_process is not None:
+            self.message("Wait for Occupancy AI retraining to finish.")
+            return
+        if self.hand_training_process is not None:
+            self.message("Wait for Hand AI retraining to finish.")
+            return
+        if self.piece_colour_training_process is not None:
+            self.message("Piece Colour AI retraining is already running.")
+            if self.piece_colour_training_dialog is not None:
+                self.piece_colour_training_dialog.show()
+                self.piece_colour_training_dialog.raise_()
+            return
+
+        dialog = OccupancyTrainingDialog(self.window)
+        dialog.setWindowTitle("Retrain Piece Colour AI")
+        dialog.status.setText("Preparing Piece Colour AI training...")
+        process = QProcess(self)
+        process.setWorkingDirectory(
+            str(Path(__file__).resolve().parents[2])
+        )
+        process.setProcessChannelMode(
+            QProcess.ProcessChannelMode.MergedChannels
+        )
+        process.readyReadStandardOutput.connect(
+            self._read_piece_colour_training_output
+        )
+        process.started.connect(self._piece_colour_training_started)
+        process.errorOccurred.connect(self._piece_colour_training_error)
+        process.finished.connect(self._piece_colour_training_finished)
+        self.piece_colour_training_dialog = dialog
+        self.piece_colour_training_process = process
+        if self.piece_colour_training_action is not None:
+            self.piece_colour_training_action.setEnabled(False)
+        dialog.show()
+        process.start(
+            sys.executable,
+            ["-u", "-m", "scripts.train_piece_colour_detector"],
+        )
+        self.message("Starting Piece Colour AI retraining...")
+
+    def _piece_colour_training_started(self) -> None:
+        if self.piece_colour_training_dialog is not None:
+            self.piece_colour_training_dialog.status.setText(
+                "Training Piece Colour AI. The current model remains active "
+                "until export succeeds."
+            )
+
+    def _read_piece_colour_training_output(self) -> None:
+        process = self.piece_colour_training_process
+        dialog = self.piece_colour_training_dialog
+        if process is None or dialog is None:
+            return
+        text = bytes(process.readAllStandardOutput()).decode(
+            "utf-8",
+            errors="replace",
+        )
+        dialog.append_output(text)
+
+    def _piece_colour_training_error(
+        self,
+        error: QProcess.ProcessError,
+    ) -> None:
+        process = self.piece_colour_training_process
+        dialog = self.piece_colour_training_dialog
+        if process is None or dialog is None:
+            return
+        message = (
+            "Piece Colour AI trainer process error: "
+            f"{process.errorString()}"
+        )
+        dialog.append_output(f"\n{message}\n")
+        if error == QProcess.ProcessError.FailedToStart:
+            self._complete_piece_colour_training(message)
+
+    def _piece_colour_training_finished(
+        self,
+        exit_code: int,
+        exit_status: QProcess.ExitStatus,
+    ) -> None:
+        self._read_piece_colour_training_output()
+        detail = (
+            "Piece Colour AI retraining completed successfully. The new model "
+            "will load when Piece Colour AI is next needed."
+            if (
+                exit_status == QProcess.ExitStatus.NormalExit
+                and exit_code == 0
+            )
+            else (
+                "Piece Colour AI retraining failed "
+                f"(exit code {exit_code}); the previous model was preserved."
+            )
+        )
+        self._complete_piece_colour_training(detail)
+
+    def _complete_piece_colour_training(self, detail: str) -> None:
+        process = self.piece_colour_training_process
+        self.piece_colour_training_process = None
+        if process is not None:
+            process.deleteLater()
+        if self.piece_colour_training_action is not None:
+            self.piece_colour_training_action.setEnabled(True)
+        if self.piece_colour_training_dialog is not None:
+            self.piece_colour_training_dialog.status.setText(detail)
+            self.piece_colour_training_dialog.close_button.setEnabled(True)
+        self.message(detail)
+
+    def cancel_piece_colour_training(self) -> None:
+        process = self.piece_colour_training_process
+        if process is None:
+            return
+        process.terminate()
+        if not process.waitForFinished(3000):
+            process.kill()
+            process.waitForFinished(3000)
+        if self.piece_colour_training_process is process:
+            self._complete_piece_colour_training(
+                "Piece Colour AI retraining was cancelled; the previous model "
+                "was preserved."
+            )
+
     def live_source(self) -> tuple[ImageArray, FloatArray] | None:
         window = self.window
         if (
@@ -1227,6 +1592,26 @@ class VisionTools(QObject):
             self.occupancy_ai_model is not None
             and self.occupancy_ai_action is not None
             and self.occupancy_ai_action.isChecked()
+        )
+
+    @property
+    def candidate_collection_active(self) -> bool:
+        return (
+            self.collecting
+            and self.collection_target == "candidates"
+            and self.collector is not None
+            and self.collector.active
+            and self.occupancy_ai_model is not None
+            and self.piece_colour_ai_model is not None
+        )
+
+    @property
+    def move_collection_active(self) -> bool:
+        return (
+            self.collecting
+            and self.collection_target in ("piece", "both")
+            and self.collector is not None
+            and self.collector.active
         )
 
     def start_writer(self, quota: int) -> bool:
@@ -1287,7 +1672,9 @@ class VisionTools(QObject):
         quota: int,
         hand_quota: int | None = None,
         *,
-        target: Literal["hand", "piece", "both"] = "both",
+        target: Literal[
+            "hand", "piece", "both", "candidates",
+        ] = "both",
     ) -> None:
         if self.live_source() is None:
             self.message("Live collection requires a verified camera grid; use recorded demos without hardware.")
@@ -1301,44 +1688,56 @@ class VisionTools(QObject):
         ):
             self.message("Pause the current writer and wait before restarting.")
             return
-        piece_requested = target in ("piece", "both")
-        diagnostic_index: int | None = None
-        if piece_requested:
-            if self.window._alignment_monitor.output_mode != "black":
-                self.message(
-                    "Piece recording requires normal board illumination "
-                    "without a temporary projection."
-                )
-                return
-            diagnostic_index = self.window._game_mode_selector.findData(
-                "diagnostic"
+        if (
+            target in ("piece", "both", "candidates")
+            and self.occupancy_ai_test_active
+        ):
+            if self.occupancy_ai_action is not None:
+                self.occupancy_ai_action.setChecked(False)
+            self.message(
+                "Occupancy AI live test disabled; preparing a clean "
+                "piece-recording frame."
             )
-            if diagnostic_index < 0:
-                self.message("Diagnostic movement mode is unavailable.")
-                return
+            QTimer.singleShot(
+                _OCCUPANCY_AI_SETTLE_MS,
+                lambda: self.start(
+                    quota,
+                    hand_quota,
+                    target=target,
+                ),
+            )
+            return
+        if (
+            target in ("piece", "both", "candidates")
+            and not self._prepare_piece_orientation()
+        ):
+            return
+        if target == "candidates" and not self._prepare_candidate_collection():
+            return
         piece_started = (
-            target in ("piece", "both") and self.start_writer(quota)
+            target in ("piece", "both", "candidates")
+            and self.start_writer(quota)
         )
         hand_started = (
             target in ("hand", "both")
             and self.start_hand_writer(hand_quota or quota)
         )
+        if target == "candidates" and not piece_started:
+            self.occupancy_ai_model = None
+            self.piece_colour_ai_model = None
+            self.candidate_previous_descriptors = None
+            self.candidate_seen_descriptors = []
         if piece_started or hand_started:
-            if piece_started and diagnostic_index is not None:
-                self.window._game_mode_selector.setCurrentIndex(
-                    diagnostic_index
-                )
-                if self.window._game_mode != "diagnostic":
-                    self.window._activate_board_setup_mode()
             self.collecting = True
+            self.collection_target = target
             self.last_hand = None
-            self.last_recorded_ai_occupancy = None
             if hand_started:
                 self.capture_hand_training_frame()
                 self.hand_capture_timer.start()
             if (
-                (target == "hand" or piece_started)
-                and (target == "piece" or hand_started)
+                target == "hand" and hand_started
+                or target in ("piece", "candidates") and piece_started
+                or target == "both" and piece_started and hand_started
             ):
                 if target == "hand":
                     self.message(
@@ -1346,19 +1745,33 @@ class VisionTools(QObject):
                     )
                 elif target == "piece":
                     self.message(
-                        "Piece collection ON in Board setup / diagnostic "
-                        "mode; waiting for a stable Occupancy AI snapshot."
+                        "Piece collection ON. Accepted ordinary moves will "
+                        "record their source and destination."
+                    )
+                elif target == "candidates":
+                    self.message(
+                        "Interesting piece candidates ON. Up to eight "
+                        "squares will be retained after each hand departure."
                     )
                 else:
                     self.message(
-                        "Hand and piece collection ON in Board setup / "
-                        "diagnostic mode; waiting for a stable Occupancy AI "
-                        "snapshot."
+                        "Hand and piece collection ON. Accepted ordinary "
+                        "moves will record their source and destination."
                     )
 
     def pause(self) -> None:
         self.collecting = False
         self.hand_capture_timer.stop()
+        self.pending_submission = None
+        self.recording_light_square_parity = None
+        self.collection_target = None
+        self.candidate_generation += 1
+        self.candidate_hand_present = False
+        self.candidate_clear_frame = None
+        self.candidate_previous_descriptors = None
+        self.candidate_seen_descriptors = []
+        self.occupancy_ai_model = None
+        self.piece_colour_ai_model = None
         for collector in (self.collector, self.hand_collector):
             if collector is not None:
                 collector.close()
@@ -1385,6 +1798,15 @@ class VisionTools(QObject):
         if not active_collectors:
             self.collecting = False
             self.hand_capture_timer.stop()
+            self.pending_submission = None
+            self.collection_target = None
+            self.candidate_generation += 1
+            self.candidate_hand_present = False
+            self.candidate_clear_frame = None
+            self.candidate_previous_descriptors = None
+            self.candidate_seen_descriptors = []
+            self.occupancy_ai_model = None
+            self.piece_colour_ai_model = None
             if self.dialog is not None:
                 self.dialog.update_recording_state()
         if all(collector.closed.is_set() for collector in self.collectors):
@@ -1415,6 +1837,7 @@ class VisionTools(QObject):
                 for collector in (self.collector, self.hand_collector):
                     if collector is not None:
                         collector.end_game()
+                self.pending_submission = None
             self.game_end_seen = finished
 
     def capture_hand_training_frame(self) -> None:
@@ -1449,32 +1872,6 @@ class VisionTools(QObject):
             model_probability=probability,
             edge_case_candidate=edge_case,
         ))
-
-    def record_ai_occupancy(
-        self,
-        frame: ImageArray,
-        grid: FloatArray,
-        probabilities: tuple[float, ...],
-        threshold: float,
-        model_digest: str,
-        occupied_physical: frozenset[tuple[int, int]],
-    ) -> None:
-        if (
-            not self.collecting
-            or self.collector is None
-            or not self.collector.active
-            or occupied_physical == self.last_recorded_ai_occupancy
-        ):
-            return
-        self.collector.ai_occupancy(AiOccupancyCapture(
-            frame.copy(),
-            grid.copy(),
-            probabilities,
-            threshold,
-            model_digest,
-            self.window._board_quarter_turns,
-        ))
-        self.last_recorded_ai_occupancy = occupied_physical
 
     def set_hand_ai_test_mode(self, enabled: bool) -> None:
         if not enabled:
@@ -1547,6 +1944,7 @@ class VisionTools(QObject):
             self._set_piece_colour_ai_correction_capture(None)
             self.occupancy_ai_hand_present = False
             self.window._projector_window.set_occupancy_ai_results(None)
+            self._set_physical_occupancy_preview(None)
             self.window._alignment_monitor.set_paused(
                 "Occupancy AI overlay blackout settling"
             )
@@ -1615,6 +2013,7 @@ class VisionTools(QObject):
             self._set_occupancy_ai_correction_capture(None)
             self._set_piece_colour_ai_correction_capture(None)
             self.window._projector_window.set_occupancy_ai_results(None)
+            self._set_physical_occupancy_preview(None)
             self.message(
                 "Occupancy AI detected a hand; waiting for departure."
             )
@@ -1636,11 +2035,231 @@ class VisionTools(QObject):
             lambda: self._capture_occupancy_ai_cycle(generation),
         )
 
+    def candidate_hand_observation(self, crossing: bool) -> None:
+        if not self.candidate_collection_active:
+            return
+        if crossing:
+            if self.candidate_hand_present:
+                return
+            self.candidate_hand_present = True
+            self.candidate_generation += 1
+            self.candidate_clear_frame = None
+            self.message(
+                "Candidate collector detected a hand; waiting for departure."
+            )
+            return
+        if not self.candidate_hand_present:
+            return
+        self.candidate_hand_present = False
+        source = self.live_source()
+        if source is None:
+            self._fail_candidate_collection(
+                "Interesting-square collection stopped: no calibrated "
+                "camera frame is available after hand departure."
+            )
+            return
+        generation = self.candidate_generation
+        self.candidate_clear_frame = source[0]
+        QTimer.singleShot(
+            _OCCUPANCY_AI_SETTLE_MS,
+            lambda: self._capture_interesting_candidates(generation),
+        )
+
+    def _prepare_candidate_collection(self) -> bool:
+        source = self.live_source()
+        if source is None:
+            self.message(
+                "Interesting-square collection requires a verified live "
+                "camera frame."
+            )
+            return False
+        try:
+            self.occupancy_ai_model = OccupancyAiModel()
+            self.piece_colour_ai_model = PieceColourAiModel()
+            view = normalize_view(*source)
+            descriptors = tuple(
+                _candidate_descriptor(view.square(row, column)[0])
+                for row in range(8)
+                for column in range(8)
+            )
+            self.window._board_edge_hand_gate.capture_baseline(
+                source[0],
+                source[1],
+            )
+        except (ValueError, RuntimeError, cv2.error, OSError) as error:
+            self.occupancy_ai_model = None
+            self.piece_colour_ai_model = None
+            self.message(
+                f"Could not start interesting-square collection: {error}"
+            )
+            return False
+        self.window._projector_window.set_occupancy_ai_results(None)
+        self.window._projector_window.set_piece_colour_ai_results(None)
+        self.window._alignment_monitor.set_black()
+        self.candidate_generation += 1
+        self.candidate_hand_present = False
+        self.candidate_clear_frame = None
+        self.candidate_previous_descriptors = descriptors
+        self.candidate_seen_descriptors = []
+        return True
+
+    def _capture_interesting_candidates(self, generation: int) -> None:
+        model = self.occupancy_ai_model
+        colour_model = self.piece_colour_ai_model
+        collector = self.collector
+        source = self.live_source()
+        if (
+            generation != self.candidate_generation
+            or not self.candidate_collection_active
+            or model is None
+            or colour_model is None
+            or collector is None
+        ):
+            return
+        if (
+            source is None
+            or self.window._alignment_monitor.output_mode != "black"
+            or source[0] is self.candidate_clear_frame
+        ):
+            self._fail_candidate_collection(
+                "Interesting-square collection stopped: no fresh clean "
+                "black-board frame is available after hand departure."
+            )
+            return
+        previous = self.candidate_previous_descriptors
+        try:
+            view = normalize_view(*source)
+            model_inputs = [
+                view.square(row, column)
+                for row in range(8)
+                for column in range(8)
+            ]
+            occupancy_probabilities = model.predict_batch(model_inputs)
+            colour_probabilities = colour_model.predict_batch(model_inputs)
+            descriptors = tuple(
+                _candidate_descriptor(image)
+                for image, _valid in model_inputs
+            )
+        except COLLECTION_ERRORS as error:
+            self._fail_candidate_collection(
+                f"Interesting-square inference failed: {error}"
+            )
+            return
+        ranked: list[tuple[float, int, InterestingSquare]] = []
+        for index, (
+            occupancy_probability,
+            colour_probability,
+            descriptor,
+        ) in enumerate(zip(
+            occupancy_probabilities,
+            colour_probabilities,
+            descriptors,
+            strict=True,
+        )):
+            change = (
+                0.0
+                if previous is None
+                else float(np.mean(np.abs(
+                    descriptor - previous[index]
+                ))) / 255.0
+            )
+            novelty = (
+                1.0
+                if not self.candidate_seen_descriptors
+                else min(
+                    float(np.mean(np.abs(descriptor - seen))) / 255.0
+                    for seen in self.candidate_seen_descriptors
+                )
+            )
+            occupancy_uncertainty = 1.0 - min(
+                1.0,
+                abs(occupancy_probability - model.threshold)
+                / max(model.threshold, 1.0 - model.threshold),
+            )
+            colour_uncertainty = max(
+                0.0,
+                1.0 - 2.0 * abs(colour_probability - 0.5),
+            )
+            uncertainty = max(
+                occupancy_uncertainty,
+                occupancy_probability * colour_uncertainty,
+            )
+            priority = min(
+                1.0,
+                0.40 * change
+                + 0.35 * uncertainty
+                + 0.25 * novelty,
+            )
+            if (
+                novelty < 2.0 / 255.0
+                and change < 2.0 / 255.0
+            ):
+                continue
+            ranked.append((
+                priority,
+                index,
+                InterestingSquare(
+                    (index // 8, index % 8),
+                    float(occupancy_probability),
+                    float(colour_probability),
+                    change,
+                    uncertainty,
+                    novelty,
+                    priority,
+                ),
+            ))
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        selected = ranked[:_INTERESTING_CANDIDATE_LIMIT]
+        self.candidate_previous_descriptors = descriptors
+        self.candidate_clear_frame = None
+        for _priority, index, _candidate in selected:
+            self.candidate_seen_descriptors.append(
+                descriptors[index].copy()
+            )
+        try:
+            self.window._board_edge_hand_gate.capture_baseline(
+                source[0],
+                source[1],
+            )
+        except (ValueError, RuntimeError, cv2.error) as error:
+            self._fail_candidate_collection(
+                f"Interesting-square hand baseline failed: {error}"
+            )
+            return
+        if not selected:
+            self.message(
+                "No sufficiently changed or novel square candidates were "
+                "retained after this hand departure."
+            )
+            return
+        parity = self.recording_light_square_parity
+        if parity not in (0, 1):
+            self._fail_candidate_collection(
+                "Interesting-square collection lost its square-colour parity."
+            )
+            return
+        collector.interesting_squares(InterestingSquareCapture(
+            source[0].copy(),
+            source[1].copy(),
+            self.window._board_quarter_turns,
+            parity,
+            model.threshold,
+            model.model_digest,
+            colour_model.confidence_threshold,
+            colour_model.model_digest,
+            tuple(candidate for _priority, _index, candidate in selected),
+        ))
+
+    def _fail_candidate_collection(self, message: str) -> None:
+        self.pause()
+        self.message(message)
+
     def _start_occupancy_ai_clean_phase(
         self,
         current_frame: ImageArray,
     ) -> None:
         self.window._projector_window.set_occupancy_ai_results(None)
+        self._set_physical_occupancy_preview(None)
         self.occupancy_ai_clear_frame = current_frame
 
     def _capture_occupancy_ai_cycle(self, generation: int) -> None:
@@ -1717,6 +2336,17 @@ class VisionTools(QObject):
         self.window._projector_window.set_occupancy_ai_results(
             tuple(results)
         )
+        self._set_physical_occupancy_preview(
+            frozenset(
+                square
+                for square, probability in zip(
+                    physical_squares,
+                    probabilities,
+                    strict=True,
+                )
+                if probability >= model.threshold
+            )
+        )
         colour_results: list[tuple[int, int, int, str]] = []
         all_colour_probabilities: list[float | None] = [None] * 64
         for index, probability in zip(
@@ -1772,6 +2402,7 @@ class VisionTools(QObject):
             self.occupancy_ai_action.setChecked(False)
             self.occupancy_ai_action.blockSignals(False)
         self.window._projector_window.set_occupancy_ai_results(None)
+        self._set_physical_occupancy_preview(None)
         self.window._alignment_monitor.set_paused(
             "Occupancy AI overlay blackout settling"
         )
@@ -1781,6 +2412,31 @@ class VisionTools(QObject):
             lambda: self._finish_occupancy_ai_blackout(generation),
         )
         self.message(message)
+
+    def _set_physical_occupancy_preview(
+        self,
+        physical_squares: frozenset[tuple[int, int]] | None,
+    ) -> None:
+        if physical_squares is None:
+            preview_position = self.window._piece_synchronizer.position
+            occupied_ui = frozenset(preview_position)
+        else:
+            turns = self.window._board_quarter_turns
+            occupied_ui = frozenset(
+                rotate_square(row, column, -turns)
+                for row, column in physical_squares
+            )
+            if occupied_ui == starting_occupied_squares():
+                preview_position = standard_position()
+            else:
+                preview_position = {
+                    square: piece
+                    for square, piece
+                    in self.window._piece_synchronizer.position.items()
+                    if square in occupied_ui
+                }
+        self.window._board_widget.set_pieces(preview_position)
+        self.window._board_widget.set_occupied_squares(occupied_ui)
 
     def _set_occupancy_ai_correction_capture(
         self,
@@ -1832,7 +2488,6 @@ class VisionTools(QObject):
             self.dataset.save(
                 samples,
                 self._vision_dataset_quota_bytes(),
-                reviewed=True,
             )
         except COLLECTION_ERRORS as error:
             self.message(f"Could not save Occupancy AI correction: {error}")
@@ -1844,7 +2499,7 @@ class VisionTools(QObject):
             for row, column in logical_squares
         )
         self.message(
-            f"Saved {len(samples)} reviewed Occupancy AI correction(s): "
+            f"Saved {len(samples)} unreviewed Occupancy AI correction(s): "
             f"{names}."
         )
 
@@ -1933,7 +2588,6 @@ class VisionTools(QObject):
             self.dataset.save(
                 samples,
                 self._vision_dataset_quota_bytes(),
-                reviewed=True,
             )
         except COLLECTION_ERRORS as error:
             self.message(f"Could not save Piece Colour AI correction: {error}")
@@ -1941,7 +2595,7 @@ class VisionTools(QObject):
         if self.dialog is not None:
             self.dialog.refresh_latest_review()
         self.message(
-            f"Saved {len(samples)} reviewed Piece Colour AI correction(s)."
+            f"Saved {len(samples)} unreviewed Piece Colour AI correction(s)."
         )
 
     def _vision_dataset_quota_bytes(self) -> int:
@@ -1972,7 +2626,102 @@ class VisionTools(QObject):
         self.window._alignment_monitor.set_black()
         self.window._reference_move_tracker.reset_activity()
 
+    def snapshot(
+        self,
+        previous: Position,
+        position: Position,
+        *,
+        finished: bool = False,
+    ) -> Capture | None:
+        source = self.live_source()
+        if not self.collecting or self.collector is None or source is None:
+            return None
+        if self.window._alignment_monitor.output_mode != "black":
+            self.invalidate(
+                "Accepted capture is not a black-board observation."
+            )
+            return None
+        if self.recording_light_square_parity not in (0, 1):
+            self.invalidate("Piece-recording square orientation is unresolved.")
+            return None
+        frame, grid = source
+        controller = self.window._lichess_game_controller
+        if controller is not None:
+            game_key = hashlib.sha256(controller.game_id.encode()).hexdigest()
+        elif self.window._game_mode == "offline-game":
+            game_key = f"offline-{id(self.window._legal_game)}"
+        else:
+            game_key = f"diagnostic-{id(self.window._piece_synchronizer)}"
+        return Capture(
+            frame.copy(),
+            grid.copy(),
+            dict(position),
+            dict(previous),
+            self.window._board_quarter_turns,
+            game_key,
+            uuid4().hex,
+            finished,
+            projector_state=str(self.window._alignment_monitor.output_mode),
+            board_illumination_percent=int(
+                getattr(self.window, "_board_illumination_percent", 20)
+            ),
+            light_square_parity=self.recording_light_square_parity,
+        )
+
+    def _prepare_piece_orientation(self) -> bool:
+        source = self.live_source()
+        if source is None:
+            self.message(
+                "Piece recording requires a verified live camera frame."
+            )
+            return False
+        frame, grid = source
+        try:
+            light_square_parity = detect_board_orientation(
+                np.asarray(
+                    cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
+                    dtype=np.uint8,
+                ),
+                grid,
+            )
+        except (CalibrationError, ValueError, cv2.error) as error:
+            self.message(
+                f"Could not determine visible square colours: {error}"
+            )
+            return False
+        if light_square_parity != 0:
+            self.message(
+                "Piece recording supports only 0° or 180° board orientation; "
+                "the visible square colours indicate 90° or 270°."
+            )
+            return False
+        choices = (
+            "White at bottom (0°)",
+            "White at top (180°)",
+        )
+        current = 1 if self.window._board_quarter_turns == 2 else 0
+        selected, accepted = QInputDialog.getItem(
+            self.window,
+            "Piece-recording orientation",
+            "Choose the physical White side:",
+            choices,
+            current,
+            False,
+        )
+        if not accepted:
+            self.message("Piece recording cancelled: orientation not selected.")
+            return False
+        turns = 2 if selected == choices[1] else 0
+        try:
+            self.window._set_piece_recording_orientation(turns)
+        except (OSError, ValueError) as error:
+            self.message(f"Could not set piece-recording orientation: {error}")
+            return False
+        self.recording_light_square_parity = light_square_parity
+        return True
+
     def invalidate(self, reason: str) -> None:
+        self.pending_submission = None
         self.last_hand = None
         if self.collector is not None:
             self.collector.invalidate(reason)
@@ -2020,6 +2769,18 @@ def install_vision_tools(
         tools.occupancy_training_action.triggered.connect(
             tools.retrain_occupancy_ai
         )
+        tools.piece_colour_training_action = diagnostics_menu.addAction(
+            "Retrain Piece Colour AI..."
+        )
+        tools.piece_colour_training_action.triggered.connect(
+            tools.retrain_piece_colour_ai
+        )
+        tools.hand_training_action = diagnostics_menu.addAction(
+            "Retrain Hand AI..."
+        )
+        tools.hand_training_action.triggered.connect(
+            tools.retrain_hand_ai
+        )
     menu = window.menuBar().addMenu("&Tools")
     menu.addAction("Vision data...").triggered.connect(tools.show)
     return tools
@@ -2029,6 +2790,61 @@ def vision_discontinuity(window: "CameraWindow", reason: str) -> None:
     tools = getattr(window, "_vision_tools", None)
     if tools is not None and tools.collecting:
         tools.invalidate(reason)
+
+
+def vision_submission(
+    window: "CameraWindow",
+    previous: Position,
+    position: Position,
+) -> None:
+    tools = getattr(window, "_vision_tools", None)
+    if tools is not None and tools.move_collection_active:
+        tools.pending_submission = tools.snapshot(previous, position)
+
+
+def vision_move_accepted(
+    window: "CameraWindow",
+    previous: Position,
+    position: Position,
+    *,
+    submission: bool = False,
+    finished: bool = False,
+) -> None:
+    tools = getattr(window, "_vision_tools", None)
+    if (
+        tools is None
+        or not tools.move_collection_active
+        or tools.collector is None
+    ):
+        return
+    capture = (
+        tools.pending_submission
+        if submission
+        else tools.snapshot(previous, position, finished=finished)
+    )
+    tools.pending_submission = None
+    if capture is not None:
+        tools.collector.accepted(replace(capture, finished=finished))
+        tools.last_hand = None
+
+
+def vision_move_rejected(window: "CameraWindow") -> None:
+    tools = getattr(window, "_vision_tools", None)
+    if tools is not None and tools.move_collection_active:
+        tools.pending_submission = None
+
+
+def vision_occupancy_correction_capture(
+    window: "CameraWindow",
+    capture: AiOccupancyCapture | None,
+) -> None:
+    tools = getattr(window, "_vision_tools", None)
+    setter = getattr(tools, "_set_occupancy_ai_correction_capture", None)
+    if (
+        setter is not None
+        and not getattr(tools, "occupancy_ai_test_active", False)
+    ):
+        setter(capture)
 
 
 def vision_hand_observation(
@@ -2061,6 +2877,8 @@ def close_vision_tools(window: "CameraWindow") -> None:
     tools = getattr(window, "_vision_tools", None)
     if tools is not None:
         tools.set_hand_ai_test_mode(False)
+        tools.cancel_piece_colour_training()
+        tools.cancel_hand_training()
         tools.cancel_occupancy_training()
         tools.pause()
         for collector in tools.collectors:

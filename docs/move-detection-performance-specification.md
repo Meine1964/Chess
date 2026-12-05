@@ -289,6 +289,10 @@ stable result restarts the ten-tick interval instead of continuing inference;
 an exact starting result performs the existing automatic new-game reset. This
 bounded probe ensures a board that was already present when a clean reference
 was captured is still recognized without restoring continuous inference.
+Starting-position recognition compares this fresh stable Occupancy AI result
+with starting occupancy after orientation mapping. The accepted physical
+position is used only to avoid a redundant reset when the application is
+already authoritatively at the starting position.
 
 The board-edge gate, projector safety states, accepted-reference commits,
 illegal correction, move legality, and existing full-board occupancy consumers
@@ -348,4 +352,4 @@ Implemented. Reference-first scheduling performs no neural inference for an
 exact ordinary move. Colour-dependent ambiguous or pending results request
 stable occupancy, then classify all occupied crops in one Piece Colour AI
 batch. The focused colour boundary passes 93 tests, the UI scheduling boundary
-passes 146 tests, and the repository quality gate passes with 730 tests.
+passes 146 tests, and the repository quality gate passes with 731 tests.
