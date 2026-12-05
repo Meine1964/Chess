@@ -238,6 +238,13 @@ menu actions.
   the next hand entry. The mode neither assesses correctness nor collects hard
   examples. Disabling it removes the overlay and waits for normal board
   illumination to settle before move tracking resumes.
+- Outside the optional projected live-test overlay, Occupancy AI is always the
+  sole square-occupancy provider for the normal UI, diagnostic setup, Offline
+  games, Lichess synchronization, reset checks, reconciliation, calibration
+  empty-square selection, and piece-data recording. Three clean observations
+  with two-way per-square agreement are required before a snapshot is
+  authoritative. Unknown squares keep the snapshot provisional. The former
+  deterministic occupancy classifier is not used as a fallback.
 - The same menu shall contain **Retrain Occupancy AI...**. It starts the
   session-grouped DirectML trainer in a separate process using the current
   interpreter and shows complete progress/output in a modeless window. The

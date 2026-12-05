@@ -10,8 +10,10 @@ import pytest
 import cv2
 
 from src.chess_camera.chess_position import Position, standard_position
+from src.chess_camera.chessboard_widget import rotate_square
 from src.chess_camera.vision_collection import (
-    Capture, HandCapture, VisionCollector, occupancy_samples,
+    AiOccupancyCapture, Capture, HandCapture, VisionCollector,
+    ai_occupancy_correction_samples, occupancy_samples,
 )
 from src.chess_camera.vision_data import (
     VisionDataset, VisionSample, demonstration_samples, normalize_view,
@@ -69,6 +71,76 @@ def test_hand_orientation_is_retained_for_current_images(tmp_path):
         )
     finally:
         collector.close(wait=True)
+
+
+def test_ai_occupancy_capture_stores_unreviewed_proposals(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
+    image, grid = recorded_board()
+    probabilities = tuple(
+        0.9 if index in (0, 63) else 0.1
+        for index in range(64)
+    )
+    try:
+        collector.ai_occupancy(AiOccupancyCapture(
+            image,
+            grid,
+            probabilities,
+            0.5,
+            "model-digest",
+            0,
+        ))
+        wait_for(
+            lambda: len(dataset.records()) == 64
+            or collector.failed.is_set()
+        )
+        assert not collector.failed.is_set()
+        records = dataset.records()
+        assert len(records) == 64
+        assert sum(item.label == "occupied" for item in records) == 2
+        assert all(not item.reviewed for item in records)
+        assert all(
+            item.metadata["label_source"] == "occupancy-ai-proposal"
+            and item.metadata["label_strength"] == "unreviewed-proposal"
+            and item.metadata["model_digest"] == "model-digest"
+            for item in records
+        )
+    finally:
+        collector.close(wait=True)
+
+
+def test_ai_occupancy_corrections_are_reviewed_and_orientation_safe(tmp_path):
+    dataset = VisionDataset.create(tmp_path)
+    image, grid = recorded_board()
+    logical = (4, 2)
+    physical = rotate_square(*logical, 1)
+    probabilities = [0.1] * 64
+    probabilities[physical[0] * 8 + physical[1]] = 0.9
+    capture = AiOccupancyCapture(
+        image,
+        grid,
+        tuple(probabilities),
+        0.5,
+        "model-digest",
+        1,
+    )
+
+    samples = ai_occupancy_correction_samples(
+        capture,
+        (logical, logical),
+        "correction-session",
+    )
+    dataset.save(samples, 20_000_000, reviewed=True)
+
+    records = dataset.records()
+    assert len(records) == 1
+    assert records[0].label == "empty"
+    assert records[0].reviewed
+    assert records[0].metadata["algebraic_square"] == "c4"
+    assert records[0].metadata["physical_square"] == list(physical)
+    assert records[0].metadata["original_prediction"] == "occupied"
+    assert records[0].metadata["label_source"] == "user-correction"
+    assert records[0].metadata["model_digest"] == "model-digest"
 
 
 def test_recorded_demo_retains_selected_orientation(tmp_path):

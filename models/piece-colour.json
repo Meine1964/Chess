@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "dataset_identity": "2530ab64771749269299dbf0df671974",
+  "input_size": 128,
+  "input_channels": 4,
+  "training_device": "DirectML",
+  "epochs": 40,
+  "seed": 1964,
+  "training_samples": 295,
+  "validation_samples": 97,
+  "test_samples": 102,
+  "training_black": 144,
+  "training_white": 151,
+  "training_sessions": [
+    "15a60de1f6904fbe820e39f2daa1418e",
+    "275255a97b58498bad0f6d25ecd39041",
+    "41edf1b8a12e42ef9323a712e08652a3",
+    "505e45b46b7e47dda937b24053903c0f",
+    "7a52090166c84d6b8d24c4e1251c37ea",
+    "815f72d52d694f9e8413d9555c6f54e3",
+    "b9aa162f8ce745a28f1c5063a224219f",
+    "ef6090091e1042fa90caa17abe1630c0"
+  ],
+  "validation_sessions": [
+    "180cdaba626a419d9aad42c1fb85d4dc",
+    "665a641b61594238914c7ab8dded8493",
+    "770e62dacdf34f3fa059216e9fb0215e"
+  ],
+  "test_sessions": [
+    "077e04232d4a405d847ca995efc0f2c2",
+    "11176c31bdb0460eba23ae82c6d8d792",
+    "7235265197f74faa968c2d6f94add973"
+  ],
+  "confidence_threshold": 0.51,
+  "validation_metrics": {
+    "white_recall": 0.9591836734693877,
+    "black_recall": 1.0,
+    "balanced_accuracy": 0.9795918367346939,
+    "classified_accuracy": 0.979381443298969,
+    "coverage": 1.0
+  },
+  "test_metrics": {
+    "white_recall": 1.0,
+    "black_recall": 1.0,
+    "balanced_accuracy": 1.0,
+    "classified_accuracy": 1.0,
+    "coverage": 1.0
+  },
+  "onnx_sha256": "dcac695158e194023f661ea31904a6532da7c46fe09576c16e38742f3a7160a6"
+}

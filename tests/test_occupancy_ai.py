@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from src.chess_camera.occupancy_ai import (
+    AiOccupancyDetector,
     MODEL_CHANNELS,
     MODEL_INPUT_SIZE,
     OccupancyAiModel,
@@ -31,6 +32,45 @@ def test_prepare_occupancy_input_adds_exact_validity_channel() -> None:
     assert prepared.dtype == np.float32
     assert np.all(prepared[3, :, :MODEL_INPUT_SIZE // 2] == 0)
     assert np.all(prepared[3, :, MODEL_INPUT_SIZE // 2:] == 1)
+
+
+def test_ai_occupancy_detector_requires_stable_model_agreement() -> None:
+    class Model:
+        threshold = 0.5
+        model_digest = "test-model"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def predict_batch(self, samples):
+            assert len(samples) == 64
+            self.calls += 1
+            occupied = {0, 9} if self.calls != 2 else {0, 10}
+            return [
+                0.9 if index in occupied else 0.1
+                for index in range(64)
+            ]
+
+    frame = np.full((300, 300, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(50, 250, 9)[None, :]
+    grid[:, :, 1] = np.linspace(50, 250, 9)[:, None]
+    detector = AiOccupancyDetector(model=Model())
+
+    first = detector.observe(frame, grid)
+    second = detector.observe(frame, grid)
+    stable = detector.observe(frame, grid)
+
+    assert first.state == "stabilizing"
+    assert first.result is None
+    assert second.state == "stabilizing"
+    assert second.result is None
+    assert stable.state == "stable"
+    assert stable.result is not None
+    assert stable.result.occupied_squares == frozenset({(0, 0), (1, 1)})
+
+    detector.reset_observations()
+    assert detector.observe(frame, grid).observation_count == 1
 
 
 def test_occupancy_session_splits_are_disjoint_and_deterministic() -> None:

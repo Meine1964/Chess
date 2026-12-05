@@ -8,7 +8,7 @@ from numpy.typing import NDArray
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from .board_detector import BoardDetection, BoardDetector, FloatArray, ImageArray
-from .occupancy import empty_square_candidates
+from .occupancy_ai import ai_empty_square_candidates
 from .projector import ProjectorWindow
 from .projector_calibration import (
     BoardLatticeHiddenError,
@@ -1079,7 +1079,7 @@ class ProjectorCalibrationController(QObject):
         if color is None:
             return None
         try:
-            return empty_square_candidates(color, detection.grid_points)
+            return ai_empty_square_candidates(color, detection.grid_points)
         except (ValueError, cv2.error):
             return None
 

@@ -1,9 +1,9 @@
 # Neural Vision Data and Recognition Specification
 
-**Version:** 0.22
-**Status:** Data collection, review, DirectML proof-of-concept training, and
-non-authoritative ONNX percentage projection is implemented and automated-test
-validated. Gameplay authority remains pending.
+**Version:** 0.23
+**Status:** Data collection, review, DirectML training, authoritative Occupancy
+AI, and non-authoritative Piece Colour AI diagnostics are implemented and
+automated-test validated. Neural piece colour remains in shadow validation.
 **Platform:** Python on Windows
 
 ## 1. Purpose
@@ -11,6 +11,7 @@ validated. Gameplay authority remains pending.
 Define a decoupled vision-data foundation for:
 
 - detecting whether a chess square contains a piece; and
+- classifying an occupied square's piece as White or Black; and
 - detecting whether a hand or arm crosses the board boundary.
 
 Collection, review, training, inference, and gameplay authority are separate
@@ -106,22 +107,15 @@ in yellow.
 
 ### 5.2 Capture
 
-Starting piece recording may use any accepted physical position and
+Starting piece recording may use any physical position and
 automatically enters Board setup / diagnostic mode. The previous application
 mode is not restored automatically because arbitrary diagnostic relocations no
-longer constitute a valid continuation of an Offline or Lichess game. At
-recording start, capture all 64 squares once from one stable observation. Each
-square is labelled from the accepted position, so the empty/occupied totals
-depend on that position. The exact same observation replaces the camera move
-detector's reference image, so stopping and restarting establishes a new
-dataset baseline and a matching move-detection baseline.
-
-After each unambiguous diagnostic relocation to an empty destination, capture
-the settled frame before projecting the confirmation marks. Store exactly the
-emptied source as `empty` and the destination as `occupied`; unchanged squares
-are not stored. The source/destination confirmation projection starts only
-after the clean observation has been submitted, and the next relocation is
-accepted only after that projection has returned to the normal board output.
+longer constitute a valid continuation of an Offline or Lichess game. The
+first distinct stable Occupancy AI snapshot, and each later stable changed
+snapshot, captures all 64 squares as unreviewed proposals. Stopping and
+restarting establishes a new dataset session and proposal baseline. The
+recording workflow does not require the retained logical piece map and does not
+store move-derived labels.
 
 Normal configured board illumination remains present during capture. Temporary
 move-confirmation marks and calibration patterns are not training inputs.
@@ -203,10 +197,56 @@ occupied at the model threshold is filled white with black text. A square
 classified as empty remains unfilled and shows only white text. The status bar
 reports the predicted occupied count and active threshold. Because the live
 test has no authoritative reference, it does not assess correctness and does
-not collect hard examples. Generation guards discard delayed captures after
-the action is disabled, restarted, or interrupted by renewed hand entry. The
-entry blackout and post-departure clean capture prevent the model from
-observing projected results or a present hand.
+not collect hard examples automatically.
+
+While a result remains displayed, **Correct Occupancy AI squares...** accepts
+one or more case-insensitive algebraic square names separated by whitespace or
+commas, for example `c4 f6, h2`. Each distinct valid square saves the crop from
+the exact projection-free frame used for the displayed inference, not a newer
+camera frame. The user correction is the inverse of the displayed binary
+prediction and is stored immediately as a reviewed `occupied` or `empty`
+training observation. Its metadata records the UI and physical square,
+original prediction, probability, threshold, model digest, orientation,
+geometry, and `user-correction` provenance. Invalid input, a missing displayed
+result, or a persistence failure saves nothing and reports the error visibly.
+
+Generation guards discard delayed captures after the action is disabled,
+restarted, or interrupted by renewed hand entry. Hand entry and test shutdown
+also invalidate the retained correction frame and disable the correction
+action. The entry blackout and post-departure clean capture prevent the model
+from observing projected results or a present hand.
+
+### 5.5 Authoritative AI occupancy
+
+The validated Occupancy AI artifact is the sole runtime source of square
+occupancy in Board setup / diagnostic, Offline, and Lichess modes. The former
+colour/feature empty-square detector shall not provide UI dots, initialization,
+move deltas, starting-position recognition, reset verification, reconciliation,
+or calibration empty-square selection, and shall not act as a fallback.
+Reference-image tracking remains a separate geometric move-verification
+mechanism; it is not an occupancy authority.
+
+One AI observation evaluates all 64 physical-square crops from the same
+projection-free frame. Runtime occupancy requires three observations and
+two-way agreement per square. A square without agreement remains `unknown`;
+an update containing an unknown square is provisional and cannot initialize or
+change authoritative game state. Stable physical predictions are transformed
+once into UI orientation and supply the normal occupancy dots and every
+existing occupancy consumer.
+
+The first stable snapshot establishes the current occupancy baseline. After
+that, the board-edge hand gate suppresses occupancy inference while a hand is
+present; confirmed departure resets transient AI observations and starts a new
+stabilization window. A stable ordinary diagnostic relocation has exactly one
+occupied-to-empty square and one empty-to-occupied square. Other deltas remain
+ambiguous and do not mutate piece identities.
+
+While Piece detection recording is active, each distinct stable AI snapshot
+stores all 64 projection-free crops with the AI threshold result as an
+**unreviewed proposal**. Proposal metadata records probability, threshold,
+model digest, orientation, frame geometry, and physical/UI square. Proposals
+are excluded from training until a user accepts or corrects them; the model
+never trains automatically from its own unchecked output.
 
 The current proof-of-concept artifact was trained on DirectML with 490
 training, 166 validation, and 164 final-test observations from disjoint
@@ -214,7 +254,51 @@ sessions. Its validation-selected threshold is 36.69%. The untouched test
 partition measured 92.07% balanced accuracy, 4.88% false-occupied rate, and
 10.98% false-empty rate.
 
-### 5.5 In-app occupancy retraining
+### 5.6 Piece-colour AI
+
+Piece colour is a separate binary neural model, not an additional output of
+the occupancy model. The occupancy model remains the sole authority for
+whether a square is occupied. Only stable AI-occupied square crops are passed
+to the colour model, which returns a White probability and classifies each as
+`white`, `black`, or `uncertain`. A configurable symmetric confidence boundary
+around 50% produces `uncertain`; low-confidence colour must never change
+occupancy or be forced into either colour.
+
+Training uses only reviewed, non-demo occupancy observations whose current
+label is `occupied` and whose reviewed metadata explicitly identifies
+`piece_colour` as `white` or `black`. Splits are grouped by capture session,
+and every training, validation, and test split contains both colours. The
+model uses the same normalized BGR-plus-validity-mask crop contract as
+Occupancy AI, but has its own ONNX artifact, digest, metadata, thresholds,
+metrics, and retraining lifecycle.
+
+The Occupancy AI live test loads both models. It continues to show occupancy
+for all 64 squares and additionally shows White/Black probability and colour
+on AI-occupied squares. Colour inference and projection use the same retained
+projection-free frame as occupancy inference. If the colour artifact is
+missing or invalid, enabling the live test fails visibly rather than silently
+using the reference-based classifier.
+
+**Correct Piece Colour AI squares...** accepts explicit White and Black square
+lists. Each correction stores the retained crop as a reviewed occupied sample
+with reviewer-provided `piece_colour`, original colour probability and
+prediction, model threshold and digest, physical/UI square, orientation, and
+geometry. A square cannot be submitted as both colours. Corrections are
+invalidated with the retained live result on hand entry or shutdown.
+
+The existing reference-based piece-colour classifier remains authoritative
+for gameplay and reconciliation during shadow validation. The neural colour
+model shall not replace it until held-out metrics and live reviewed
+corrections demonstrate adequate accuracy and coverage.
+
+The initial validated artifact was trained for 40 epochs from 494 reviewed
+occupied crops grouped by 14 capture sessions per colour. Its validation split
+achieved 97.96% balanced accuracy at 100% coverage; its independent test split
+achieved 100% balanced accuracy and coverage. Training uses a DirectML-safe
+Adam-equivalent update expressed with multiplication, addition, square root,
+and division rather than PyTorch Adam's unsupported `lerp` operation.
+
+### 5.7 In-app occupancy retraining
 
 **Diagnostics > Retrain Occupancy AI...** starts the repository occupancy
 trainer with the application's current Python interpreter and repository root.

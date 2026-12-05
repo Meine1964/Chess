@@ -243,7 +243,13 @@ class VisionDataset:
         finally:
             connection.close()
 
-    def save(self, samples: list[VisionSample], quota_bytes: int) -> list[str]:
+    def save(
+        self,
+        samples: list[VisionSample],
+        quota_bytes: int,
+        *,
+        reviewed: bool = False,
+    ) -> list[str]:
         encoded: list[
             tuple[
                 VisionSample,
@@ -326,7 +332,7 @@ class VisionDataset:
                     created = captured_at.isoformat()
                     date_directory = self.path.parent / captured_at.date().isoformat()
                     connection.execute(
-                        "INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                        "INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (identifier, sample.kind, sample.label, sample.label,
                          sample.session_id, int(sample.demo),
                          json.dumps({
@@ -335,8 +341,13 @@ class VisionDataset:
                                  role: list(image.shape)
                                  for role, image in stored_images.items()
                              },
-                         }, allow_nan=False), created),
+                         }, allow_nan=False), created, int(reviewed)),
                     )
+                    if reviewed:
+                        connection.execute(
+                            "INSERT INTO revisions VALUES (?, ?, ?)",
+                            (identifier, sample.label, created),
+                        )
                     for role, (digest, data, extension) in assets.items():
                         existing = connection.execute(
                             "SELECT path FROM assets WHERE hash=?",

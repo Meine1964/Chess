@@ -122,19 +122,14 @@ from .lichess_worker import (
     LichessGameActionWorker,
     LichessMoveSubmissionWorker,
 )
-from .occupancy import (
-    SquareOccupancyDetector,
-    detect_starting_position_orientation,
-)
+from .occupancy import detect_starting_position_orientation
+from .occupancy_ai import AiOccupancyDetector
 from .offline_clock import OfflineClock, OfflineClockSnapshot
 from .vision_tools import (
     close_vision_tools,
     install_vision_tools,
     vision_discontinuity,
     vision_hand_observation,
-    vision_move_accepted,
-    vision_move_rejected,
-    vision_submission,
 )
 from .piece_color_classifier import PieceColorLabel, classify_piece_colors
 from .projector import (
@@ -1442,17 +1437,16 @@ class CameraWindow(QMainWindow):
         self._alignment_monitor.recovery_failed.connect(
             self._alignment_recovery_failed
         )
-        self._occupancy_detector = SquareOccupancyDetector()
-        self._automatic_start_occupancy_detector = SquareOccupancyDetector(
-            canonical_size=400,
+        self._occupancy_detector = AiOccupancyDetector()
+        self._automatic_start_occupancy_detector = AiOccupancyDetector(
             required_observations=2,
             required_agreement=2,
-            settling_observations=3,
-            rebuild_models_after_motion=True,
+            model=self._occupancy_detector.model,
         )
         self._board_edge_activity_detector = BoardEdgeActivityDetector()
         self._board_edge_hand_gate = BoardEdgeHandGate()
         self._board_edge_gate_blocking = False
+        self._board_edge_raw_crossing = False
         self._board_edge_indicator_active = False
         self._hand_indicator_active = False
         self._board_edge_activity_suspended = False
@@ -4495,8 +4489,12 @@ class CameraWindow(QMainWindow):
                 f"Board-edge hand gate unavailable: {error}"
             )
             return False
+        raw_crossing = gate.crossing_detected
+        if raw_crossing or self._board_edge_raw_crossing:
+            self._occupancy_detector.reset_observations()
+        self._board_edge_raw_crossing = raw_crossing
         self._vision_tools.occupancy_ai_hand_observation(
-            gate.crossing_detected
+            raw_crossing
         )
         self._board_edge_gate_blocking = blocking
         vision_hand_observation(self, blocking)
@@ -4674,15 +4672,9 @@ class CameraWindow(QMainWindow):
             return
         if self._detect_automatic_starting_position():
             return
-        if (
-            self._reference_move_tracker.initialized
-            and not self._piece_side_orientation_needs_detection
-            and not self._reset_to_start_requested
-            and not self._reconciliation_requested
-            and not self._offline_restore_requested
-        ):
-            if not self._board_edge_gate_blocks():
-                self._update_reference_move_tracking()
+        hand_blocks = self._board_edge_gate_blocks()
+        if hand_blocks:
+            self._occupancy_detector.reset_observations()
             return
         try:
             update = self._occupancy_detector.observe(
@@ -4693,18 +4685,6 @@ class CameraWindow(QMainWindow):
         except (ValueError, cv2.error) as error:
             self._occupancy_status.setText(
                 f"Occupancy unavailable: {error}"
-            )
-            return
-        if update.state == "motion":
-            self._occupancy_status.setText(
-                "Occupancy frozen while motion or occlusion is present."
-            )
-            return
-        if update.state == "settling":
-            self._occupancy_status.setText(
-                f"Waiting for the hand to leave the board "
-                f"({update.observation_count}/"
-                f"{update.required_observations} quiet observations)."
             )
             return
         if update.result is None:
@@ -4751,7 +4731,26 @@ class CameraWindow(QMainWindow):
         self._board_widget.set_occupied_squares(occupied_ui)
         if update.state == "stable":
             stable_occupied = frozenset(occupied_ui)
+            previous_ai_occupied = self._latest_stable_occupied_ui
             self._latest_stable_occupied_ui = stable_occupied
+            if (
+                self._game_mode == "diagnostic"
+                and previous_ai_occupied is not None
+            ):
+                removed = previous_ai_occupied - stable_occupied
+                added = stable_occupied - previous_ai_occupied
+                if len(removed) == 1 and len(added) == 1:
+                    self._board_widget.set_last_move(
+                        (next(iter(removed)), next(iter(added)))
+                    )
+            self._vision_tools.record_ai_occupancy(
+                self._latest_frame,
+                self._calibration_result.mapping.camera_grid,
+                tuple(float(value) for value in update.result.scores.flat),
+                self._occupancy_detector.model.threshold,
+                self._occupancy_detector.model.model_digest,
+                update.result.occupied_squares,
+            )
             if self._reset_to_start_requested:
                 self._complete_starting_position_reset(stable_occupied)
                 return
@@ -4761,31 +4760,33 @@ class CameraWindow(QMainWindow):
             if self._offline_restore_requested:
                 self._update_offline_position_restore(stable_occupied)
                 return
-            position_update = self._piece_synchronizer.observe(
-                stable_occupied,
-            )
-            self._board_widget.set_pieces(position_update.position)
-            self._persist_piece_position(position_update.position)
-            self._reconcile_button.setEnabled(
-                self._piece_synchronizer.initialized
-            )
-            self._piece_status.setText(position_update.message)
-            if (
-                self._piece_synchronizer.initialized
-                and stable_occupied
-                == frozenset(self._piece_synchronizer.position)
-            ):
-                self._reference_move_tracker.set_reference(
-                    self._latest_frame,
-                    self._calibration_result.mapping.camera_grid,
-                    self._board_quarter_turns,
+            if not self._piece_synchronizer.initialized:
+                position_update = self._piece_synchronizer.observe(
+                    stable_occupied,
                 )
-                self._persist_move_reference()
-                self._occupancy_status.setText(
-                    "Reference image established; watching for board activity."
+                self._board_widget.set_pieces(position_update.position)
+                self._persist_piece_position(position_update.position)
+                self._reconcile_button.setEnabled(
+                    self._piece_synchronizer.initialized
                 )
-                self._board_widget.set_occupied_squares(stable_occupied)
-                return
+                self._piece_status.setText(position_update.message)
+                if (
+                    self._piece_synchronizer.initialized
+                    and stable_occupied
+                    == frozenset(self._piece_synchronizer.position)
+                ):
+                    self._reference_move_tracker.set_reference(
+                        self._latest_frame,
+                        self._calibration_result.mapping.camera_grid,
+                        self._board_quarter_turns,
+                    )
+                    self._persist_move_reference()
+                    self._occupancy_status.setText(
+                        "Reference image established; watching for board "
+                        "activity."
+                    )
+                    self._board_widget.set_occupied_squares(stable_occupied)
+                    return
         if update.state == "stabilizing":
             self._occupancy_status.setText(
                 f"Occupancy provisional "
@@ -4799,6 +4800,14 @@ class CameraWindow(QMainWindow):
                 f"Occupancy stable: {update.result.occupied_count} occupied, "
                 f"{update.result.empty_count} empty."
             )
+        if (
+            self._reference_move_tracker.initialized
+            and not self._piece_side_orientation_needs_detection
+            and not self._reset_to_start_requested
+            and not self._reconciliation_requested
+            and not self._offline_restore_requested
+        ):
+            self._update_reference_move_tracking()
 
     def _detect_automatic_starting_position(self) -> bool:
         if (
@@ -5356,10 +5365,6 @@ class CameraWindow(QMainWindow):
         self._board_widget.set_last_move(update.move)
         self._persist_piece_position(position_update.position)
         self._persist_move_reference()
-        vision_move_accepted(
-            self, previous_position, position_update.position,
-            finished=legal_move is not None and legal_move.status.is_game_over,
-        )
         if lichess_pending and lichess_controller is not None:
             synchronization = lichess_controller.confirm_expected_move(
                 update.move
@@ -5760,10 +5765,6 @@ class CameraWindow(QMainWindow):
         self._last_rejected_move = None
         self._persist_piece_position(position_update.position)
         self._persist_move_reference()
-        vision_move_accepted(
-            self, previous_position, position_update.position,
-            finished=legal_move.status.is_game_over,
-        )
         offline_clock_move_accepted = getattr(
             self, "_offline_clock_move_accepted", None
         )
@@ -5847,7 +5848,6 @@ class CameraWindow(QMainWindow):
             details={"uci": uci, "game_id": controller.game_id},
             include_images=True,
         )
-        vision_submission(self, self._piece_synchronizer.position, legal_move.position)
         thread.start()
         return True
 
@@ -5916,10 +5916,6 @@ class CameraWindow(QMainWindow):
         self._last_rejected_move = None
         self._persist_piece_position(position_update.position)
         self._persist_move_reference()
-        vision_move_accepted(
-            self, previous_position, position_update.position,
-            submission=True, finished=committed.status.is_game_over,
-        )
         if self._latest_lichess_state is not None:
             remote_status = "started"
             winner: PlayerColor | None = None
@@ -6637,7 +6633,6 @@ class CameraWindow(QMainWindow):
         self,
         logical_squares: tuple[tuple[int, int], ...],
     ) -> None:
-        vision_move_rejected(self)
         if (
             self._illegal_correction_projection_active
             or self._illegal_correction_blackout_pending

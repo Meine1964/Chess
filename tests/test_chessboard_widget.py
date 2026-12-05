@@ -973,6 +973,8 @@ def test_main_commands_are_available_from_menus(
         "Show physical occupancy only",
         "Hand AI percentage test",
         "Occupancy AI live test",
+        "Correct Occupancy AI squares...",
+        "Correct Piece Colour AI squares...",
         "Retrain Occupancy AI...",
     ]
     assert not window._board_widget.occupancy_only

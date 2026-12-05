@@ -180,6 +180,10 @@ class ProjectorWindow(QWidget):
             tuple[int, int, int, bool],
             ...,
         ] | None = None
+        self._piece_colour_ai_results: tuple[
+            tuple[int, int, int, str],
+            ...,
+        ] | None = None
         self.setWindowTitle("Chess Projector Output")
         self.setCursor(Qt.CursorShape.BlankCursor)
 
@@ -256,12 +260,38 @@ class ProjectorWindow(QWidget):
         if self._occupancy_ai_results == results:
             return
         self._occupancy_ai_results = results
+        if results is None:
+            self._piece_colour_ai_results = None
         if results is not None:
             self._show_mode("occupancy_ai")
         elif self._display_mode == "occupancy_ai":
             self._show_mode("black")
         else:
             self.update()
+
+    def set_piece_colour_ai_results(
+        self,
+        results: tuple[tuple[int, int, int, str], ...] | None,
+    ) -> None:
+        if results is not None:
+            squares: set[tuple[int, int]] = set()
+            for row, column, percentage, label in results:
+                if (
+                    not 0 <= row < 8
+                    or not 0 <= column < 8
+                    or not 0 <= percentage <= 100
+                    or label not in ("white", "black", "uncertain")
+                ):
+                    raise ValueError(
+                        "Invalid Piece Colour AI projection result."
+                    )
+                squares.add((row, column))
+            if len(squares) != len(results):
+                raise ValueError(
+                    "Piece Colour AI projection has duplicate squares."
+                )
+        self._piece_colour_ai_results = results
+        self.update()
 
     def set_calibration_overlays_suppressed(self, suppressed: bool) -> None:
         if self._calibration_overlays_suppressed == suppressed:
@@ -817,14 +847,27 @@ class ProjectorWindow(QWidget):
             and self._occupancy_ai_results is not None
         ):
             polygons = square_polygons(self._projector_grid)
+            colour_results = {
+                (row, column): (percentage, label)
+                for row, column, percentage, label in (
+                    self._piece_colour_ai_results or ()
+                )
+            }
             for row, column, percentage, occupied in (
                 self._occupancy_ai_results
             ):
+                colour = colour_results.get((row, column))
                 self._draw_occupancy_ai_percentage(
                     painter,
                     polygons[row * 8 + column],
                     percentage,
                     occupied=occupied,
+                    colour_percentage=(
+                        colour[0] if colour is not None else None
+                    ),
+                    colour_label=(
+                        colour[1] if colour is not None else None
+                    ),
                 )
         painter.end()
         event.accept()
@@ -1303,6 +1346,8 @@ class ProjectorWindow(QWidget):
         percentage: int,
         *,
         occupied: bool,
+        colour_percentage: int | None = None,
+        colour_label: str | None = None,
     ) -> None:
         bounds = ProjectorWindow._polygon(polygon).boundingRect()
         font = QFont(painter.font())
@@ -1319,10 +1364,22 @@ class ProjectorWindow(QWidget):
             painter.setBrush(Qt.GlobalColor.white)
             painter.drawPolygon(ProjectorWindow._polygon(polygon))
         painter.setFont(font)
+        text = str(percentage)
+        if colour_percentage is not None and colour_label is not None:
+            marker = {
+                "white": "W",
+                "black": "B",
+                "uncertain": "?",
+            }[colour_label]
+            text = f"{percentage}\n{marker}{colour_percentage}"
+            font.setPixelSize(
+                max(8, round(min(bounds.width(), bounds.height()) * 0.30))
+            )
+            painter.setFont(font)
         painter.drawText(
             bounds,
             Qt.AlignmentFlag.AlignCenter,
-            str(percentage),
+            text,
         )
         painter.restore()
 

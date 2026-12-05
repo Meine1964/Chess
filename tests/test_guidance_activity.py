@@ -930,6 +930,10 @@ def _edge_gate_window(gate: MagicMock) -> SimpleNamespace:
         ),
         _board_edge_hand_gate=gate,
         _board_edge_gate_blocking=False,
+        _board_edge_raw_crossing=False,
+        _occupancy_detector=SimpleNamespace(
+            reset_observations=MagicMock()
+        ),
         _reference_move_tracker=MagicMock(),
         _vision_tools=SimpleNamespace(
             collecting=False,
@@ -1000,13 +1004,25 @@ def test_board_edge_gate_skips_ticks_that_cannot_register() -> None:
     assert gate.observe.call_count == 3
 
 
-def test_blocking_edge_gate_skips_reference_tracker_observation() -> None:
+def test_blocking_edge_gate_resets_ai_before_new_measurement() -> None:
+    detector = SimpleNamespace(
+        reset_observations=MagicMock(),
+        observe=MagicMock(return_value=SimpleNamespace(
+            state="stabilizing",
+            observation_count=1,
+            required_observations=3,
+            result=None,
+        )),
+    )
     window = SimpleNamespace(
         _latest_frame=object(),
-        _calibration_result=object(),
+        _calibration_result=SimpleNamespace(
+            mapping=SimpleNamespace(camera_grid=object())
+        ),
         _calibrator=SimpleNamespace(active=False),
         _camera_geometry_ready=True,
         _vision_tools=SimpleNamespace(occupancy_ai_test_active=False),
+        _occupancy_status=MagicMock(),
         _lichess_guidance_projection_active=False,
         _illegal_correction_projection_active=False,
         _startup_offline_reference_refresh_pending=False,
@@ -1026,16 +1042,25 @@ def test_blocking_edge_gate_skips_reference_tracker_observation() -> None:
         _reset_to_start_requested=False,
         _reconciliation_requested=False,
         _offline_restore_requested=False,
+        _occupancy_detector=detector,
+        _board_quarter_turns=0,
         _board_edge_gate_blocks=MagicMock(return_value=True),
         _update_reference_move_tracking=MagicMock(),
     )
 
     CameraWindow._update_occupancy(window)
     window._update_reference_move_tracking.assert_not_called()
+    detector.reset_observations.assert_called_once_with()
+    detector.observe.assert_not_called()
 
     window._board_edge_gate_blocks.return_value = False
     CameraWindow._update_occupancy(window)
-    window._update_reference_move_tracking.assert_called_once_with()
+    detector.observe.assert_called_once_with(
+        window._latest_frame,
+        window._calibration_result.mapping.camera_grid,
+        0,
+    )
+    window._update_reference_move_tracking.assert_not_called()
 
 
 def test_edge_detector_does_not_run_on_black_board() -> None:

@@ -5,6 +5,12 @@
 reconciliation, and restoration workflows; further hardware tuning pending
 **Platform:** Python on Windows  
 
+> **Superseded occupancy authority:** Runtime square classification is now
+> provided exclusively by the stabilized Occupancy AI contract in
+> `neural-vision-data-and-recognition-specification.md`. Deterministic feature
+> classification requirements below are retained only as historical design
+> context and are not runtime behavior.
+
 **Related specifications:**
 
 - [Projector/camera chessboard system](./projector-camera-chessboard-specification.md)

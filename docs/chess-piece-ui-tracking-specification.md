@@ -613,6 +613,9 @@ The cache shall be invalidated when the effective rendering size changes.
 
 ### 5.4 Occupancy dots
 
+Occupancy dots are driven exclusively by the stabilized Occupancy AI snapshot.
+The legacy colour/feature occupancy classifier is not a runtime fallback.
+
 When a logical position is synchronized:
 
 - Piece artwork replaces black occupancy dots for known occupied squares.

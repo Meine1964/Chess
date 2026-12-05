@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections import deque
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
@@ -11,8 +12,9 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from .board_detector import ImageArray
-from .vision_data import Mask
+from .board_detector import FloatArray, ImageArray
+from .occupancy import OccupancyResult, OccupancyUpdate
+from .vision_data import Mask, normalize_view
 
 MODEL_SCHEMA_VERSION = 1
 MODEL_INPUT_SIZE = 128
@@ -260,3 +262,85 @@ class OccupancyAiModel:
             1.0
             / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
         ).astype(float).tolist()
+
+
+class AiOccupancyDetector:
+    def __init__(
+        self,
+        *,
+        required_observations: int = 3,
+        required_agreement: int = 2,
+        model: OccupancyAiModel | None = None,
+    ) -> None:
+        if required_observations < 1:
+            raise ValueError("At least one occupancy observation is required.")
+        if not 1 <= required_agreement <= required_observations:
+            raise ValueError(
+                "Required agreement must fit within the observation window."
+            )
+        self.model = model if model is not None else OccupancyAiModel()
+        self._required_observations = required_observations
+        self._required_agreement = required_agreement
+        self._history: deque[NDArray[np.bool_]] = deque(
+            maxlen=required_observations
+        )
+
+    def reset(self) -> None:
+        self.reset_observations()
+
+    def reset_observations(self) -> None:
+        self._history.clear()
+
+    def observe(
+        self,
+        frame: ImageArray,
+        camera_grid: FloatArray,
+        ui_quarter_turns: int = 0,
+    ) -> OccupancyUpdate:
+        if ui_quarter_turns not in (0, 1, 2, 3):
+            raise ValueError("Board orientation must be a quarter-turn count.")
+        view = normalize_view(frame, camera_grid)
+        probabilities = np.asarray(
+            self.model.predict_batch([
+                view.square(row, column)
+                for row in range(8)
+                for column in range(8)
+            ]),
+            dtype=np.float32,
+        ).reshape(8, 8)
+        occupied = probabilities >= self.model.threshold
+        self._history.append(occupied)
+        observation_count = len(self._history)
+        if observation_count < self._required_observations:
+            return OccupancyUpdate(
+                "stabilizing",
+                observation_count,
+                self._required_observations,
+                None,
+            )
+        history = np.asarray(self._history)
+        occupied_count = np.count_nonzero(history, axis=0)
+        empty_count = observation_count - occupied_count
+        labels = np.full((8, 8), "unknown", dtype="<U8")
+        labels[occupied_count >= self._required_agreement] = "occupied"
+        labels[empty_count >= self._required_agreement] = "empty"
+        return OccupancyUpdate(
+            "stable",
+            observation_count,
+            self._required_observations,
+            OccupancyResult(labels, probabilities),
+        )
+
+
+def ai_empty_square_candidates(
+    frame: ImageArray,
+    camera_grid: FloatArray,
+) -> NDArray[np.bool_]:
+    detector = AiOccupancyDetector(
+        required_observations=1,
+        required_agreement=1,
+    )
+    update = detector.observe(frame, camera_grid)
+    if update.result is None:
+        raise ValueError("Occupancy AI could not classify the board.")
+    return np.asarray(update.result.labels == "empty", dtype=np.bool_)

@@ -17,11 +17,12 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QObject, QPoint, QProcess, QRect, QSettings, Qt, Signal
 from PySide6.QtTest import QTest
 
+from src.chess_camera.vision_collection import AiOccupancyCapture
+from src.chess_camera.vision_collection import PieceColourAiCapture
 from src.chess_camera.vision_data import VisionDataset, VisionSample, demonstration_samples
 from src.chess_camera.vision_tools import (
     VisionDataDialog, VisionReviewDialog, install_vision_tools, vision_discontinuity,
-    vision_hand_observation, vision_move_accepted, vision_move_rejected,
-    vision_submission,
+    vision_hand_observation,
 )
 
 
@@ -359,29 +360,16 @@ def test_accept_all_displayed_keeps_automatic_piece_labels(
 
 def test_disabled_observers_do_not_access_gameplay_state():
     window = SimpleNamespace()
-    vision_move_accepted(window, {}, {})
-    vision_submission(window, {}, {})
     vision_hand_observation(window, True)
     vision_discontinuity(window, "test")
     assert vars(window) == {}
-
-
-def test_rejected_move_discards_only_pending_capture():
-    tools = SimpleNamespace(
-        collecting=True,
-        pending_submission=object(),
-        invalidate=MagicMock(),
-    )
-    vision_move_rejected(SimpleNamespace(_vision_tools=tools))
-    assert tools.pending_submission is None
-    tools.invalidate.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "mode, has_lichess",
     [("diagnostic", False), ("offline-game", False), ("offline-game", True)],
 )
-def test_collection_snapshot_and_hand_capture_work_in_all_modes(
+def test_hand_capture_works_in_all_modes(
     application, monkeypatch, mode, has_lichess,
 ):
     window = QMainWindow()
@@ -409,10 +397,6 @@ def test_collection_snapshot_and_hand_capture_work_in_all_modes(
     )
     tools.collecting = True
     try:
-        capture = tools.snapshot({(6, 4): "P"}, {(4, 4): "P"})
-        assert capture is not None
-        assert capture.position == {(4, 4): "P"}
-        assert capture.previous == {(6, 4): "P"}
         vision_hand_observation(window, True)
         vision_hand_observation(window, False)
         assert [item.crossing for item in hand_calls] == [True, False]
@@ -628,7 +612,7 @@ def test_review_labels_fit_without_scrolling_and_details_are_separate(
             assert field.isVisible()
             assert dialog.rect().contains(bounds)
         assert dialog.piece_colour.isEnabled() == (kind == 1)
-        assert not dialog.piece_colour.isVisible()
+        assert dialog.piece_colour.isVisible() == (kind == 1)
         assert dialog.piece_type.isEnabled() == (kind == 1)
         assert not dialog.piece_type.isVisible()
         assert dialog.square_colour.isVisible() == (kind == 1)
@@ -1227,6 +1211,7 @@ def test_occupancy_ai_live_test_refreshes_after_hand_departure(
     window._projector_window = SimpleNamespace(
         output_mode="black",
         set_occupancy_ai_results=MagicMock(),
+        set_piece_colour_ai_results=MagicMock(),
         set_hand_ai_percentage=MagicMock(),
     )
     window._reference_move_tracker = SimpleNamespace(
@@ -1275,6 +1260,21 @@ def test_occupancy_ai_live_test_refreshes_after_hand_departure(
         "src.chess_camera.vision_tools.OccupancyAiModel",
         lambda: Model(),
     )
+
+    class ColourModel:
+        confidence_threshold = 0.8
+        model_digest = "test-colour-model"
+
+        def predict_batch(self, samples):
+            return [0.9] * len(samples)
+
+        def classify(self, probability):
+            return "white" if probability >= 0.8 else "uncertain"
+
+    monkeypatch.setattr(
+        "src.chess_camera.vision_tools.PieceColourAiModel",
+        lambda: ColourModel(),
+    )
     try:
         assert tools.occupancy_ai_action is not None
         tools.occupancy_ai_action.setChecked(True)
@@ -1307,7 +1307,17 @@ def test_occupancy_ai_live_test_refreshes_after_hand_departure(
         assert results[0] == (0, 0, 90, True)
         assert results[19] == (2, 3, 90, True)
         assert "2/64 occupied" in window.statusBar().currentMessage()
+        colour_results = (
+            window._projector_window.set_piece_colour_ai_results
+            .call_args.args[0]
+        )
+        assert colour_results == (
+            (0, 0, 90, "white"),
+            (2, 3, 90, "white"),
+        )
         assert tools.dataset.records() == []
+        assert tools.occupancy_ai_correction_action is not None
+        assert tools.occupancy_ai_correction_action.isEnabled()
         window._alignment_monitor.set_paused.assert_called_once_with(
             "Occupancy AI live test"
         )
@@ -1322,6 +1332,7 @@ def test_occupancy_ai_live_test_refreshes_after_hand_departure(
 
         window._piece_synchronizer.position = {(4, 5): "q"}
         tools.occupancy_ai_hand_observation(True)
+        assert not tools.occupancy_ai_correction_action.isEnabled()
         assert (
             window._projector_window.set_occupancy_ai_results
             .call_args.args[0]
@@ -1335,6 +1346,7 @@ def test_occupancy_ai_live_test_refreshes_after_hand_departure(
         )
         assert refreshed[19] == (2, 3, 10, False)
         assert refreshed[37] == (4, 5, 90, True)
+        assert tools.occupancy_ai_correction_action.isEnabled()
         records = tools.dataset.records()
         assert records == []
 
@@ -1342,6 +1354,7 @@ def test_occupancy_ai_live_test_refreshes_after_hand_departure(
         assert tools.dataset.records() == []
 
         tools.occupancy_ai_action.setChecked(False)
+        assert not tools.occupancy_ai_correction_action.isEnabled()
         tools.occupancy_ai_action.setChecked(True)
         QTest.qWait(50)
         assert tools.dataset.records() == []
@@ -1357,6 +1370,101 @@ def test_occupancy_ai_live_test_refreshes_after_hand_departure(
     finally:
         tools.set_occupancy_ai_test_mode(False)
         QTest.qWait(1050)
+        window.close()
+
+
+def test_multiple_occupancy_ai_corrections_use_retained_frame(
+    application, tmp_path,
+):
+    window = QMainWindow()
+    diagnostics = window.menuBar().addMenu("Diagnostics")
+    tools = install_vision_tools(window, diagnostics)
+    tools.dataset = VisionDataset.create(tmp_path / "piece")
+    frame = np.full((400, 400, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(100, 300, 9)[None, :]
+    grid[:, :, 1] = np.linspace(100, 300, 9)[:, None]
+    probabilities = [0.1] * 64
+    probabilities[0] = 0.9
+    tools._set_occupancy_ai_correction_capture(AiOccupancyCapture(
+        frame.copy(),
+        grid.copy(),
+        tuple(probabilities),
+        0.5,
+        "test-model",
+        0,
+    ))
+    try:
+        tools.save_occupancy_ai_corrections("a8  c4, A8")
+
+        records = tools.dataset.records()
+        assert len(records) == 2
+        assert all(record.reviewed for record in records)
+        by_square = {
+            record.metadata["algebraic_square"]: record
+            for record in records
+        }
+        assert by_square["a8"].label == "empty"
+        assert by_square["a8"].metadata["original_prediction"] == "occupied"
+        assert by_square["c4"].label == "occupied"
+        assert by_square["c4"].metadata["original_prediction"] == "empty"
+        assert "Saved 2 reviewed" in window.statusBar().currentMessage()
+
+        tools.save_occupancy_ai_corrections("c4 z9")
+        assert len(tools.dataset.records()) == 2
+        assert "Invalid square name(s): z9" in (
+            window.statusBar().currentMessage()
+        )
+    finally:
+        window.close()
+
+
+def test_multiple_piece_colour_ai_corrections_are_reviewed(
+    application, tmp_path,
+):
+    window = QMainWindow()
+    diagnostics = window.menuBar().addMenu("Diagnostics")
+    tools = install_vision_tools(window, diagnostics)
+    tools.dataset = VisionDataset.create(tmp_path / "piece")
+    frame = np.full((400, 400, 3), 80, np.uint8)
+    grid = np.zeros((9, 9, 2), np.float32)
+    grid[:, :, 0] = np.linspace(100, 300, 9)[None, :]
+    grid[:, :, 1] = np.linspace(100, 300, 9)[:, None]
+    probabilities: list[float | None] = [None] * 64
+    probabilities[0] = 0.9
+    probabilities[1] = 0.1
+    tools._set_piece_colour_ai_correction_capture(PieceColourAiCapture(
+        frame.copy(),
+        grid.copy(),
+        tuple(probabilities),
+        0.8,
+        "test-colour-model",
+        0,
+    ))
+    try:
+        tools.save_piece_colour_ai_corrections("a8", "b8")
+
+        records = tools.dataset.records()
+        assert len(records) == 2
+        assert all(record.reviewed for record in records)
+        by_square = {
+            record.metadata["algebraic_square"]: record
+            for record in records
+        }
+        assert by_square["a8"].metadata["piece_colour"] == "white"
+        assert by_square["b8"].metadata["piece_colour"] == "black"
+        assert by_square["a8"].metadata[
+            "piece_colour_ai_original_prediction"
+        ] == "white"
+
+        tools.save_piece_colour_ai_corrections("a8", "a8")
+        assert len(tools.dataset.records()) == 2
+        assert "both White and Black" in window.statusBar().currentMessage()
+
+        tools.save_piece_colour_ai_corrections("c4", "")
+        assert len(tools.dataset.records()) == 2
+        assert "is not AI-occupied" in window.statusBar().currentMessage()
+    finally:
         window.close()
 
 
@@ -1385,7 +1493,7 @@ def test_hand_collection_can_run_without_a_piece_dataset(
         window.close()
 
 
-def test_piece_collection_enters_diagnostic_and_submits_initial_and_move(
+def test_piece_collection_waits_for_ai_proposals(
     application, monkeypatch,
 ):
     window = QMainWindow()
@@ -1414,11 +1522,11 @@ def test_piece_collection_enters_diagnostic_and_submits_initial_and_move(
     window._lichess_game_controller = None
     window._legal_game = SimpleNamespace()
     monkeypatch.setattr(tools, "live_source", lambda: (frame, grid))
-    captures = []
+    proposals = []
     collector = SimpleNamespace(
         active=True,
         closed=SimpleNamespace(is_set=lambda: False),
-        accepted=lambda capture: captures.append(capture),
+        ai_occupancy=lambda capture: proposals.append(capture),
         close=MagicMock(),
     )
     monkeypatch.setattr(
@@ -1430,26 +1538,31 @@ def test_piece_collection_enters_diagnostic_and_submits_initial_and_move(
         tools.start(20_000_000, target="piece")
         assert selector.currentData() == "diagnostic"
         assert window._game_mode == "diagnostic"
-        assert len(captures) == 1
-        assert captures[0].full_position_snapshot
-        assert captures[0].position == position
-        reference_args = (
-            window._reference_move_tracker.set_reference.call_args.args
+        assert proposals == []
+        probabilities = tuple(
+            0.9 if index in (0, 7) else 0.1
+            for index in range(64)
         )
-        assert np.array_equal(reference_args[0], captures[0].frame)
-        assert np.array_equal(reference_args[1], captures[0].grid)
-        assert reference_args[2] == captures[0].turns
-        window._persist_move_reference.assert_called_once_with()
-        after = dict(position)
-        after[(3, 3)] = after.pop((4, 3))
-        window._piece_synchronizer.position = after
-        vision_move_accepted(window, position, after)
-        assert len(captures) == 2
-        assert not captures[1].full_position_snapshot
-        assert captures[1].previous == position
-        assert captures[1].position == after
-        assert captures[1].board_illumination_percent == 35
-        assert captures[1].projector_state == "black"
+        tools.record_ai_occupancy(
+            frame,
+            grid,
+            probabilities,
+            0.5,
+            "model-digest",
+            frozenset({(0, 0), (0, 7)}),
+        )
+        assert len(proposals) == 1
+        assert proposals[0].probabilities == probabilities
+        assert proposals[0].threshold == 0.5
+        tools.record_ai_occupancy(
+            frame,
+            grid,
+            probabilities,
+            0.5,
+            "model-digest",
+            frozenset({(0, 0), (0, 7)}),
+        )
+        assert len(proposals) == 1
     finally:
         tools.pause()
         window.close()
