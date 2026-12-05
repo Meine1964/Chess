@@ -189,6 +189,25 @@ squares are unchanged. The authoritative legal signature supplies the rook
 source and destination. The castling move remains unaccepted until the full
 four-square signature is observed.
 
+When the same settled frame has a stable authoritative Occupancy AI result,
+complete castling verification shall use that result for the four signature
+squares: the king and rook sources must be empty, and their destinations must
+be occupied. This exact final-state occupancy takes precedence over an
+uncertain legacy piece-colour classification, but it does not relax the
+four-square visual-change thresholds, legal-signature requirement, obstruction
+checks, uniqueness requirement, or consecutive-candidate confirmation. A
+missing or contradictory stable occupancy result shall not accept castling.
+
+If the logical position still contains a king and rook on their castling
+source squares but no legal castling signature exists for that side, an exact
+four-square castling relocation shall be rejected as the illegal king move.
+The tracker shall require both sources to become empty, both normal castling
+destinations to become occupied, all four visual-change scores to meet the
+normal relaxed castling threshold, and no unexplained strong residual. It
+shall then mark the king source and destination for red correction. This rule
+shall not classify an available legal castling signature as illegal, and
+incomplete or ambiguous multi-square changes shall remain unaccepted.
+
 ## 7. Runtime State Machine
 
 The tracker shall expose the following states.

@@ -97,6 +97,7 @@ def match_legal_move_signature(
     *,
     explained_residuals: Mapping[str, Collection[Square]] | None = None,
     piece_colors: Mapping[Square, PieceColorClassification] | None = None,
+    occupied_squares: Collection[Square] | None = None,
     minimum_square_change: float = 0.08,
     minimum_dominance: float = 0.025,
 ) -> LegalSignatureMatch:
@@ -114,7 +115,13 @@ def match_legal_move_signature(
             and not _capture_colors_match(signature, piece_colors)
         ):
             continue
-        if (
+        if signature.kind == "castling" and occupied_squares is not None:
+            if not _changed_square_occupancy_matches(
+                signature,
+                occupied_squares,
+            ):
+                continue
+        elif (
             piece_colors is not None
             and signature.kind in ("castling", "en-passant", "promotion")
             and not _changed_square_colors_match(signature, piece_colors)
@@ -515,6 +522,86 @@ def match_pending_castling_relocation(
     )
 
 
+def match_illegal_castling_relocation(
+    change_scores: FloatArray,
+    position: Position,
+    legal_signatures: Sequence[LegalMoveSignature],
+    piece_colors: Mapping[Square, PieceColorClassification],
+    *,
+    occupied_squares: Collection[Square] | None = None,
+    minimum_square_change: float = 0.08,
+) -> tuple[Square, Square] | None:
+    scores = np.asarray(change_scores, dtype=np.float32)
+    if scores.shape != (8, 8):
+        raise ValueError("Change scores must describe an 8x8 board.")
+    if minimum_square_change <= 0:
+        raise ValueError("The movement threshold must be positive.")
+    occupied = (
+        None
+        if occupied_squares is None
+        else frozenset(occupied_squares)
+    )
+    candidates: list[tuple[Square, Square]] = []
+    for row, king, rook in ((0, "k", "r"), (7, "K", "R")):
+        king_source = (row, 4)
+        mover_color = "white" if king.isupper() else "black"
+        for rook_column, king_column, rook_destination_column in (
+            (0, 2, 3),
+            (7, 6, 5),
+        ):
+            rook_source = (row, rook_column)
+            king_destination = (row, king_column)
+            rook_destination = (row, rook_destination_column)
+            if (
+                position.get(king_source) != king
+                or position.get(rook_source) != rook
+                or king_destination in position
+                or rook_destination in position
+                or any(
+                    signature.kind == "castling"
+                    and signature.source == king_source
+                    and signature.destination == king_destination
+                    for signature in legal_signatures
+                )
+            ):
+                continue
+            sources = (king_source, rook_source)
+            destinations = (king_destination, rook_destination)
+            if occupied is not None:
+                if any(square in occupied for square in sources) or any(
+                    square not in occupied for square in destinations
+                ):
+                    continue
+            elif any(
+                piece_colors.get(square) is None
+                or piece_colors[square].label != "empty"
+                for square in sources
+            ) or any(
+                piece_colors.get(square) is None
+                or piece_colors[square].label != mover_color
+                for square in destinations
+            ):
+                continue
+            expected = (*sources, *destinations)
+            expected_scores = [float(scores[square]) for square in expected]
+            if (
+                min(expected_scores)
+                < minimum_square_change * LEGAL_SOURCE_CHANGE_RATIO
+            ):
+                continue
+            remaining = scores.copy()
+            for square in expected:
+                remaining[square] = 0
+            residual_limit = max(
+                minimum_square_change,
+                min(expected_scores) * 0.75,
+            )
+            if float(np.max(remaining)) > residual_limit:
+                continue
+            candidates.append((king_source, king_destination))
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def match_pending_en_passant(
     change_scores: FloatArray,
     signatures: Sequence[LegalMoveSignature],
@@ -693,3 +780,14 @@ def _changed_square_colors_match(
         if classification is None or classification.label != expected:
             return False
     return True
+
+
+def _changed_square_occupancy_matches(
+    signature: LegalMoveSignature,
+    occupied_squares: Collection[Square],
+) -> bool:
+    occupied = frozenset(occupied_squares)
+    return all(
+        (change.square in occupied) == (change.after is not None)
+        for change in signature.changes
+    )

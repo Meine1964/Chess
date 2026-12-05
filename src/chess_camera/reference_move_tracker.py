@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from collections.abc import Collection
 from time import perf_counter
 from typing import Literal
 
@@ -12,6 +13,7 @@ from .legal_game import LegalMoveSignature
 from .legal_signature_matcher import (
     find_illegal_removed_piece,
     match_destination_inferred_move,
+    match_illegal_castling_relocation,
     match_legal_move_signature,
     match_pending_castling,
     match_pending_castling_relocation,
@@ -221,6 +223,7 @@ class ReferenceMoveTracker:
         required_signature: LegalMoveSignature | None = None,
         compound_signatures: tuple[LegalMoveSignature, ...] = (),
         allow_destination_inference: bool = False,
+        settled_occupied_squares: Collection[Square] | None = None,
     ) -> ReferenceTrackerUpdate:
         started = perf_counter()
         state: ReferenceTrackerState | None = None
@@ -234,6 +237,7 @@ class ReferenceMoveTracker:
                 required_signature=required_signature,
                 compound_signatures=compound_signatures,
                 allow_destination_inference=allow_destination_inference,
+                settled_occupied_squares=settled_occupied_squares,
             )
             state = update.state
             return update
@@ -253,6 +257,7 @@ class ReferenceMoveTracker:
         required_signature: LegalMoveSignature | None,
         compound_signatures: tuple[LegalMoveSignature, ...],
         allow_destination_inference: bool,
+        settled_occupied_squares: Collection[Square] | None,
     ) -> ReferenceTrackerUpdate:
         if self._reference is None:
             return ReferenceTrackerUpdate(
@@ -353,6 +358,7 @@ class ReferenceMoveTracker:
                 scores,
                 correction_signatures,
                 piece_colors=correction_colors,
+                occupied_squares=settled_occupied_squares,
                 minimum_square_change=self._minimum_square_change,
                 minimum_dominance=self._minimum_dominance,
             )
@@ -444,6 +450,7 @@ class ReferenceMoveTracker:
                 complete_signatures,
                 explained_residuals=explained_residuals,
                 piece_colors=piece_colors,
+                occupied_squares=settled_occupied_squares,
                 minimum_square_change=self._minimum_square_change,
                 minimum_dominance=self._minimum_dominance,
             )
@@ -599,23 +606,35 @@ class ReferenceMoveTracker:
                 and pending_capture_destination is None
                 and piece_colors is not None
             ):
-                relocation = self._select_illegal_relocation(
+                relocation = match_illegal_castling_relocation(
                     scores,
                     position,
-                    self._reference,
-                    normalized,
+                    physical_signatures,
                     piece_colors,
-                    allow_boundary_residuals=self._camera_grid_remapped,
+                    occupied_squares=settled_occupied_squares,
+                    minimum_square_change=self._minimum_square_change,
                 )
-                if relocation is None:
-                    relocation = self._select_move(
+                if relocation is not None:
+                    move = relocation
+                    illegal_relocation = True
+                else:
+                    relocation = self._select_illegal_relocation(
                         scores,
                         position,
                         self._reference,
                         normalized,
+                        piece_colors,
                         allow_boundary_residuals=self._camera_grid_remapped,
                     )
-                if relocation is not None:
+                    if relocation is None:
+                        relocation = self._select_move(
+                            scores,
+                            position,
+                            self._reference,
+                            normalized,
+                            allow_boundary_residuals=self._camera_grid_remapped,
+                        )
+                if move is None and relocation is not None:
                     castling_match = match_pending_castling_relocation(
                         relocation,
                         physical_signatures,

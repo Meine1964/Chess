@@ -75,6 +75,7 @@ def _accepted_update(
     required_signature: LegalMoveSignature | None = None,
     compound_signatures: tuple[LegalMoveSignature, ...] = (),
     allow_destination_inference: bool = False,
+    settled_occupied_squares: frozenset[tuple[int, int]] | None = None,
 ) -> object:
     update = None
     for _index in range(5):
@@ -87,6 +88,7 @@ def _accepted_update(
             required_signature=required_signature,
             compound_signatures=compound_signatures,
             allow_destination_inference=allow_destination_inference,
+            settled_occupied_squares=settled_occupied_squares,
         )
         if update.state in (
             "accepted",
@@ -816,6 +818,81 @@ def test_king_first_castling_relocation_waits_when_visual_match_fails(
 
     assert accepted.state == "accepted"
     assert accepted.move == (king_source, king_destination)
+
+
+def test_stable_occupancy_completes_castling_with_uncertain_rook_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    game = LegalGame("4k3/8/8/8/8/8/8/4K2R w K - 0 1")
+    king_source = (7, 4)
+    king_destination = (7, 6)
+    rook_source = (7, 7)
+    rook_destination = (7, 5)
+    reference = _empty_board()
+    for square, piece in game.position.items():
+        _draw_piece(
+            reference,
+            square,
+            (225, 225, 225) if piece.isupper() else (20, 20, 20),
+        )
+    completed = _empty_board()
+    _draw_piece(completed, (0, 4), (20, 20, 20))
+    _draw_piece(completed, king_destination, (225, 225, 225))
+    _draw_piece(completed, rook_destination, (225, 225, 225))
+    tracker = ReferenceMoveTracker()
+    tracker.set_reference(reference, _camera_grid(), 0)
+    colors = {
+        king_source: PieceColorClassification("empty", 0.01, 0.2),
+        king_destination: PieceColorClassification("white", 0.01, 0.2),
+        rook_source: PieceColorClassification("uncertain", 0.05, 0.03),
+        rook_destination: PieceColorClassification("white", 0.01, 0.2),
+    }
+    monkeypatch.setattr(
+        tracker,
+        "_classify_piece_colors",
+        lambda *_args, **_kwargs: colors,
+    )
+
+    accepted = _accepted_update(
+        tracker,
+        completed,
+        game.position,
+        game.physical_move_signatures,
+        settled_occupied_squares=frozenset(
+            {(0, 4), king_destination, rook_destination}
+        ),
+    )
+
+    assert accepted.state == "accepted"
+    assert accepted.move == (king_source, king_destination)
+
+
+def test_complete_castling_without_rights_rejects_king_move() -> None:
+    game = LegalGame("4k3/8/8/8/8/8/8/R3K3 w - - 0 1")
+    reference = _empty_board()
+    for square, piece in game.position.items():
+        _draw_piece(
+            reference,
+            square,
+            (225, 225, 225) if piece.isupper() else (20, 20, 20),
+        )
+    completed = _empty_board()
+    _draw_piece(completed, (0, 4), (20, 20, 20))
+    _draw_piece(completed, (7, 2), (225, 225, 225))
+    _draw_piece(completed, (7, 3), (225, 225, 225))
+    tracker = ReferenceMoveTracker()
+    tracker.set_reference(reference, _camera_grid(), 0)
+
+    rejected = _accepted_update(
+        tracker,
+        completed,
+        game.position,
+        game.physical_move_signatures,
+        settled_occupied_squares=frozenset({(0, 4), (7, 2), (7, 3)}),
+    )
+
+    assert rejected.state == "illegal-relocation"
+    assert rejected.move == ((7, 4), (7, 2))
 
 
 def test_piece_color_reference_is_cached_until_reference_changes(

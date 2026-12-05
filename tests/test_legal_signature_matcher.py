@@ -8,6 +8,7 @@ from src.chess_camera.legal_game import (
 from src.chess_camera.legal_signature_matcher import (
     find_illegal_removed_piece,
     match_destination_inferred_move,
+    match_illegal_castling_relocation,
     match_legal_move_signature,
     match_pending_castling,
     match_pending_castling_relocation,
@@ -328,6 +329,39 @@ def test_matches_castling_four_square_signature() -> None:
     assert match.signature.kind == "castling"
 
 
+def test_stable_occupancy_accepts_castling_despite_uncertain_rook_source() -> None:
+    game = LegalGame("4k3/8/8/8/8/8/8/4K2R w K - 0 1")
+    colors = {
+        (7, 4): PieceColorClassification("empty", 0.01, 0.2),
+        (7, 6): PieceColorClassification("white", 0.01, 0.2),
+        (7, 7): PieceColorClassification("uncertain", 0.05, 0.03),
+        (7, 5): PieceColorClassification("white", 0.01, 0.2),
+    }
+    scores = _scores(
+        ((7, 4), 0.2),
+        ((7, 6), 0.2),
+        ((7, 7), 0.18),
+        ((7, 5), 0.18),
+    )
+
+    match = match_legal_move_signature(
+        scores,
+        game.legal_move_signatures,
+        piece_colors=colors,
+        occupied_squares={(7, 5), (7, 6)},
+    )
+    contradictory = match_legal_move_signature(
+        scores,
+        game.legal_move_signatures,
+        piece_colors=colors,
+        occupied_squares={(7, 6), (7, 7)},
+    )
+
+    assert match.signature is not None
+    assert match.signature.uci == "e1g1"
+    assert contradictory.signature is None
+
+
 def test_pending_castling_matches_king_first() -> None:
     game = LegalGame("4k3/8/8/8/8/8/8/4K2R w K - 0 1")
     colors = {
@@ -361,6 +395,71 @@ def test_legal_castling_king_relocation_remains_pending() -> None:
     assert pending.signature.uci == "e1g1"
     assert pending.rook_source == (7, 7)
     assert pending.rook_destination == (7, 5)
+
+
+def test_matches_complete_illegal_queenside_castling_after_king_moved() -> None:
+    game = LegalGame("4k3/8/8/8/8/8/8/R3K3 w - - 0 1")
+    colors = {
+        (7, 4): PieceColorClassification("empty", 0.01, 0.2),
+        (7, 2): PieceColorClassification("white", 0.01, 0.2),
+        (7, 0): PieceColorClassification("empty", 0.01, 0.2),
+        (7, 3): PieceColorClassification("white", 0.01, 0.2),
+    }
+    scores = _scores(
+        ((7, 4), 0.2),
+        ((7, 2), 0.19),
+        ((7, 0), 0.18),
+        ((7, 3), 0.17),
+    )
+
+    move = match_illegal_castling_relocation(
+        scores,
+        game.position,
+        game.physical_move_signatures,
+        colors,
+        occupied_squares={(0, 4), (7, 2), (7, 3)},
+    )
+    residual_rejected = match_illegal_castling_relocation(
+        _scores(
+            ((7, 4), 0.2),
+            ((7, 2), 0.19),
+            ((7, 0), 0.18),
+            ((7, 3), 0.17),
+            ((4, 4), 0.16),
+        ),
+        game.position,
+        game.physical_move_signatures,
+        colors,
+        occupied_squares={(0, 4), (7, 2), (7, 3)},
+    )
+
+    assert move == ((7, 4), (7, 2))
+    assert residual_rejected is None
+
+
+def test_available_legal_castling_is_not_reported_as_illegal() -> None:
+    game = LegalGame("4k3/8/8/8/8/8/8/R3K3 w Q - 0 1")
+    colors = {
+        (7, 4): PieceColorClassification("empty", 0.01, 0.2),
+        (7, 2): PieceColorClassification("white", 0.01, 0.2),
+        (7, 0): PieceColorClassification("empty", 0.01, 0.2),
+        (7, 3): PieceColorClassification("white", 0.01, 0.2),
+    }
+
+    move = match_illegal_castling_relocation(
+        _scores(
+            ((7, 4), 0.2),
+            ((7, 2), 0.19),
+            ((7, 0), 0.18),
+            ((7, 3), 0.17),
+        ),
+        game.position,
+        game.physical_move_signatures,
+        colors,
+        occupied_squares={(0, 4), (7, 2), (7, 3)},
+    )
+
+    assert move is None
 
 
 def test_matches_complete_low_contrast_en_passant_signature() -> None:

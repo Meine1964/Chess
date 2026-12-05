@@ -4807,7 +4807,9 @@ class CameraWindow(QMainWindow):
             and not self._reconciliation_requested
             and not self._offline_restore_requested
         ):
-            self._update_reference_move_tracking()
+            self._update_reference_move_tracking(
+                frozenset(occupied_ui)
+            )
 
     def _detect_automatic_starting_position(self) -> bool:
         if (
@@ -4885,7 +4887,10 @@ class CameraWindow(QMainWindow):
         )
         return True
 
-    def _update_reference_move_tracking(self) -> None:
+    def _update_reference_move_tracking(
+        self,
+        settled_occupied_squares: frozenset[tuple[int, int]] | None = None,
+    ) -> None:
         if self._latest_frame is None or self._calibration_result is None:
             return
         if self._pending_lichess_local_move is not None:
@@ -4959,6 +4964,7 @@ class CameraWindow(QMainWindow):
                     lichess_controller is None
                     and self._game_mode == "offline-game"
                 ),
+                settled_occupied_squares=settled_occupied_squares,
             )
         except (ValueError, cv2.error) as error:
             self._occupancy_status.setText(
