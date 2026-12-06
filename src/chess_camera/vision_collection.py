@@ -11,16 +11,62 @@ from uuid import uuid4
 
 import chess
 import cv2
+import numpy as np
 
 from .board_detector import FloatArray, ImageArray
 from .chess_position import Position, square_name
 from .chessboard_widget import rotate_square
+from .image_statistics import median_uint8_difference, offset_uint8
 from .vision_data import (
     VisionDataset, VisionSample, coverage, demonstration_samples,
     normalize_view, ring_coverage, utc_now,
 )
 
 COLLECTION_ERRORS = (OSError, ValueError, sqlite3.Error, cv2.error)
+_HAND_COMPARISON_SIZE = (128, 128)
+_HAND_MAXIMUM_MEAN_PIXEL_CHANGE = 2.5
+_HAND_PIXEL_DIFFERENCE_THRESHOLD = 12
+_HAND_MINIMUM_CHANGED_PIXEL_RATIO = 0.015
+
+
+def _hand_comparison_view(
+    image: ImageArray,
+    mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return (
+        cv2.resize(gray, _HAND_COMPARISON_SIZE, interpolation=cv2.INTER_AREA),
+        cv2.resize(
+            mask,
+            _HAND_COMPARISON_SIZE,
+            interpolation=cv2.INTER_NEAREST,
+        ) == 255,
+    )
+
+
+def _hand_observation_changed(
+    previous: tuple[np.ndarray, np.ndarray],
+    current: tuple[np.ndarray, np.ndarray],
+) -> bool:
+    previous_gray, previous_valid = previous
+    current_gray, current_valid = current
+    shared = previous_valid & current_valid
+    if not np.any(shared):
+        return True
+    brightness_shift = median_uint8_difference(
+        current_gray[shared],
+        previous_gray[shared],
+    )
+    difference = cv2.absdiff(
+        offset_uint8(current_gray, -brightness_shift),
+        previous_gray,
+    )[shared]
+    return (
+        float(np.mean(difference)) > _HAND_MAXIMUM_MEAN_PIXEL_CHANGE
+        and float(np.mean(
+            difference > _HAND_PIXEL_DIFFERENCE_THRESHOLD
+        )) > _HAND_MINIMUM_CHANGED_PIXEL_RATIO
+    )
 
 
 @dataclass(frozen=True)
@@ -36,6 +82,7 @@ class Capture:
     full_position_snapshot: bool = False
     projector_state: str = "black"
     board_illumination_percent: int = 20
+    light_square_parity: int = 0
 
 
 @dataclass(frozen=True)
@@ -59,6 +106,33 @@ class AiOccupancyCapture:
     threshold: float
     model_digest: str
     turns: int
+    board_illumination_percent: int
+    predictions: tuple[bool, ...] | None = None
+
+
+@dataclass(frozen=True)
+class InterestingSquare:
+    physical: tuple[int, int]
+    occupancy_probability: float
+    piece_colour_probability: float
+    change_score: float
+    uncertainty_score: float
+    novelty_score: float
+    priority: float
+
+
+@dataclass(frozen=True)
+class InterestingSquareCapture:
+    frame: ImageArray
+    grid: FloatArray
+    turns: int
+    light_square_parity: int
+    board_illumination_percent: int
+    occupancy_threshold: float
+    occupancy_model_digest: str
+    piece_colour_confidence_threshold: float
+    piece_colour_model_digest: str
+    squares: tuple[InterestingSquare, ...]
 
 
 @dataclass(frozen=True)
@@ -69,6 +143,7 @@ class PieceColourAiCapture:
     confidence_threshold: float
     model_digest: str
     turns: int
+    board_illumination_percent: int
 
 
 def ai_occupancy_correction_samples(
@@ -78,7 +153,12 @@ def ai_occupancy_correction_samples(
 ) -> list[VisionSample]:
     if (
         len(capture.probabilities) != 64
+        or (
+            capture.predictions is not None
+            and len(capture.predictions) != 64
+        )
         or capture.turns not in range(4)
+        or not 0 <= capture.board_illumination_percent <= 100
         or not 0.0 < capture.threshold < 1.0
     ):
         raise ValueError("Invalid Occupancy AI correction capture.")
@@ -92,9 +172,12 @@ def ai_occupancy_correction_samples(
         probability = capture.probabilities[physical[0] * 8 + physical[1]]
         if not 0.0 <= probability <= 1.0:
             raise ValueError("Invalid Occupancy AI probability.")
-        predicted = (
-            "occupied" if probability >= capture.threshold else "empty"
+        predicted_occupied = (
+            capture.predictions[physical[0] * 8 + physical[1]]
+            if capture.predictions is not None
+            else probability >= capture.threshold
         )
+        predicted = "occupied" if predicted_occupied else "empty"
         corrected = "empty" if predicted == "occupied" else "occupied"
         crop, valid = view.square(*physical)
         samples.append(VisionSample(
@@ -105,7 +188,7 @@ def ai_occupancy_correction_samples(
                 "schema_version": 1,
                 "source": "occupancy-ai-user-correction",
                 "label_source": "user-correction",
-                "label_strength": "reviewed",
+                "label_strength": "unreviewed-correction",
                 "captured_at": captured_at,
                 "physical_square": list(physical),
                 "algebraic_square": square_name(logical),
@@ -117,8 +200,16 @@ def ai_occupancy_correction_samples(
                 "model_probability": probability,
                 "model_threshold": capture.threshold,
                 "model_digest": capture.model_digest,
+                "prediction_source": (
+                    "stabilized-observations"
+                    if capture.predictions is not None
+                    else "single-frame-threshold"
+                ),
                 "original_prediction": predicted,
                 "projector_state": "black",
+                "board_illumination_percent": (
+                    capture.board_illumination_percent
+                ),
                 "collection_phase": 1,
                 "setup_id": "live-ai-correction",
                 "full_position_snapshot": False,
@@ -136,6 +227,7 @@ def piece_colour_correction_samples(
     if (
         len(capture.probabilities) != 64
         or capture.turns not in range(4)
+        or not 0 <= capture.board_illumination_percent <= 100
         or not 0.5 < capture.confidence_threshold < 1.0
     ):
         raise ValueError("Invalid Piece Colour AI correction capture.")
@@ -172,7 +264,7 @@ def piece_colour_correction_samples(
                 "schema_version": 1,
                 "source": "piece-colour-ai-user-correction",
                 "label_source": "user-correction",
-                "label_strength": "reviewed",
+                "label_strength": "unreviewed-correction",
                 "piece_colour": corrected,
                 "piece_colour_source": "reviewer",
                 "piece_type": "unknown",
@@ -190,8 +282,114 @@ def piece_colour_correction_samples(
                 "piece_colour_ai_model_digest": capture.model_digest,
                 "piece_colour_ai_original_prediction": predicted,
                 "projector_state": "black",
+                "board_illumination_percent": (
+                    capture.board_illumination_percent
+                ),
                 "collection_phase": 1,
                 "setup_id": "live-piece-colour-correction",
+                "full_position_snapshot": False,
+            },
+            session,
+        ))
+    return samples
+
+
+def interesting_square_samples(
+    capture: InterestingSquareCapture,
+    session: str,
+) -> list[VisionSample]:
+    if capture.turns not in range(4):
+        raise ValueError("Invalid candidate orientation.")
+    if capture.light_square_parity not in (0, 1):
+        raise ValueError("Invalid candidate light-square parity.")
+    if not 0 <= capture.board_illumination_percent <= 100:
+        raise ValueError("Invalid candidate board-illumination percentage.")
+    if not 0.0 < capture.occupancy_threshold < 1.0:
+        raise ValueError("Invalid candidate occupancy threshold.")
+    if not 0.5 < capture.piece_colour_confidence_threshold < 1.0:
+        raise ValueError("Invalid candidate piece-colour threshold.")
+    view = normalize_view(capture.frame, capture.grid)
+    captured_at = utc_now()
+    samples: list[VisionSample] = []
+    for candidate in capture.squares:
+        row, column = candidate.physical
+        if (
+            row not in range(8)
+            or column not in range(8)
+            or not all(
+                0.0 <= value <= 1.0
+                for value in (
+                    candidate.occupancy_probability,
+                    candidate.piece_colour_probability,
+                    candidate.change_score,
+                    candidate.uncertainty_score,
+                    candidate.novelty_score,
+                    candidate.priority,
+                )
+            )
+        ):
+            raise ValueError("Invalid interesting-square candidate.")
+        crop, valid = view.square(row, column)
+        if coverage(valid) < 0.99:
+            raise ValueError(
+                "Interesting-square crop has less than 99% camera coverage."
+            )
+        logical = rotate_square(row, column, (-capture.turns) % 4)
+        samples.append(VisionSample(
+            "occupancy",
+            "unknown",
+            {"crop": crop, "valid": valid},
+            {
+                "schema_version": 1,
+                "source": "interesting-square-candidate",
+                "label_source": "unreviewed-candidate",
+                "label_strength": "unreviewed-candidate",
+                "captured_at": captured_at,
+                "physical_square": [row, column],
+                "algebraic_square": square_name(logical),
+                "quarter_turns": capture.turns,
+                "square_colour": (
+                    "light"
+                    if (row + column) % 2
+                    == capture.light_square_parity
+                    else "dark"
+                ),
+                "piece_colour": "unknown",
+                "piece_colour_source": "unreviewed",
+                "piece_type": "unknown",
+                "piece_type_source": "unreviewed",
+                "occupancy_ai_probability": (
+                    candidate.occupancy_probability
+                ),
+                "occupancy_ai_threshold": capture.occupancy_threshold,
+                "occupancy_ai_model_digest": (
+                    capture.occupancy_model_digest
+                ),
+                "piece_colour_ai_white_probability": (
+                    candidate.piece_colour_probability
+                ),
+                "piece_colour_ai_confidence_threshold": (
+                    capture.piece_colour_confidence_threshold
+                ),
+                "piece_colour_ai_model_digest": (
+                    capture.piece_colour_model_digest
+                ),
+                "candidate_change_score": candidate.change_score,
+                "candidate_uncertainty_score": (
+                    candidate.uncertainty_score
+                ),
+                "candidate_novelty_score": candidate.novelty_score,
+                "candidate_priority": candidate.priority,
+                "valid_fraction": coverage(valid),
+                "transform": view.transform.tolist(),
+                "camera_grid": capture.grid.tolist(),
+                "pixels_per_square": view.pixels_per_square,
+                "projector_state": "black",
+                "board_illumination_percent": (
+                    capture.board_illumination_percent
+                ),
+                "collection_phase": 1,
+                "setup_id": "interesting-square-candidates",
                 "full_position_snapshot": False,
             },
             session,
@@ -217,6 +415,8 @@ def occupancy_samples(
 ) -> list[VisionSample]:
     if capture.turns not in range(4):
         raise ValueError("Invalid board orientation.")
+    if capture.light_square_parity not in (0, 1):
+        raise ValueError("Invalid light-square parity.")
     if not 0 <= capture.board_illumination_percent <= 100:
         raise ValueError("Invalid board-illumination percentage.")
     view = normalize_view(capture.frame, capture.grid)
@@ -265,7 +465,12 @@ def occupancy_samples(
                     ) if condition
                 ],
                 "parity": (physical[0] + physical[1]) % 2,
-                "square_colour": "light" if (row + column) % 2 == 0 else "dark",
+                "square_colour": (
+                    "light"
+                    if (physical[0] + physical[1]) % 2
+                    == capture.light_square_parity
+                    else "dark"
+                ),
                 "piece_colour": "none" if piece is None else (
                     "white" if piece.isupper() else "black"
                 ),
@@ -309,7 +514,8 @@ class VisionCollector:
         self.jobs: Queue[tuple[
             int,
             str,
-            Capture | HandCapture | AiOccupancyCapture | RecordedDemo | EndGame,
+            Capture | HandCapture | InterestingSquareCapture | RecordedDemo
+            | EndGame,
         ]] = Queue(
             maxsize=queue_size
         )
@@ -335,7 +541,8 @@ class VisionCollector:
     def _submit(
         self,
         kind: str,
-        value: Capture | HandCapture | AiOccupancyCapture | RecordedDemo | EndGame,
+        value: Capture | HandCapture | InterestingSquareCapture
+        | RecordedDemo | EndGame,
     ) -> None:
         if not self.active:
             return
@@ -355,8 +562,11 @@ class VisionCollector:
     def hand(self, capture: HandCapture) -> None:
         self._submit("hand", capture)
 
-    def ai_occupancy(self, capture: AiOccupancyCapture) -> None:
-        self._submit("ai-occupancy", capture)
+    def interesting_squares(
+        self,
+        capture: InterestingSquareCapture,
+    ) -> None:
+        self._submit("interesting-squares", capture)
 
     def recorded_demo(
         self, frame: ImageArray, grid: FloatArray, turns: int | None = None,
@@ -440,6 +650,7 @@ class VisionCollector:
 
     def _run(self) -> None:
         last_hand: bool | None = None
+        last_hand_view: tuple[np.ndarray, np.ndarray] | None = None
         sequence = 0
         try:
             self._apply_deletions()
@@ -447,6 +658,7 @@ class VisionCollector:
                 while not self.controls.empty():
                     _, reason = self.controls.get_nowait()
                     last_hand = None
+                    last_hand_view = None
                     self._discard_session(reason)
                 if self.stopped.is_set():
                     break
@@ -482,6 +694,17 @@ class VisionCollector:
                         if min(edges.values()) < 0.99:
                             raise ValueError("Hand ring has less than 99% edge coverage.")
                         image, mask = current.ring()
+                        comparison_view = _hand_comparison_view(image, mask)
+                        if (
+                            value.uncertain
+                            and not value.deduplicate
+                            and last_hand_view is not None
+                            and not _hand_observation_changed(
+                                last_hand_view,
+                                comparison_view,
+                            )
+                        ):
+                            continue
                         images = {"current": image, "current_valid": mask}
                         metadata: dict[str, object] = {
                             "label_source": "deterministic-black-board-gate",
@@ -508,79 +731,24 @@ class VisionCollector:
                             ),
                             images, metadata, self.session,
                         )], self.quota_bytes)
+                        last_hand_view = comparison_view
                         if value.deduplicate:
                             last_hand = value.crossing
-                        self.messages.put("Stored hand-gate transition for review.")
+                        self.messages.put("Stored hand observation for review.")
                     elif (
-                        kind == "ai-occupancy"
-                        and isinstance(value, AiOccupancyCapture)
+                        kind == "interesting-squares"
+                        and isinstance(value, InterestingSquareCapture)
                     ):
-                        if (
-                            len(value.probabilities) != 64
-                            or value.turns not in range(4)
-                            or not 0.0 < value.threshold < 1.0
-                        ):
-                            raise ValueError(
-                                "Invalid Occupancy AI proposal capture."
-                            )
-                        view = normalize_view(value.frame, value.grid)
-                        captured_at = utc_now()
-                        samples: list[VisionSample] = []
-                        for physical, probability in zip(
-                            (
-                                (row, column)
-                                for row in range(8)
-                                for column in range(8)
-                            ),
-                            value.probabilities,
-                            strict=True,
-                        ):
-                            if not 0.0 <= probability <= 1.0:
-                                raise ValueError(
-                                    "Invalid Occupancy AI probability."
-                                )
-                            crop, valid = view.square(*physical)
-                            logical = rotate_square(
-                                physical[0],
-                                physical[1],
-                                (-value.turns) % 4,
-                            )
-                            samples.append(VisionSample(
-                                "occupancy",
-                                (
-                                    "occupied"
-                                    if probability >= value.threshold
-                                    else "empty"
-                                ),
-                                {"crop": crop, "valid": valid},
-                                {
-                                    "schema_version": 1,
-                                    "source": "occupancy-ai-proposal",
-                                    "label_source": "occupancy-ai-proposal",
-                                    "label_strength": "unreviewed-proposal",
-                                    "captured_at": captured_at,
-                                    "physical_square": list(physical),
-                                    "algebraic_square": square_name(logical),
-                                    "quarter_turns": value.turns,
-                                    "valid_fraction": coverage(valid),
-                                    "transform": view.transform.tolist(),
-                                    "camera_grid": value.grid.tolist(),
-                                    "pixels_per_square": view.pixels_per_square,
-                                    "model_probability": probability,
-                                    "model_threshold": value.threshold,
-                                    "model_digest": value.model_digest,
-                                    "projector_state": "black",
-                                    "collection_phase": self.phase,
-                                    "setup_id": self.setup_id,
-                                    "full_position_snapshot": True,
-                                },
-                                self.session,
-                            ))
-                        self.dataset.save(samples, self.quota_bytes)
-                        self.messages.put(
-                            f"Stored {len(samples)} unreviewed Occupancy AI "
-                            f"proposal(s). {self.dataset.summary()}"
+                        samples = interesting_square_samples(
+                            value,
+                            self.session,
                         )
+                        if samples:
+                            self.dataset.save(samples, self.quota_bytes)
+                            self.messages.put(
+                                f"Stored {len(samples)} interesting square "
+                                f"candidate(s). {self.dataset.summary()}"
+                            )
                     elif kind == "demo" and isinstance(value, RecordedDemo):
                         if value.turns is not None and (
                             type(value.turns) is not int or value.turns not in range(4)

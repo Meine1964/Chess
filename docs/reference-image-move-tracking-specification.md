@@ -512,10 +512,12 @@ An accepted move shall be applied atomically:
 6. Persist the logical position and reference metadata.
 7. Return to `watching`.
 
-Offline legal play shall project the accepted source and destination for
-exactly 0.5 seconds after the move and its new reference have been committed.
-The marking may include the optional next-turn dot. Ordinary move verification
-shall remain paused while the marking is visible. After 0.5 seconds, the
+Offline legal play shall project the accepted source and destination in
+saturated green for exactly 0.5 seconds after the move and its new reference
+have been committed. The green marking is painted over the configured board
+illumination and remains authoritative when illumination is 100%. The marking
+may include the optional next-turn dot. Ordinary move verification shall
+remain paused while the marking is visible. After 0.5 seconds, the
 projector shall return to black and verification shall remain paused until
 camera frames confirm that projector black has settled: frames from the first
 400 ms are discarded, then three consecutive stable black-projector

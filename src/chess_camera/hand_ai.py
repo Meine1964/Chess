@@ -3,8 +3,8 @@
 import hashlib
 import json
 from dataclasses import dataclass
-from itertools import combinations
 from pathlib import Path
+from typing import Sequence
 
 import cv2
 import numpy as np
@@ -114,38 +114,71 @@ def select_threshold(
     )
 
 
-def choose_validation_sessions(
+def choose_validation_groups(
     samples: list[tuple[str, str]],
     *,
     target_fraction: float = 0.20,
 ) -> frozenset[str]:
-    sessions = sorted({session for session, _ in samples})
-    if len(sessions) < 2:
-        raise ValueError("Session-grouped validation requires at least two sessions.")
+    groups = sorted({group for group, _ in samples})
+    if len(groups) < 2:
+        raise ValueError(
+            "Capture-day-grouped validation requires at least two days."
+        )
     total = len(samples)
     total_crossing = sum(label == "crossing" for _, label in samples)
     target_count = total * target_fraction
     target_ratio = total_crossing / total
-    best: tuple[float, tuple[str, ...]] | None = None
-    for count in range(1, len(sessions)):
-        for selected in combinations(sessions, count):
-            selected_set = set(selected)
-            rows = [
-                label for session, label in samples
-                if session in selected_set
-            ]
-            if not rows or len(set(rows)) < 2:
-                continue
-            score = (
-                abs(len(rows) - target_count) / total
-                + abs(rows.count("crossing") / len(rows) - target_ratio)
+    summaries = {
+        group: (
+            sum(row_group == group for row_group, _label in samples),
+            sum(
+                row_group == group and label == "crossing"
+                for row_group, label in samples
+            ),
+        )
+        for group in groups
+    }
+    beam: dict[tuple[int, int], tuple[str, ...]] = {(0, 0): ()}
+    for group, (group_total, group_crossing) in summaries.items():
+        expanded = dict(beam)
+        for (count, crossing), selected in beam.items():
+            key = (
+                count + group_total,
+                crossing + group_crossing,
             )
-            candidate = (score, selected)
-            if best is None or candidate < best:
-                best = candidate
-    if best is None:
+            candidate = (*selected, group)
+            previous = expanded.get(key)
+            if previous is None or candidate < previous:
+                expanded[key] = candidate
+        if len(expanded) > 4096:
+            beam = dict(sorted(
+                expanded.items(),
+                key=lambda item: (
+                    abs(item[0][0] - target_count) / total,
+                    (
+                        abs(item[0][1] / item[0][0] - target_ratio)
+                        if item[0][0]
+                        else 1.0
+                    ),
+                    item[1],
+                ),
+            )[:4096])
+        else:
+            beam = expanded
+    candidates = [
+        (
+            (
+                abs(count - target_count) / total
+                + abs(crossing / count - target_ratio)
+            ),
+            selected,
+        )
+        for (count, crossing), selected in beam.items()
+        if crossing > 0 and count - crossing > 0
+    ]
+    if not candidates:
         raise ValueError("Could not create a class-complete validation split.")
-    return frozenset(best[1])
+    return frozenset(min(candidates)[1])
 
 
 class HandAiModel:
@@ -180,16 +213,32 @@ class HandAiModel:
             raise ValueError(f"Hand AI model could not be loaded: {error}") from error
         self.threshold = float(threshold)
         self.edge_case_logit_margin = float(margin)
+        self.model_digest = str(digest)
 
     def predict(self, image: ImageArray, valid: Mask) -> float:
-        tensor = prepare_hand_input(image, valid)
-        self._network.setInput(tensor[None, :, :, :])
+        return self.predict_batch([(image, valid)])[0]
+
+    def predict_batch(
+        self,
+        samples: Sequence[tuple[ImageArray, Mask]],
+    ) -> list[float]:
+        if not samples:
+            return []
+        tensor = np.stack([
+            prepare_hand_input(image, valid)
+            for image, valid in samples
+        ])
+        self._network.setInput(tensor)
         try:
             output = self._network.forward()
         except cv2.error as error:
             raise ValueError(f"Hand AI inference failed: {error}") from error
-        logit = float(np.asarray(output).reshape(-1)[0])
-        return float(1.0 / (1.0 + np.exp(-np.clip(logit, -30.0, 30.0))))
+        logits = np.asarray(output, dtype=np.float32).reshape(-1)
+        if len(logits) != len(samples):
+            raise ValueError("Hand AI returned an unexpected batch size.")
+        return (
+            1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+        ).astype(float).tolist()
 
     def is_edge_case(
         self,

@@ -91,6 +91,11 @@ choice persists and defaults to off.
   is shown regardless of the setting; the focus dialog also draws the
   saved-board guide outline. When the dialog closes or the projector output
   changes, the physical position returns if the setting is off.
+- Camera acquisition and all detection consumers continue at the camera's
+  available rate, but live-preview conversion, smooth scaling, and drawing are
+  limited to at most 10 frames per second. Each preview refresh uses the newest
+  available frame; preview throttling must not queue stale frames or change
+  calibration, alignment, occupancy, or move-tracking input.
 - Snapshots, calibration clearance views, and other frozen still images are
   shown regardless of the setting. **Resume live camera** returns to the live
   preview or physical position according to the setting.
@@ -102,6 +107,8 @@ choice persists and defaults to off.
    the runtime state reports tick and detector timings.
 3. The focus dialog shows the live preview with the preview setting off.
 4. The preview setting persists across restarts.
+5. A 30 FPS camera causes at most 10 live-preview renders per second while
+   detection continues to receive every delivered frame.
 
 ### 4.4 Implementation status
 
@@ -109,8 +116,10 @@ Implemented. `src/chess_camera/detection_timing.py` provides the rolling
 statistics and latency measurement. The board-edge detector and the reference
 tracker expose their observation count, last observation duration, and, for
 the tracker, last state; `CameraWindow` measures each occupancy tick around
-the unchanged occupancy logic. Focused tests cover the statistics, the latency
-rules, the detector timing properties, and the preview gating.
+the unchanged occupancy logic. Live preview rendering is driven by a 100 ms
+timer from the latest decoded frame rather than by every camera-frame callback.
+Focused tests cover the statistics, the latency rules, the detector timing
+properties, and the preview gating and refresh behavior.
 
 Hardware baseline with the preview off (50 ticks, three Offline moves):
 occupancy tick mean 99 ms (max 391 ms), tick period mean 190 ms (max

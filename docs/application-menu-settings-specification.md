@@ -111,8 +111,10 @@ See [Neural vision data and recognition](./neural-vision-data-and-recognition-sp
   [move-detection-performance-specification.md](move-detection-performance-specification.md).
 - **Reset pieces to starting position**, visible only when automatic
   starting-position reset is disabled.
-- **Reconcile physical board**, dynamically renamed to **Stop reconciliation**
-  while reconciliation is active.
+- **Reconcile physical board** is temporarily disabled while reconciliation is
+  under further development. Its implementation remains available for later
+  re-enablement. Automatic reconciliation entry points are disabled by the
+  same feature gate, and no reconciliation marks are projected.
 
 ### 2.3 Game
 
@@ -250,8 +252,9 @@ menu actions.
   authoritative. Unknown squares keep the snapshot provisional. The former
   deterministic occupancy classifier is not used as a fallback.
 - The same menu shall contain **Retrain Occupancy AI...**. It starts the
-  session-grouped DirectML trainer in a separate process using the current
-  interpreter and shows complete progress/output in a modeless window. The
+  adaptive DirectML trainer with its fixed historical validation benchmark in
+  a separate process using the current interpreter and shows complete
+  progress/output in a modeless window. The
   action is unavailable during collection, an Occupancy AI live test, or
   another training run. Failure or cancellation preserves the current model;
   success becomes active the next time the live test is enabled.
@@ -445,7 +448,8 @@ interaction rows.
 ## 6. Acceptance Criteria
 
 1. Every former main-window button is available as a menu action.
-2. Menu action text and enabled state follow the existing command state.
+2. Menu action text and enabled state follow the existing command state,
+   except that **Reconcile physical board** remains disabled.
 3. The active rules mode and active Lichess game are represented by checked
    menu actions.
 4. File > Settings supports Apply, OK, and Cancel semantics for device and
@@ -453,8 +457,9 @@ interaction rows.
    setup is selected in Diagnostics.
 5. No operational button grid or device/rules selector remains in the main
    interaction panel.
-6. Existing camera, projector, calibration, game, reconciliation, and Lichess
-   behavior remains unchanged.
+6. Existing camera, projector, calibration, game, and Lichess behavior remains
+   unchanged except that manual and automatic reconciliation are temporarily
+   disabled.
 7. Text in the lower-left interaction panel is rendered at no less than
    12 points.
 8. Camera, projector, the last Offline game, diagnostic snapshots, and exact

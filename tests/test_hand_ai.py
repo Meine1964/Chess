@@ -1,5 +1,6 @@
 import hashlib
 import json
+from time import monotonic
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ from src.chess_camera.hand_ai import (
     HAND_AI_DIAGNOSTIC_THRESHOLD,
     HandAiModel,
     binary_metrics,
-    choose_validation_sessions,
+    choose_validation_groups,
     prepare_hand_input,
     select_threshold,
 )
@@ -28,7 +29,7 @@ def test_prepare_hand_input_adds_exact_validity_channel() -> None:
     assert np.all(prepared[3, :, MODEL_INPUT_SIZE // 2:] == 1)
 
 
-def test_session_split_is_grouped_balanced_and_deterministic() -> None:
+def test_group_split_is_balanced_and_deterministic() -> None:
     samples = [
         ("a", "clear"), ("a", "crossing"),
         ("b", "clear"), ("b", "clear"),
@@ -36,11 +37,30 @@ def test_session_split_is_grouped_balanced_and_deterministic() -> None:
         ("d", "clear"), ("d", "crossing"),
         ("e", "clear"), ("e", "crossing"),
     ]
-    selected = choose_validation_sessions(samples)
-    assert selected == choose_validation_sessions(samples)
-    labels = [label for session, label in samples if session in selected]
+    selected = choose_validation_groups(samples)
+    assert selected == choose_validation_groups(samples)
+    labels = [label for group, label in samples if group in selected]
     assert set(labels) == {"clear", "crossing"}
     assert selected != frozenset({"a", "b", "c", "d", "e"})
+
+
+def test_hand_group_split_remains_bounded_for_many_groups() -> None:
+    samples = [
+        (f"session-{session:02d}", label)
+        for session in range(40)
+        for label in ("clear", "crossing")
+        for _index in range(4)
+    ]
+
+    started = monotonic()
+    selected = choose_validation_groups(samples)
+
+    assert monotonic() - started < 2.0
+    labels = [
+        label for session, label in samples
+        if session in selected
+    ]
+    assert set(labels) == {"clear", "crossing"}
 
 
 def test_threshold_prioritizes_recall_and_reports_safety_errors() -> None:

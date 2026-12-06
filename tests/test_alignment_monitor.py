@@ -91,6 +91,38 @@ def test_monitor_remaps_after_board_movement() -> None:
     )
 
 
+def test_monitor_retains_mapping_until_board_returns_to_projector() -> None:
+    monitor = AlignmentMonitor(BoardDetector())
+    lost_messages: list[str] = []
+    status_messages: list[str] = []
+    updated_mappings: list[object] = []
+    monitor.alignment_lost.connect(lost_messages.append)
+    monitor.status_changed.connect(status_messages.append)
+    monitor.mapping_updated.connect(
+        lambda mapping, _displacement: updated_mappings.append(mapping)
+    )
+    monitor.configure(_result(), (100, 100))
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    outside = _detection(offset_x=20)
+    for _check in range(4):
+        monitor._check_completed(monitor._generation, outside, frame)
+
+    assert not lost_messages
+    assert not updated_mappings
+    assert "retaining the last valid mapping" in status_messages[-1]
+
+    returned = _detection(offset_x=5)
+    monitor._check_completed(monitor._generation, returned, frame)
+
+    assert not lost_messages
+    assert len(updated_mappings) == 1
+    np.testing.assert_allclose(
+        updated_mappings[0].camera_grid,
+        returned.grid_points,
+    )
+
+
 def test_monitor_ignores_temporary_board_occlusion() -> None:
     monitor = AlignmentMonitor(BoardDetector())
     lost_messages: list[str] = []

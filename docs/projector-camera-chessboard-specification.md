@@ -215,7 +215,9 @@ illumination level shall be configurable from 0% through 100% in Settings,
 default to 20%, apply immediately, and persist across restarts. A value of 0%
 restores the previous black-board behavior. Calibration black references and
 calibration patterns shall suppress this fill so their pixel values remain
-authoritative.
+authoritative. Gameplay markings are painted after the fill: accepted legal
+move squares use saturated green, while illegal and correction squares retain
+saturated red, including at 100% illumination.
 
 ### FR-3: Board detection
 
@@ -530,6 +532,18 @@ blocks move registration on the black board while an arm crosses the edge.
   `board-edge-gate-released` transitions with the camera image and component
   measurements, including the largest inner-square coverage fraction, and
   expose the gate state in runtime state.
+- Calibration status labels distinguish availability from verification:
+  - **Camera calibration: OK** is green only after the current live camera
+    grid has been verified. A newly loaded saved mapping remains amber
+    **UNVERIFIED** until that check succeeds.
+  - **Projector calibration: OK** is green only when the current live camera
+    grid is verified and the active calibration includes successful
+    independent validation targets. Pattern-only and Gray-code-without-dots
+    results remain amber **UNVERIFIED**, even though they may be used and
+    saved.
+  - A failed candidate calibration that retains the previous active mapping
+    restores the evidence-based state of that mapping; it shall not force an
+    unvalidated mapping to green or call it verified.
 - Camera framing: the gate's two-square band must lie inside the camera
   picture; where the picture cuts it off, the picture edge acts as the band's
   outer rim, so a piece outline reaching that picture edge can block like an
@@ -548,10 +562,12 @@ blocks move registration on the black board while an arm crosses the edge.
   The alignment monitor's small remaps are not checked; the clipping fallback
   covers them.
 - Show the framing result as a third status label beside the camera and
-  projector calibration labels: "Camera framing: OK" in green, with the
-  visible square widths per picture edge as tooltip; "Camera framing: TOO
-  TIGHT" in red, with the warning as tooltip; grey "NOT CALIBRATED" while no
-  calibration is active or the camera grid is not yet known.
+  projector calibration labels: "Camera framing: OK" in green only after live
+  camera-grid verification, with the visible square widths per picture edge
+  as tooltip; amber "UNVERIFIED" when a saved in-frame grid is awaiting live
+  verification; "Camera framing: TOO TIGHT" in red, with the warning as
+  tooltip; grey "NOT CALIBRATED" while no calibration is active or the camera
+  grid is not yet known.
 - In the focus and pointing step, when the saved camera grid is shown as a
   guide, and in the "Show focus pattern" preview, using the active
   calibration's camera grid, draw the board outline and also the required

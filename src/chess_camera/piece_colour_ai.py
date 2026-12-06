@@ -15,7 +15,6 @@ from .chess_position import Square
 from .occupancy_ai import (
     MODEL_CHANNELS,
     MODEL_INPUT_SIZE,
-    choose_occupancy_session_splits,
     prepare_occupancy_input,
 )
 from .vision_data import Mask, normalize_view
@@ -125,19 +124,6 @@ def select_piece_colour_threshold(
             -item[0],
         ),
     )
-
-
-def choose_piece_colour_session_splits(
-    samples: list[tuple[str, str]],
-) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
-    mapped = [
-        (session, "occupied" if label == "white" else "empty")
-        for session, label in samples
-        if label in ("white", "black")
-    ]
-    if len(mapped) != len(samples):
-        raise ValueError("Piece-colour splits require white/black labels.")
-    return choose_occupancy_session_splits(mapped)
 
 
 class PieceColourAiModel:

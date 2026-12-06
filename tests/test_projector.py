@@ -11,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from src.chess_camera.projector import (
     DEFAULT_BOARD_ILLUMINATION_PERCENT,
+    PROJECTED_FOREGROUND,
     PROJECTED_LEGAL_MOVE,
     PROJECTED_ON_DARK_SQUARE,
     PROJECTED_ILLEGAL_MOVE,
@@ -105,6 +106,26 @@ def test_projector_illuminates_complete_board_at_configured_level(
     application.processEvents()
 
     assert window.grab().toImage().pixelColor(160, 90).red() == 89
+
+    window.set_board_illumination_percent(100)
+    window.show_move(
+        (2, 2),
+        (4, 5),
+        source_is_light=True,
+        destination_is_light=False,
+    )
+    application.processEvents()
+
+    move_image = window.grab().toImage()
+    assert move_image.pixelColor(130, 60) == PROJECTED_LEGAL_MOVE
+    assert move_image.pixelColor(150, 60) == PROJECTED_FOREGROUND
+
+    window.show_illegal_square(2, 2)
+    application.processEvents()
+
+    illegal_image = window.grab().toImage()
+    assert illegal_image.pixelColor(130, 60) == PROJECTED_ILLEGAL_MOVE
+    assert illegal_image.pixelColor(150, 60) == PROJECTED_FOREGROUND
 
 
 def test_calibration_suppression_makes_illuminated_board_black(
@@ -315,11 +336,11 @@ def test_edge_activity_dot_is_projected_outside_h4_in_every_mode(
 
     window.set_edge_activity_indicator(True)
     application.processEvents()
-    assert window.grab().toImage().pixelColor(295, 99) == PROJECTED_LEGAL_MOVE
+    assert window.grab().toImage().pixelColor(295, 99) == PROJECTED_FOREGROUND
 
     window.show_square(2, 3)
     application.processEvents()
-    assert window.grab().toImage().pixelColor(295, 99) == PROJECTED_LEGAL_MOVE
+    assert window.grab().toImage().pixelColor(295, 99) == PROJECTED_FOREGROUND
 
 
 def test_edge_clock_polygons_follow_logical_a_file_orientation() -> None:
@@ -954,7 +975,7 @@ def test_projector_renders_patterns_and_calibrated_squares(
         promotion_image = window.grab().toImage()
     assert window.output_mode == "promotion_confirmation"
     assert promotion_image.pixelColor(295, 169).red() > 150
-    assert promotion_image.pixelColor(115, 11) == PROJECTED_LEGAL_MOVE
+    assert promotion_image.pixelColor(115, 11) == PROJECTED_FOREGROUND
     rendered_pieces = [
         call.args[2] for call in draw_promotion_glyph.call_args_list
     ]

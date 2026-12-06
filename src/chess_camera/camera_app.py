@@ -178,6 +178,8 @@ _PROJECTOR_LABEL_SETTING = "projector/screen_label"
 _BOARD_ILLUMINATION_SETTING = "projector/board_illumination_percent"
 _SAVE_DIAGNOSTICS_SETTING = "diagnostics/save_snapshots"
 _LIVE_PREVIEW_SETTING = "camera/live_preview"
+_LIVE_PREVIEW_INTERVAL_MILLISECONDS = 100
+_RECONCILIATION_ENABLED = False
 _LIVE_PREVIEW_OFF_TEXT = (
     "Live preview is off. Enable it with Camera > Show live preview."
 )
@@ -193,6 +195,10 @@ _CALIBRATION_FAILURE_INSTRUCTIONS = {
         "The board is not entirely within the camera view. Point the camera "
         "so the whole board, including its border, is visible and nothing "
         f"covers it, {_CALIBRATION_AGAIN}"
+    ),
+    FAILURE_CLEAR_PIECES: (
+        "Too many pieces prevent the board lattice from being detected. "
+        f"Remove all pieces from the board, {_CALIBRATION_AGAIN}"
     ),
     FAILURE_BOARD_OUTSIDE_PROJECTOR: (
         "The board is not entirely inside the projected image. Move the "
@@ -628,20 +634,16 @@ def _physical_promotion_edge(
     move: tuple[tuple[int, int], tuple[int, int]],
     board_quarter_turns: int,
 ) -> PromotionEdge:
-    straight_destination = rotate_square(
-        move[1][0],
-        move[0][1],
-        board_quarter_turns,
-    )
-    if straight_destination[0] == 0:
-        return "top"
-    if straight_destination[0] == 7:
-        return "bottom"
-    if straight_destination[1] == 0:
-        return "left"
-    if straight_destination[1] == 7:
-        return "right"
-    raise ValueError("Promotion destination is not on a physical board edge.")
+    destination_row = move[1][0]
+    if destination_row == 0:
+        player_color: PlayerColor = "white"
+    elif destination_row == 7:
+        player_color = "black"
+    else:
+        raise ValueError(
+            "Promotion destination is not on a promotion rank."
+        )
+    return _physical_player_edge(player_color, board_quarter_turns)
 
 
 def _physical_player_edge(
@@ -1829,6 +1831,10 @@ class CameraWindow(QMainWindow):
         self._reconcile_button.triggered.connect(
             self._toggle_physical_reconciliation
         )
+        self._reconcile_button.setToolTip(
+            "Temporarily unavailable while reconciliation is under "
+            "development."
+        )
         self._reconcile_button.setEnabled(False)
         self._lichess_connection_button = QPushButton(
             "Connect",
@@ -2294,6 +2300,14 @@ class CameraWindow(QMainWindow):
         self._occupancy_timer.timeout.connect(self._timed_occupancy_tick)
         self._occupancy_timer.timeout.connect(self._refresh_lichess_layout)
         self._occupancy_timer.start()
+        self._live_preview_timer = QTimer(self)
+        self._live_preview_timer.setInterval(
+            _LIVE_PREVIEW_INTERVAL_MILLISECONDS
+        )
+        self._live_preview_timer.timeout.connect(
+            self._refresh_live_preview
+        )
+        self._live_preview_timer.start()
         self._lichess_clock_timer = QTimer(self)
         self._lichess_clock_timer.setInterval(250)
         self._lichess_clock_timer.timeout.connect(
@@ -3463,6 +3477,12 @@ class CameraWindow(QMainWindow):
                 screen_geometry.width(),
                 screen_geometry.height(),
                 completion_stage=completion_stage,
+                verified_camera_grid=(
+                    self._calibration_result.mapping.camera_grid
+                    if self._calibration_result is not None
+                    and self._camera_geometry_ready
+                    else None
+                ),
             )
         except (RuntimeError, ValueError) as error:
             self._projector_window.show_black()
@@ -3791,15 +3811,9 @@ class CameraWindow(QMainWindow):
             )
         ):
             self._alignment_monitor.set_black()
-            self._set_calibration_indicator(
-                self._projector_calibration_indicator,
-                "Projector calibration",
-                "ok",
-                f"{operation} failed: {message} "
-                "The previous verified mapping was retained.",
-            )
+            CameraWindow._refresh_calibration_indicators(self)
             status = (
-                f"{operation} failed: {message} The previous verified "
+                f"{operation} failed: {message} The previous active "
                 "mapping remains active."
             )
             if self._calibrator.adaptive_cropped_mode:
@@ -3831,7 +3845,7 @@ class CameraWindow(QMainWindow):
                 CameraWindow._show_calibration_failure_dialog(
                     self,
                     "Projector calibration failed",
-                    f"{message} The previous verified mapping remains active.",
+                    f"{message} The previous mapping remains active.",
                     action,
                 )
             return
@@ -4115,6 +4129,9 @@ class CameraWindow(QMainWindow):
         self._board_orientation_needs_detection = True
         self._piece_side_orientation_needs_detection = True
         self._suspend_selected_square()
+        self._projector_window.set_calibration_overlays_suppressed(
+            not live_verified
+        )
         self._reset_occupancy(
             "Occupancy stabilizing with the verified calibration."
             if live_verified
@@ -4126,7 +4143,8 @@ class CameraWindow(QMainWindow):
         self._board_widget.setEnabled(True)
         self._reset_pieces_button.setEnabled(True)
         self._reconcile_button.setEnabled(
-            self._piece_synchronizer.initialized
+            _RECONCILIATION_ENABLED
+            and self._piece_synchronizer.initialized
         )
         self._show_grid_button.setEnabled(True)
         self._show_squares_button.setEnabled(True)
@@ -4143,16 +4161,7 @@ class CameraWindow(QMainWindow):
             camera_changed=camera_changed,
             recovery_occupied_squares=recovery_occupied_squares,
         )
-        self._set_calibration_indicator(
-            self._camera_calibration_indicator,
-            "Camera calibration",
-            "ok",
-        )
-        self._set_calibration_indicator(
-            self._projector_calibration_indicator,
-            "Projector calibration",
-            "ok",
-        )
+        CameraWindow._refresh_calibration_indicators(self)
 
     def _invalidate_calibration(self) -> None:
         CameraWindow._cancel_pending_alignment_mapping(self)
@@ -4199,6 +4208,7 @@ class CameraWindow(QMainWindow):
     ) -> None:
         appearances = {
             "ok": ("OK", "#2e7d32"),
+            "unverified": ("UNVERIFIED", "#ef6c00"),
             "error": ("ERROR", "#c62828"),
             "tight": ("TOO TIGHT", "#c62828"),
             "unknown": ("NOT CALIBRATED", "#616161"),
@@ -4210,6 +4220,44 @@ class CameraWindow(QMainWindow):
             "border-radius: 4px; padding: 5px 9px;"
         )
         label.setToolTip(detail)
+
+    def _refresh_calibration_indicators(self) -> None:
+        result = self._calibration_result
+        if result is None:
+            return
+        live_verified = self._camera_geometry_ready
+        validation = getattr(result, "validation", None)
+        self._set_calibration_indicator(
+            self._camera_calibration_indicator,
+            "Camera calibration",
+            "ok" if live_verified else "unverified",
+            (
+                "The current live camera grid was verified."
+                if live_verified
+                else "A calibration is loaded; live camera-grid verification "
+                "is pending."
+            ),
+        )
+        projector_verified = live_verified and validation is not None
+        if projector_verified:
+            projector_detail = (
+                "The active mapping passed independent projector validation."
+            )
+        elif validation is None:
+            projector_detail = (
+                "The active mapping has no independent projector validation."
+            )
+        else:
+            projector_detail = (
+                "The mapping passed projector validation previously; live "
+                "camera-grid verification is pending."
+            )
+        self._set_calibration_indicator(
+            self._projector_calibration_indicator,
+            "Projector calibration",
+            "ok" if projector_verified else "unverified",
+            projector_detail,
+        )
 
     def _alignment_monitor_status(self, message: str) -> None:
         self._alignment_status.setText(message)
@@ -4326,6 +4374,18 @@ class CameraWindow(QMainWindow):
         if self._camera_geometry_ready:
             return
         self._camera_geometry_ready = True
+        CameraWindow._refresh_calibration_indicators(self)
+        if (
+            self._latest_frame is not None
+            and self._calibration_result is not None
+        ):
+            CameraWindow._warn_camera_framing(
+                self,
+                self._latest_frame.shape[:2],
+                self._calibration_result.mapping.camera_grid,
+                verified=True,
+            )
+        self._projector_window.set_calibration_overlays_suppressed(False)
         self._projector_status.setText(
             "Live camera grid verified against the saved calibration."
         )
@@ -4883,6 +4943,7 @@ class CameraWindow(QMainWindow):
                 self._occupancy_detector.model.threshold,
                 self._occupancy_detector.model.model_digest,
                 self._board_quarter_turns,
+                self._board_illumination_percent,
                 tuple(
                     label == "occupied"
                     for label in update.result.labels.flat
@@ -4908,8 +4969,10 @@ class CameraWindow(QMainWindow):
                 self._complete_starting_position_reset(stable_occupied)
                 return
             if self._reconciliation_requested:
-                self._update_physical_reconciliation(stable_occupied)
-                return
+                if _RECONCILIATION_ENABLED:
+                    self._update_physical_reconciliation(stable_occupied)
+                    return
+                self._cancel_disabled_reconciliation()
             if self._offline_restore_requested:
                 self._update_offline_position_restore(stable_occupied)
                 return
@@ -4920,26 +4983,12 @@ class CameraWindow(QMainWindow):
                 self._board_widget.set_pieces(position_update.position)
                 self._persist_piece_position(position_update.position)
                 self._reconcile_button.setEnabled(
-                    self._piece_synchronizer.initialized
+                    _RECONCILIATION_ENABLED
+                    and self._piece_synchronizer.initialized
                 )
                 self._piece_status.setText(position_update.message)
-                if (
-                    self._piece_synchronizer.initialized
-                    and stable_occupied
-                    == frozenset(self._piece_synchronizer.position)
-                ):
-                    self._reference_move_tracker.set_reference(
-                        self._latest_frame,
-                        self._calibration_result.mapping.camera_grid,
-                        self._board_quarter_turns,
-                    )
-                    self._persist_move_reference()
-                    self._occupancy_status.setText(
-                        "Reference image established; watching for board "
-                        "activity."
-                    )
-                    self._board_widget.set_occupied_squares(stable_occupied)
-                    return
+            if self._ensure_offline_move_reference(stable_occupied):
+                return
         if update.state == "stabilizing":
             self._occupancy_status.setText(
                 f"Occupancy provisional "
@@ -4967,6 +5016,52 @@ class CameraWindow(QMainWindow):
             self._update_reference_move_tracking(
                 frozenset(occupied_ui)
             )
+
+    def _ensure_offline_move_reference(
+        self,
+        stable_occupied: frozenset[tuple[int, int]],
+    ) -> bool:
+        if (
+            self._game_mode != "offline-game"
+            or self._lichess_game_controller is not None
+            or not self._piece_synchronizer.initialized
+            or self._reference_move_tracker.initialized
+        ):
+            return False
+        expected = frozenset(self._piece_synchronizer.position)
+        if stable_occupied != expected:
+            names = ", ".join(
+                square_name(square)
+                for square in sorted(stable_occupied ^ expected)
+            )
+            self._occupancy_status.setText(
+                "Move tracking paused: physical occupancy does not match "
+                "the saved Offline position."
+            )
+            self._piece_status.setText(
+                "Restore the accepted Offline position before moving; "
+                f"check {names}."
+            )
+            return True
+        frame = self._latest_frame
+        calibration = self._calibration_result
+        if frame is None or calibration is None:
+            self._occupancy_status.setText(
+                "Move tracking paused: a calibrated camera frame is "
+                "unavailable."
+            )
+            return True
+        self._reference_move_tracker.set_reference(
+            frame,
+            calibration.mapping.camera_grid,
+            self._board_quarter_turns,
+        )
+        self._persist_move_reference()
+        self._occupancy_status.setText(
+            "Reference image established; watching for board activity."
+        )
+        self._board_widget.set_occupied_squares(stable_occupied)
+        return True
 
     def _detect_automatic_starting_position(
         self,
@@ -5657,6 +5752,12 @@ class CameraWindow(QMainWindow):
                 "Promotion projector is black; waiting for clean evidence."
             )
             return
+        if self._board_edge_gate_blocks():
+            self._promotion_activity_detector.mark_activity()
+            self._occupancy_status.setText(
+                "Promotion choices remain projected during manipulation."
+            )
+            return
         activity_polygons = selection.camera_polygons
         if selection.piece is not None:
             physical_destination = self._physical_board_square(
@@ -5860,6 +5961,10 @@ class CameraWindow(QMainWindow):
             if controller is not None
             else self._piece_synchronizer.position
         )
+        source, destination = selection.move
+        expected_occupied_squares = set(tracking_position)
+        expected_occupied_squares.discard(source)
+        expected_occupied_squares.add(destination)
         signatures = (
             controller.local_move_signatures
             if controller is not None
@@ -5874,6 +5979,7 @@ class CameraWindow(QMainWindow):
                 self._board_quarter_turns,
                 tracking_position,
                 signatures,
+                settled_occupied_squares=expected_occupied_squares,
             )
         except (ValueError, cv2.error) as error:
             self._fail_promotion_selection(
@@ -7023,6 +7129,9 @@ class CameraWindow(QMainWindow):
         )
 
     def _toggle_physical_reconciliation(self) -> None:
+        if not _RECONCILIATION_ENABLED:
+            self._cancel_disabled_reconciliation()
+            return
         if self._reconciliation_requested:
             self._accept_current_physical_reconciliation()
             return
@@ -7093,7 +7202,10 @@ class CameraWindow(QMainWindow):
     def _begin_physical_reconciliation(
         self,
         occupancy_message: str,
-    ) -> None:
+    ) -> bool:
+        if not _RECONCILIATION_ENABLED:
+            self._cancel_disabled_reconciliation()
+            return False
         vision_discontinuity(self, "Physical reconciliation.")
         self._reconciliation_requested = True
         self._reconciliation_blackout_pending = True
@@ -7116,8 +7228,30 @@ class CameraWindow(QMainWindow):
             1000,
             lambda: self._finish_reconciliation_blackout(generation),
         )
+        return True
+
+    def _cancel_disabled_reconciliation(self) -> None:
+        self._reconciliation_requested = False
+        self._reconciliation_blackout_pending = False
+        self._reconciliation_reference_acceptance_pending = False
+        self._reconciliation_blackout_generation += 1
+        self._reconcile_button.setText("Reconcile physical board")
+        self._reconcile_button.setEnabled(False)
+        self._board_widget.set_reconciliation_squares(())
+        if self._projector_window.output_mode == "reconciliation":
+            self._black_projector()
+            self._alignment_monitor.set_black()
+        self._occupancy_status.setText(
+            "Physical reconciliation is temporarily disabled."
+        )
+        self._piece_status.setText(
+            "Reconciliation mismatch projection is temporarily disabled."
+        )
 
     def _start_automatic_lichess_reconciliation(self) -> None:
+        if not _RECONCILIATION_ENABLED:
+            self._cancel_disabled_reconciliation()
+            return
         if (
             self._reconciliation_requested
             or self._reset_to_start_requested
@@ -7573,6 +7707,9 @@ class CameraWindow(QMainWindow):
         if not self._startup_offline_reference_refresh_pending:
             return
         self._startup_offline_reference_refresh_pending = False
+        if not _RECONCILIATION_ENABLED:
+            self._cancel_disabled_reconciliation()
+            return
         self._begin_physical_reconciliation(
             "Restored Offline game; checking physical occupancy against the "
             "saved position."
@@ -7825,11 +7962,11 @@ class CameraWindow(QMainWindow):
         self._reference_move_tracker.reset_activity()
         self._persist_game_state()
         self._update_turn_indicator()
-        self._begin_physical_reconciliation(
+        if self._begin_physical_reconciliation(
             "Current Offline position accepted; preparing a clean move "
             "reference."
-        )
-        self._queue_clean_reconciliation_reference_capture()
+        ):
+            self._queue_clean_reconciliation_reference_capture()
 
     def _begin_offline_position_restore(self, target: LegalGame) -> None:
         vision_discontinuity(self, "Saved Offline position restoration.")
@@ -9696,10 +9833,8 @@ class CameraWindow(QMainWindow):
             self._refresh_pending_lichess_guidance()
 
     def _set_piece_recording_orientation(self, turns: int) -> None:
-        if turns not in (0, 2):
-            raise ValueError(
-                "Piece recording supports only 0° or 180° orientation."
-            )
+        if turns not in (0, 1, 2, 3):
+            raise ValueError("Board orientation must be a quarter-turn count.")
         if self._latest_frame is None or self._calibration_result is None:
             raise ValueError(
                 "A verified live camera frame is required for orientation."
@@ -9889,6 +10024,7 @@ class CameraWindow(QMainWindow):
                 self,
                 (camera_resolution.height(), camera_resolution.width()),
                 saved.result.mapping.camera_grid,
+                verified=False,
             )
         else:
             CameraWindow._set_calibration_indicator(
@@ -9922,6 +10058,8 @@ class CameraWindow(QMainWindow):
         self,
         frame_shape: tuple[int, int],
         camera_grid: FloatArray,
+        *,
+        verified: bool = True,
     ) -> None:
         message, visible_squares = _camera_framing_report(
             frame_shape,
@@ -9931,11 +10069,16 @@ class CameraWindow(QMainWindow):
             CameraWindow._set_calibration_indicator(
                 self._camera_framing_indicator,
                 "Camera framing",
-                "ok",
-                "Square widths visible beyond the board: "
-                + ", ".join(
-                    f"{edge} {squares:.1f}"
-                    for edge, squares in visible_squares.items()
+                "ok" if verified else "unverified",
+                (
+                    "Square widths visible beyond the board: "
+                    + ", ".join(
+                        f"{edge} {squares:.1f}"
+                        for edge, squares in visible_squares.items()
+                    )
+                    if verified
+                    else "The saved grid is in frame; live camera-grid "
+                    "verification is pending."
                 ),
             )
             return
@@ -10308,11 +10451,20 @@ class CameraWindow(QMainWindow):
             if self._current_pixmap is not None:
                 CameraWindow._show_live_preview_off(self)
             return
+
+    def _refresh_live_preview(self) -> None:
+        if (
+            self._snapshot_visible
+            or self._latest_frame is None
+            or not CameraWindow._live_preview_wanted(self)
+        ):
+            return
         guide_grid = CameraWindow._camera_guide_grid(self)
+        frame = self._latest_frame
         self._display_frame(
-            camera_frame
+            frame
             if guide_grid is None
-            else _draw_board_guide(camera_frame, guide_grid)
+            else _draw_board_guide(frame, guide_grid)
         )
         self._detection_status.setText(
             "Live preview. Take a snapshot to detect the board."

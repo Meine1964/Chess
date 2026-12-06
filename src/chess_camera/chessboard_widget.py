@@ -19,8 +19,8 @@ from .chess_position import PieceCode, Position, piece_asset_filename
 LICHESS_LIGHT = QColor("#f0d9b5")
 LICHESS_DARK = QColor("#b58863")
 LICHESS_SELECTED = QColor("#d7da4f")
+LICHESS_LEGAL = QColor("#00ff00")
 LICHESS_ILLEGAL = QColor("#ef5350")
-_LAST_MOVE_LIGHTENING = 135
 _PIECE_ASSET_DIRECTORY = (
     Path(__file__).resolve().parent / "assets" / "pieces" / "cburnett"
 )
@@ -351,10 +351,7 @@ class ChessboardWidget(QWidget):
                     and self._last_move is not None
                     and (row, column) in self._last_move
                 ):
-                    painter.fillRect(
-                        rectangle,
-                        color.lighter(_LAST_MOVE_LIGHTENING),
-                    )
+                    painter.fillRect(rectangle, LICHESS_LEGAL)
                 if (
                     not self._occupancy_only
                     and self._selected_square == (row, column)

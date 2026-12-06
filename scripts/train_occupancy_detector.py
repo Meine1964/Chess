@@ -6,7 +6,8 @@ import json
 import random
 from dataclasses import asdict
 from pathlib import Path
-from typing import Sequence
+from time import perf_counter
+from typing import Mapping, Sequence
 
 import numpy as np
 import onnx
@@ -16,12 +17,21 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
+from scripts.directml_training import (
+    VISION_ARCHITECTURES,
+    BinaryVisionNet,
+    DirectmlAdam,
+    VisionArchitecture,
+    parameter_count,
+)
 from src.chess_camera.occupancy_ai import (
     DEFAULT_MODEL_PATH,
     MODEL_CHANNELS,
     MODEL_INPUT_SIZE,
     MODEL_SCHEMA_VERSION,
-    choose_occupancy_session_splits,
+    OccupancyAiModel,
+    OccupancyMetrics,
+    choose_occupancy_validation_groups,
     occupancy_metrics,
     prepare_occupancy_input,
     select_occupancy_threshold,
@@ -32,70 +42,91 @@ from src.chess_camera.vision_data import StoredSample, VisionDataset
 class OccupancyDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     def __init__(
         self,
-        dataset: VisionDataset,
+        prepared: Mapping[str, torch.Tensor],
         records: Sequence[StoredSample],
-        *,
-        augment: bool,
     ) -> None:
-        self.dataset = dataset
+        self.prepared = prepared
         self.records = list(records)
-        self.augment = augment
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         record = self.records[index]
-        images = self.dataset.images(
-            record.sample_id,
-            roles=("crop", "valid"),
-        )
-        tensor = torch.from_numpy(
-            prepare_occupancy_input(images["crop"], images["valid"])
-        )
-        if self.augment:
-            if torch.rand(()) < 0.5:
-                tensor = torch.flip(tensor, (2,))
-            if torch.rand(()) < 0.5:
-                tensor = torch.flip(tensor, (1,))
-            brightness = 0.80 + 0.40 * torch.rand(())
-            tensor = torch.cat((
-                torch.clamp(tensor[:3] * brightness, 0.0, 1.0),
-                tensor[3:],
-            ))
         target = torch.tensor(
             1.0 if record.label == "occupied" else 0.0,
             dtype=torch.float32,
         )
-        return tensor, target
+        return self.prepared[record.sample_id], target
 
 
-class TinyOccupancyNet(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.features = nn.Sequential(
-            nn.Conv2d(MODEL_CHANNELS, 16, 5, stride=2, padding=2),
-            nn.BatchNorm2d(16),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-            nn.Conv2d(16, 32, 3, stride=2, padding=1),
-            nn.BatchNorm2d(32),
-            nn.ReLU(),
-            nn.Conv2d(32, 64, 3, stride=2, padding=1),
-            nn.BatchNorm2d(64),
-            nn.ReLU(),
+def prepare_occupancy_samples(
+    dataset: VisionDataset,
+    records: Sequence[StoredSample],
+) -> dict[str, torch.Tensor]:
+    total = len(records)
+    interval = max(1, total // 20)
+    prepared: dict[str, torch.Tensor] = {}
+    print(
+        f"Preparing {total} verified occupancy samples once...",
+        flush=True,
+    )
+    started = perf_counter()
+    for index, record in enumerate(records, start=1):
+        images = dataset.images(
+            record.sample_id,
+            roles=("crop", "valid"),
         )
-        self.classifier = nn.Sequential(
-            nn.Linear(64 * 8 * 8, 128),
-            nn.ReLU(),
-            nn.Dropout(0.2),
-            nn.Linear(128, 1),
+        values = prepare_occupancy_input(
+            images["crop"],
+            images["valid"],
         )
+        prepared[record.sample_id] = torch.from_numpy(
+            np.rint(values * 255.0).astype(np.uint8)
+        )
+        if index == 1 or index % interval == 0 or index == total:
+            print(
+                f"  prepared {index}/{total} samples "
+                f"({perf_counter() - started:.1f}s)",
+                flush=True,
+            )
+    return prepared
 
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return self.classifier(
-            self.features(inputs).flatten(1)
-        ).squeeze(1)
+
+def _augment_occupancy_batch(inputs: torch.Tensor) -> torch.Tensor:
+    values = inputs.to(dtype=torch.float32).div_(255.0)
+    horizontal = torch.rand(
+        (len(values), 1, 1, 1),
+    ) < 0.5
+    vertical = torch.rand(
+        (len(values), 1, 1, 1),
+    ) < 0.5
+    values = torch.where(
+        horizontal,
+        torch.flip(values, (3,)),
+        values,
+    )
+    values = torch.where(
+        vertical,
+        torch.flip(values, (2,)),
+        values,
+    )
+    brightness = 0.80 + 0.40 * torch.rand(
+        (len(values), 1, 1, 1),
+    )
+    return torch.cat((
+        torch.clamp(values[:, :3] * brightness, 0.0, 1.0),
+        values[:, 3:],
+    ), dim=1)
+
+
+def _device_inputs(
+    inputs: torch.Tensor,
+    device: torch.device,
+) -> torch.Tensor:
+    if inputs.dtype == torch.uint8:
+        inputs = inputs.to(dtype=torch.float32).div_(255.0)
+    return inputs.to(device)
 
 
 def directml_weighted_binary_cross_entropy(
@@ -119,12 +150,90 @@ def _probabilities(
     model.eval()
     with torch.no_grad():
         for inputs, targets in loader:
-            logits = model(inputs.to(device))
+            logits = model(_device_inputs(inputs, device))
             probabilities.extend(
                 torch.sigmoid(logits).cpu().numpy().tolist()
             )
             labels.extend(targets.to(torch.int64).numpy().tolist())
     return labels, probabilities
+
+
+def choose_historical_validation_ids(
+    records: Sequence[StoredSample],
+) -> frozenset[str]:
+    if not records:
+        raise ValueError("No eligible occupancy samples are available.")
+    oldest_day = min(record.local_capture_day for record in records)
+    historical = [
+        record
+        for record in records
+        if record.local_capture_day == oldest_day
+    ]
+    validation_sessions = choose_occupancy_validation_groups(
+        [
+            (record.session_id, record.label)
+            for record in historical
+        ],
+        len(records) * 0.20,
+    )
+    validation_ids = frozenset(
+        record.sample_id
+        for record in historical
+        if record.session_id in validation_sessions
+    )
+    training_labels = {
+        record.label
+        for record in records
+        if record.sample_id not in validation_ids
+    }
+    if len(training_labels) < 2:
+        raise ValueError("Training split must contain both occupancy classes.")
+    return validation_ids
+
+
+def candidate_preserves_deployed_quality(
+    candidate: OccupancyMetrics,
+    deployed: OccupancyMetrics,
+) -> bool:
+    return (
+        candidate.balanced_accuracy >= deployed.balanced_accuracy - 0.02
+        and candidate.false_occupied_rate
+        <= deployed.false_occupied_rate + 0.02
+    )
+
+
+def evaluate_deployed_model(
+    dataset: VisionDataset,
+    records: Sequence[StoredSample],
+    path: Path,
+) -> OccupancyMetrics | None:
+    if not path.is_file():
+        return None
+    try:
+        model = OccupancyAiModel(path)
+    except ValueError as error:
+        print(
+            f"Deployed-model quality comparison unavailable: {error}",
+            flush=True,
+        )
+        return None
+    labels: list[int] = []
+    probabilities: list[float] = []
+    for offset in range(0, len(records), 32):
+        batch = records[offset : offset + 32]
+        inputs = []
+        for record in batch:
+            images = dataset.images(
+                record.sample_id,
+                roles=("crop", "valid"),
+            )
+            inputs.append((images["crop"], images["valid"]))
+        probabilities.extend(model.predict_batch(inputs))
+        labels.extend(
+            1 if record.label == "occupied" else 0
+            for record in batch
+        )
+    return occupancy_metrics(labels, probabilities, model.threshold)
 
 
 def train(
@@ -133,7 +242,15 @@ def train(
     *,
     epochs: int,
     seed: int,
+    architecture: VisionArchitecture = "baseline",
 ) -> dict[str, object]:
+    total_started = perf_counter()
+    print(
+        "Occupancy training requested: "
+        f"architecture={architecture}, epochs={epochs}, seed={seed}.",
+        flush=True,
+    )
+    print(f"Opening dataset: {dataset_root}", flush=True)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -145,61 +262,120 @@ def train(
         and record.reviewed
         and record.label in ("empty", "occupied")
     ]
-    training_sessions, validation_sessions, test_sessions = (
-        choose_occupancy_session_splits([
-            (record.session_id, record.label) for record in records
-        ])
+    print(
+        f"Eligible reviewed samples: {len(records)}.",
+        flush=True,
     )
+    validation_ids = dataset.training_partition_ids(
+        "occupancy",
+        "validation",
+    )
+    if validation_ids:
+        print(
+            f"Reusing {len(validation_ids)} fixed historical validation samples.",
+            flush=True,
+        )
+    else:
+        validation_ids = dataset.freeze_training_partition(
+            "occupancy",
+            "validation",
+            choose_historical_validation_ids(records),
+        )
+        print(
+            f"Established {len(validation_ids)} fixed historical "
+            "validation samples.",
+            flush=True,
+        )
+    eligible_ids = {record.sample_id for record in records}
+    unavailable_validation = validation_ids - eligible_ids
+    if unavailable_validation:
+        raise ValueError(
+            f"{len(unavailable_validation)} fixed validation sample(s) "
+            "are no longer eligible."
+        )
     training = [
         record
         for record in records
-        if record.session_id in training_sessions
+        if record.sample_id not in validation_ids
     ]
     validation = [
         record
         for record in records
-        if record.session_id in validation_sessions
+        if record.sample_id in validation_ids
     ]
-    test = [
-        record
-        for record in records
-        if record.session_id in test_sessions
-    ]
+    if {record.label for record in training} != {"empty", "occupied"}:
+        raise ValueError("Training split must contain both occupancy classes.")
+    if {record.label for record in validation} != {"empty", "occupied"}:
+        raise ValueError(
+            "Fixed validation split must contain both occupancy classes."
+        )
+    print(
+        "Persistent adaptive split: "
+        f"training={len(training)}, validation={len(validation)} samples.",
+        flush=True,
+    )
+    deployed_metrics = evaluate_deployed_model(
+        dataset,
+        validation,
+        output,
+    )
+    if deployed_metrics is not None:
+        print(
+            "Deployed model on fixed validation: "
+            f"balanced_accuracy={deployed_metrics.balanced_accuracy:.2%}, "
+            f"false_occupied={deployed_metrics.false_occupied_rate:.2%}.",
+            flush=True,
+        )
+    prepared = prepare_occupancy_samples(dataset, records)
+    print("Initializing DirectML model and optimizer...", flush=True)
     device = torch_directml.device()
-    model = TinyOccupancyNet().to(device)
+    model = BinaryVisionNet(MODEL_CHANNELS, architecture).to(device)
+    model_parameters = parameter_count(model)
     occupied = sum(record.label == "occupied" for record in training)
     empty = len(training) - occupied
     positive_weight = torch.tensor(
         empty / max(1, occupied),
         device=device,
     )
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    optimizer = DirectmlAdam(
+        list(model.parameters()),
+        learning_rate=0.001,
+    )
     generator = torch.Generator().manual_seed(seed)
     training_loader = DataLoader(
-        OccupancyDataset(dataset, training, augment=True),
+        OccupancyDataset(prepared, training),
         batch_size=32,
         shuffle=True,
         generator=generator,
         num_workers=0,
     )
     validation_loader = DataLoader(
-        OccupancyDataset(dataset, validation, augment=False),
+        OccupancyDataset(prepared, validation),
         batch_size=32,
         shuffle=False,
         num_workers=0,
     )
-    test_loader = DataLoader(
-        OccupancyDataset(dataset, test, augment=False),
-        batch_size=32,
-        shuffle=False,
-        num_workers=0,
+    print(
+        f"DirectML ready; {len(training_loader)} training batches per epoch.",
+        flush=True,
     )
     for epoch in range(epochs):
+        epoch_started = perf_counter()
+        print(
+            f"epoch {epoch + 1:02d}/{epochs} started.",
+            flush=True,
+        )
         model.train()
         running_loss = 0.0
-        for inputs, targets in training_loader:
-            optimizer.zero_grad(set_to_none=True)
-            logits = model(inputs.to(device))
+        batch_interval = max(1, len(training_loader) // 5)
+        completed = 0
+        for batch, (inputs, targets) in enumerate(
+            training_loader,
+            start=1,
+        ):
+            optimizer.zero_grad()
+            augmented = _augment_occupancy_batch(inputs)
+            logits = model(augmented.to(device))
             loss = directml_weighted_binary_cross_entropy(
                 logits,
                 targets.to(device),
@@ -208,10 +384,26 @@ def train(
             loss.backward()
             optimizer.step()
             running_loss += float(loss.detach().cpu()) * len(targets)
+            completed += len(targets)
+            if (
+                batch == 1
+                or batch % batch_interval == 0
+                or batch == len(training_loader)
+            ):
+                print(
+                    f"  epoch {epoch + 1:02d}: batch "
+                    f"{batch}/{len(training_loader)}, "
+                    f"samples={completed}/{len(training)}, "
+                    f"loss={running_loss / completed:.4f}",
+                    flush=True,
+                )
         print(
             f"epoch {epoch + 1:02d}/{epochs}: "
-            f"loss={running_loss / len(training):.4f}"
+            f"loss={running_loss / len(training):.4f}, "
+            f"elapsed={perf_counter() - epoch_started:.1f}s",
+            flush=True,
         )
+    print("Evaluating validation split...", flush=True)
     validation_labels, validation_probabilities = _probabilities(
         model,
         validation_loader,
@@ -221,16 +413,29 @@ def train(
         validation_labels,
         validation_probabilities,
     )
-    test_labels, test_probabilities = _probabilities(
-        model,
-        test_loader,
-        device,
+    print(
+        "Validation complete; "
+        f"selected threshold={threshold:.2%}, "
+        f"balanced_accuracy={validation_metrics.balanced_accuracy:.2%}, "
+        f"false_occupied={validation_metrics.false_occupied_rate:.2%}.",
+        flush=True,
     )
-    test_metrics = occupancy_metrics(
-        test_labels,
-        test_probabilities,
-        threshold,
-    )
+    if (
+        deployed_metrics is not None
+        and not candidate_preserves_deployed_quality(
+            validation_metrics,
+            deployed_metrics,
+        )
+    ):
+        raise ValueError(
+            "Candidate rejected: fixed-validation quality regressed "
+            f"(candidate balanced accuracy "
+            f"{validation_metrics.balanced_accuracy:.2%}, deployed "
+            f"{deployed_metrics.balanced_accuracy:.2%}; candidate "
+            f"false occupied {validation_metrics.false_occupied_rate:.2%}, "
+            f"deployed {deployed_metrics.false_occupied_rate:.2%})."
+        )
+    print(f"Exporting ONNX model to {output}...", flush=True)
     model = model.cpu().eval()
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary_model = output.with_suffix(".onnx.tmp")
@@ -260,23 +465,42 @@ def train(
             "input_size": MODEL_INPUT_SIZE,
             "input_channels": MODEL_CHANNELS,
             "training_device": "DirectML",
+            "architecture": architecture,
+            "parameter_count": model_parameters,
             "epochs": epochs,
             "seed": seed,
             "training_samples": len(training),
             "validation_samples": len(validation),
-            "test_samples": len(test),
+            "test_samples": 0,
             "training_empty": empty,
             "training_occupied": occupied,
             "validation_empty": validation_labels.count(0),
             "validation_occupied": validation_labels.count(1),
-            "test_empty": test_labels.count(0),
-            "test_occupied": test_labels.count(1),
-            "training_sessions": sorted(training_sessions),
-            "validation_sessions": sorted(validation_sessions),
-            "test_sessions": sorted(test_sessions),
+            "test_empty": 0,
+            "test_occupied": 0,
+            "partition_strategy": "fixed-historical-validation",
+            "training_days": sorted({
+                record.local_capture_day for record in training
+            }),
+            "validation_days": sorted({
+                record.local_capture_day for record in validation
+            }),
+            "test_days": [],
+            "validation_sessions": sorted({
+                record.session_id for record in validation
+            }),
+            "training_sample_ids": sorted(
+                record.sample_id for record in training
+            ),
+            "validation_sample_ids": sorted(validation_ids),
             "threshold": threshold,
             "validation_metrics": asdict(validation_metrics),
-            "test_metrics": asdict(test_metrics),
+            "test_metrics": None,
+            "deployed_validation_metrics": (
+                asdict(deployed_metrics)
+                if deployed_metrics is not None
+                else None
+            ),
             "onnx_sha256": hashlib.sha256(model_bytes).hexdigest(),
         }
         temporary_metadata.write_text(
@@ -288,7 +512,12 @@ def train(
     finally:
         temporary_model.unlink(missing_ok=True)
         temporary_metadata.unlink(missing_ok=True)
-    print(json.dumps(metadata, indent=2))
+    print(
+        f"Export complete; total elapsed "
+        f"{perf_counter() - total_started:.1f}s.",
+        flush=True,
+    )
+    print(json.dumps(metadata, indent=2), flush=True)
     return metadata
 
 
@@ -306,6 +535,11 @@ def main() -> int:
     )
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--seed", type=int, default=1964)
+    parser.add_argument(
+        "--architecture",
+        choices=VISION_ARCHITECTURES,
+        default="baseline",
+    )
     arguments = parser.parse_args()
     if arguments.epochs < 1:
         parser.error("--epochs must be positive")
@@ -314,6 +548,7 @@ def main() -> int:
         arguments.output,
         epochs=arguments.epochs,
         seed=arguments.seed,
+        architecture=arguments.architecture,
     )
     return 0
 

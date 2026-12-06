@@ -604,8 +604,10 @@ stable live observations with the current authoritative Lichess piece map
 rather than with a stale persisted physical map. This initial blackout wait is
 required even when the preceding output contained only clocks or turn
 indicators; projected light must not create a false first reconciliation grid.
-**Reconcile physical board** remains available to restart or repeat this
-process manually.
+Physical reconciliation is temporarily feature-gated off while its workflow
+is under further development. The **Reconcile physical board** menu action and
+automatic reconciliation entry points remain disabled, and the application
+shall not project red reconciliation mismatch marks.
 
 Discrepancies are:
 
@@ -700,21 +702,18 @@ shall continue against the authoritative server position. Reconciliation
 shall never invent a missing opponent move, choose a reply by score ordering,
 or infer an unobservable promotion choice.
 
-While reconciliation is active, the reconciliation control shall read
-**Stop reconciliation**. Pressing it is an explicit user confirmation that the
-physical board visibly matches the authoritative Lichess position even when
-automatic camera comparison has not converged. The application shall then
-remove every projected reconciliation mark, return the projector to black,
-discard at least one second of camera exposure transition, and require a
-stable quiet observation window. Only that later clean frame may replace the
-move reference and continue synchronization from the current server history.
-Because the user explicitly accepted the visible position, final clean-frame
-capture shall not consult the previous appearance reference; that reference
-may itself be contaminated and be the reason reconciliation was requested. If
-no calibrated current frame or required Lichess metadata is available, the
-application shall keep reconciliation active and report that manual acceptance
-cannot yet complete. Closing the application before clean capture completes
-shall leave the previous accepted state unchanged.
+While reconciliation is feature-gated off, the control remains disabled and
+automatic reconciliation requests do not start a reconciliation state or
+projection cycle. The retained manual implementation would remove every
+projected reconciliation mark, return the projector to black, discard at
+least one second of camera exposure transition, and require a stable quiet
+observation window. Only that later clean frame may replace the move reference
+and continue synchronization from the current server history. Because explicit
+acceptance trusts the visible position, final clean-frame capture does not
+consult the previous appearance reference; that reference may itself be
+contaminated and be the reason reconciliation was requested.
+Closing the application before clean capture completes shall leave the
+previous accepted state unchanged.
 
 The first live acceptance shall use a fresh Lichess game and a physical board
 in the standard starting position.
@@ -941,7 +940,10 @@ physical position, and accepted camera reference shall remain unchanged until
 selection and physical replacement are complete.
 
 The projector shall display icons for queen, rook, bishop, and knight in four
-virtual squares outside the promotion edge. These virtual squares shall:
+virtual squares outside the promoting player's home rank: beyond rank 1 for
+White and beyond rank 8 for Black. Capture-promotion source and destination
+files shall not move the choices to an a-file or h-file side edge. These
+virtual squares shall:
 
 - Form one extra rank immediately beyond the calibrated playing grid.
 - Use the calibrated square width and height at that edge.
@@ -951,7 +953,7 @@ virtual squares outside the promotion edge. These virtual squares shall:
 - Scale each icon to fit completely inside its virtual square without crossing
   an edge.
 - Orient every icon toward the physical player's viewing side, independently
-  of which promotion edge contains the virtual rank. In Offline legal game
+  of which home-rank edge contains the virtual rank. In Offline legal game
   mode, the viewing side is White's calibrated starting side. In a Lichess
   game, the viewing side is the configured local player's calibrated starting
   side. An icon projected on the opposite edge shall therefore have the same
@@ -981,6 +983,14 @@ projector refresh variation, and camera sampling of projected pixels shall not
 be treated as hand activity and shall not cause repeated black/reproject
 flashing. Black output is permitted only for the deliberate settled evidence
 measurement.
+
+Confirmed board-edge entry during either manipulation phase shall count as
+manipulation activity even if the player completes the movement during the
+settling detector's projection-arming observations. After confirmed departure,
+the normal quiet-observation requirement shall still be satisfied before the
+projector turns black. This prevents an immediate choice or replacement from
+leaving promotion confirmation waiting indefinitely without allowing
+projector startup alone to trigger an evidence measurement.
 
 When authoritative game clocks are available, both edge clocks shall remain
 visible during promotion choices and promotion confirmation. Promotion
@@ -1020,6 +1030,10 @@ with the last selected white highlight and selected-piece destination icon.
 
 Completion shall require all four virtual squares to be empty, the promotion
 source to remain empty, and the destination to be occupied by the moving color.
+Final replacement verification shall supply the expected post-move occupied
+squares to piece-colour classification so the promotion destination is
+actually classified. Omitting that context and therefore treating every
+square colour as uncertain shall not reject an otherwise complete promotion.
 The camera cannot prove physical piece type, so the last unambiguous virtual
 selection is authoritative for the UCI promotion suffix; the destination icon
 is instruction and confirmation feedback, not optical proof. Only then shall
@@ -1747,9 +1761,8 @@ promotion slices are implemented:
   unchanged.
 - Stable live occupancy can adopt the authoritative current Lichess position,
   with confident opposite-color discrepancies marked red.
-- **Stop reconciliation** lets the user explicitly confirm a visibly matching
-  board and perform the same authoritative current-position adoption when
-  automatic camera comparison does not converge.
+- The retained reconciliation implementation is temporarily disabled for both
+  manual and automatic entry points and projects no mismatch marks.
 - The active ordinary signature is the only legal signature offered to the
   reference tracker.
 - Guidance remains projected throughout confirmed board-or-halo manipulation;

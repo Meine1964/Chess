@@ -631,7 +631,7 @@ def test_detects_board_orientation_from_square_color_parity() -> None:
 
 def test_new_calibration_requires_orientation_redetection() -> None:
     from types import SimpleNamespace
-    from unittest.mock import MagicMock
+    from unittest.mock import MagicMock, call
 
     from src.chess_camera.camera_app import CameraWindow
 
@@ -678,6 +678,41 @@ def test_new_calibration_requires_orientation_redetection() -> None:
     )
 
     assert window._camera_geometry_ready is False
+    window._projector_window.set_calibration_overlays_suppressed.assert_has_calls(
+        [call(False), call(True)]
+    )
+    window._reconcile_button.setEnabled.assert_has_calls(
+        [call(False), call(False)]
+    )
+    window._set_calibration_indicator.assert_has_calls(
+        [
+            call(
+                window._camera_calibration_indicator,
+                "Camera calibration",
+                "ok",
+                "The current live camera grid was verified.",
+            ),
+            call(
+                window._projector_calibration_indicator,
+                "Projector calibration",
+                "unverified",
+                "The active mapping has no independent projector validation.",
+            ),
+            call(
+                window._camera_calibration_indicator,
+                "Camera calibration",
+                "unverified",
+                "A calibration is loaded; live camera-grid verification is "
+                "pending.",
+            ),
+            call(
+                window._projector_calibration_indicator,
+                "Projector calibration",
+                "unverified",
+                "The active mapping has no independent projector validation.",
+            ),
+        ]
+    )
 
 
 def test_completed_calibration_returns_to_black_without_grid_preview() -> None:
@@ -949,13 +984,15 @@ def test_failed_experimental_calibration_retains_previous_mapping(
 
     window = SimpleNamespace(
         _projector_window=MagicMock(),
-        _calibration_result=object(),
+        _calibration_result=SimpleNamespace(validation=None),
+        _camera_geometry_ready=True,
         _alignment_monitor=MagicMock(),
         _calibrator=SimpleNamespace(
             quick_verification=False,
             validation_only=False,
             coded_pattern_mode=coded_pattern_mode,
             adaptive_cropped_mode=adaptive_cropped_mode,
+            adaptive_completion_stage="full",
             diagnostic_captures={},
             diagnostic_details={},
             support_map=None,
@@ -967,6 +1004,7 @@ def test_failed_experimental_calibration_retains_previous_mapping(
         _invalidate_saved_calibration=MagicMock(return_value=None),
         _invalidate_calibration=MagicMock(),
         _set_calibration_indicator=MagicMock(),
+        _camera_calibration_indicator=object(),
         _projector_calibration_indicator=object(),
         _projector_status=MagicMock(),
         _record_runtime_diagnostic=MagicMock(),
@@ -1049,7 +1087,7 @@ def test_startup_activates_saved_calibration_without_calibrating() -> None:
     window._restore_remembered_square.assert_called_once_with()
     assert window._camera_framing_dialog is None
     window._camera_framing_indicator.setText.assert_called_once_with(
-        "Camera framing: OK"
+        "Camera framing: UNVERIFIED"
     )
 
 
@@ -1117,6 +1155,44 @@ def test_startup_without_saved_calibration_stays_uncalibrated() -> None:
         _NOT_CALIBRATED_STATUS
     )
     assert not message_box.mock_calls
+
+
+def test_adaptive_calibration_uses_live_verified_grid_for_failure_reason() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.camera_app import CameraWindow
+
+    grid = _detection().grid_points
+    geometry = SimpleNamespace(width=lambda: 1280, height=lambda: 720)
+    window = SimpleNamespace(
+        _latest_frame=np.zeros((120, 120, 3), dtype=np.uint8),
+        _open_projector=MagicMock(return_value=True),
+        _focus_dialog=None,
+        _clearance_view_visible=False,
+        _suspend_selected_square=MagicMock(),
+        _projector_selector=SimpleNamespace(currentIndex=lambda: 0),
+        _screens=[SimpleNamespace(geometry=lambda: geometry)],
+        _record_runtime_diagnostic=MagicMock(),
+        _calibrator=MagicMock(),
+        _calibration_result=SimpleNamespace(
+            mapping=SimpleNamespace(camera_grid=grid)
+        ),
+        _camera_geometry_ready=True,
+    )
+
+    started = CameraWindow._start_adaptive_projector_calibration(
+        window,
+        "pattern-only",
+    )
+
+    assert started is True
+    window._calibrator.start_adaptive_cropped.assert_called_once_with(
+        1280,
+        720,
+        completion_stage="pattern-only",
+        verified_camera_grid=grid,
+    )
 
 
 def _focus_window(saved: object) -> object:
@@ -1294,6 +1370,34 @@ def test_live_preview_is_forced_only_while_focusing() -> None:
     assert not CameraWindow._live_preview_wanted(window)
 
 
+def test_live_preview_refresh_uses_latest_frame_without_camera_callback_rendering() -> None:
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.camera_app import CameraWindow
+
+    latest = np.full((4, 4, 3), 27, dtype=np.uint8)
+    window = SimpleNamespace(
+        _snapshot_visible=False,
+        _latest_frame=latest,
+        _live_preview_action=MagicMock(isChecked=lambda: True),
+        _focus_dialog=None,
+        _focus_pattern_preview_active=False,
+        _focus_guide_grid=None,
+        _calibration_result=None,
+        _display_frame=MagicMock(),
+        _detection_status=MagicMock(),
+    )
+
+    CameraWindow._refresh_live_preview(window)
+
+    window._display_frame.assert_called_once_with(latest)
+    assert "Live preview" in window._detection_status.setText.call_args.args[0]
+
+    window._snapshot_visible = True
+    CameraWindow._refresh_live_preview(window)
+    window._display_frame.assert_called_once_with(latest)
+
+
 def test_focus_pattern_preview_guides_with_active_calibration() -> None:
     from src.chess_camera.camera_app import CameraWindow
 
@@ -1378,6 +1482,7 @@ def test_full_calibration_failure_projects_support_map() -> None:
             validation_only=False,
             coded_pattern_mode=False,
             adaptive_cropped_mode=True,
+            adaptive_completion_stage="full",
             diagnostic_details={"plane_support": {}},
             diagnostic_captures={},
             support_map=support_map,
@@ -1414,6 +1519,7 @@ def test_full_calibration_failure_projects_support_map() -> None:
     [
         ("board-not-visible", 1, "not entirely within the camera view"),
         ("board-outside-projector", 1, "not entirely inside the projected"),
+        ("clear-pieces", 1, "Remove all pieces from the board"),
         ("projector-focus", 1, "Focus the projector"),
         ("camera", 3, "Calibration failed after 3 attempts."),
         ("unreliable", 3, "keep the camera and board still"),
@@ -1460,6 +1566,7 @@ def test_hidden_board_failure_outlines_squares_in_camera_view() -> None:
             validation_only=False,
             coded_pattern_mode=False,
             adaptive_cropped_mode=True,
+            adaptive_completion_stage="full",
             diagnostic_details={},
             diagnostic_captures={},
             support_map=None,
@@ -1874,47 +1981,38 @@ def test_manual_reconciliation_accepts_next_stable_clean_frame() -> None:
     )
 
 
-def test_active_reconciliation_button_stops_instead_of_restarting() -> None:
+def test_disabled_reconciliation_button_cancels_active_state() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from src.chess_camera.camera_app import CameraWindow
 
-    accept = MagicMock()
+    cancel = MagicMock()
     window = SimpleNamespace(
         _reconciliation_requested=True,
-        _accept_current_physical_reconciliation=accept,
+        _cancel_disabled_reconciliation=cancel,
     )
 
     CameraWindow._toggle_physical_reconciliation(window)
 
-    accept.assert_called_once_with()
+    cancel.assert_called_once_with()
 
 
-def test_reconciliation_waits_for_initial_blackout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_disabled_reconciliation_clears_projection() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
-    from src.chess_camera.camera_app import CameraWindow, QTimer
-
-    callback: Callable[[], None] | None = None
-
-    def capture_timer(
-        milliseconds: int,
-        pending_callback: Callable[[], None],
-    ) -> None:
-        nonlocal callback
-        assert milliseconds == 1000
-        callback = pending_callback
+    from src.chess_camera.camera_app import CameraWindow
 
     window = SimpleNamespace(
-        _reconciliation_requested=False,
-        _reconciliation_blackout_pending=False,
+        _reconciliation_requested=True,
+        _reconciliation_blackout_pending=True,
+        _reconciliation_reference_acceptance_pending=True,
         _reconciliation_blackout_generation=0,
         _reconcile_button=MagicMock(),
         _board_widget=MagicMock(),
+        _projector_window=SimpleNamespace(output_mode="reconciliation"),
+        _alignment_monitor=MagicMock(),
         _last_rejected_move=object(),
         _black_projector=MagicMock(),
         _occupancy_detector=MagicMock(),
@@ -1923,18 +2021,18 @@ def test_reconciliation_waits_for_initial_blackout(
         _piece_status=MagicMock(),
         _finish_reconciliation_blackout=MagicMock(),
     )
-    monkeypatch.setattr(QTimer, "singleShot", capture_timer)
 
-    CameraWindow._begin_physical_reconciliation(window, "Starting.")
+    CameraWindow._cancel_disabled_reconciliation(window)
 
     window._reconcile_button.setText.assert_called_once_with(
-        "Stop reconciliation"
+        "Reconcile physical board"
     )
-    assert window._reconciliation_requested is True
-    assert window._reconciliation_blackout_pending is True
-    assert callback is not None
-    callback()
-    window._finish_reconciliation_blackout.assert_called_once_with(1)
+    window._reconcile_button.setEnabled.assert_called_once_with(False)
+    assert window._reconciliation_requested is False
+    assert window._reconciliation_blackout_pending is False
+    assert window._reconciliation_reference_acceptance_pending is False
+    window._black_projector.assert_called_once_with()
+    window._alignment_monitor.set_black.assert_called_once_with()
 
 
 def test_reconciliation_projects_and_draws_every_mismatch(
@@ -2222,7 +2320,7 @@ def test_lichess_attachment_accepts_matching_current_server_position() -> None:
     assert window._lichess_game_controller.physical_fen == server_game.fen
 
 
-def test_automatic_reconciliation_waits_for_safe_live_inputs() -> None:
+def test_automatic_reconciliation_is_disabled() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -2236,20 +2334,19 @@ def test_automatic_reconciliation_waits_for_safe_live_inputs() -> None:
         _piece_synchronizer=SimpleNamespace(initialized=True),
         _reference_move_tracker=SimpleNamespace(initialized=True),
         _begin_physical_reconciliation=begin,
+        _cancel_disabled_reconciliation=MagicMock(),
     )
 
     CameraWindow._start_automatic_lichess_reconciliation(window)
 
-    begin.assert_called_once_with(
-        "Lichess reconciliation started automatically; checking stable "
-        "physical occupancy."
-    )
-    begin.reset_mock()
+    begin.assert_not_called()
+    window._cancel_disabled_reconciliation.assert_called_once_with()
     window._reference_move_tracker.initialized = False
 
     CameraWindow._start_automatic_lichess_reconciliation(window)
 
     begin.assert_not_called()
+    assert window._cancel_disabled_reconciliation.call_count == 2
 
 
 def test_polling_rebaseline_restarts_physical_reconciliation() -> None:
@@ -3088,6 +3185,65 @@ def test_adaptive_board_failure_is_reported_without_retry() -> None:
     assert controller.failure_kind == FAILURE_BOARD_NOT_VISIBLE
 
 
+def test_adaptive_black_frame_reports_obstruction_when_verified_board_is_inside(
+) -> None:
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.calibration_controller import FAILURE_CLEAR_PIECES
+
+    detector = MagicMock()
+    detector.detect.return_value = None
+    controller = ProjectorCalibrationController(MagicMock(), detector)
+    controller._schedule = lambda _delay, _callback: None
+    failures: list[str] = []
+    controller.failed.connect(failures.append)
+
+    controller.start_adaptive_cropped(
+        320,
+        180,
+        verified_camera_grid=_detection().grid_points,
+    )
+    controller._complete_frame_capture(np.zeros((120, 120), dtype=np.uint8))
+
+    assert failures == [
+        "The board is inside the camera image, but pieces hide too much of "
+        "its lattice for calibration."
+    ]
+    assert controller.failure_kind == FAILURE_CLEAR_PIECES
+
+
+def test_adaptive_black_frame_retains_visibility_failure_without_inside_grid(
+) -> None:
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.calibration_controller import (
+        FAILURE_BOARD_NOT_VISIBLE,
+    )
+
+    detector = MagicMock()
+    detector.detect.return_value = None
+    controller = ProjectorCalibrationController(MagicMock(), detector)
+    controller._schedule = lambda _delay, _callback: None
+    failures: list[str] = []
+    controller.failed.connect(failures.append)
+    outside_grid = _detection().grid_points + np.array(
+        [100.0, 0.0],
+        dtype=np.float32,
+    )
+
+    controller.start_adaptive_cropped(
+        320,
+        180,
+        verified_camera_grid=outside_grid,
+    )
+    controller._complete_frame_capture(np.zeros((120, 120), dtype=np.uint8))
+
+    assert failures == [
+        "The board was not found in the camera image with the projector black."
+    ]
+    assert controller.failure_kind == FAILURE_BOARD_NOT_VISIBLE
+
+
 def test_adaptive_black_sync_rejects_lagging_pattern_frames() -> None:
     from unittest.mock import MagicMock
 
@@ -3312,7 +3468,9 @@ def test_adaptive_validation_tolerates_targets_on_pieces() -> None:
     refine.assert_not_called()
     assert not failures
     assert len(completed) == 1
-    assert len(completed[0].validation.errors) == 10
+    validation = completed[0].validation
+    assert validation is not None
+    assert len(validation.errors) == 10
     assert sum(entry["hit"] for entry in controller._validation_log) == 10
 
 
@@ -3323,6 +3481,55 @@ def test_adaptive_validation_fails_with_too_few_hits() -> None:
         controller._finish_validation()
 
     assert not completed
+
+
+@pytest.mark.parametrize(
+    ("mode", "phase"),
+    [
+        ("pattern-only", "discovery"),
+        ("gray-code", "gray-code"),
+    ],
+)
+def test_reduced_calibration_finishes_without_validation(
+    mode, phase,
+) -> None:
+    from unittest.mock import MagicMock
+
+    projector = MagicMock()
+    controller = ProjectorCalibrationController(projector, object())
+    detection = _detection()
+    mapping = MappingResult(
+        camera_grid=detection.grid_points,
+        projector_grid=detection.grid_points + 5.0,
+        camera_to_projector_homography=np.eye(3, dtype=np.float32),
+        coverage_ratio=1.0,
+        decoded_ratio=1.0,
+        inlier_ratio=1.0,
+        rms_error=0.0,
+        maximum_error=0.0,
+    )
+    controller._active = True
+    controller._adaptive_cropped_mode = True
+    controller._adaptive_completion_stage = mode
+    controller._adaptive_phase = phase
+    controller._detection = detection
+    controller._adaptive_rough_mapping = mapping
+    controller._steps = []
+    controller._progress_total = 2
+    if mode == "gray-code":
+        controller._calculate_adaptive_mapping = lambda: setattr(
+            controller, "_mapping", mapping
+        )
+    completed = []
+    controller.completed.connect(completed.append)
+
+    controller._advance_capture()
+
+    assert len(completed) == 1
+    assert completed[0].mode == mode
+    assert completed[0].validation is None
+    projector.set_projector_grid.assert_called_once()
+    projector.show_grid.assert_called_once_with()
 
 
 def _controller_at_first_gray_inverse() -> tuple[
@@ -3782,6 +3989,48 @@ def test_calibration_store_persists_mesh_and_validation(tmp_path) -> None:
         )
         is None
     )
+
+
+def test_calibration_store_preserves_unvalidated_mode(tmp_path) -> None:
+    detection = _detection()
+    result = CalibrationResult(
+        board_detection=detection,
+        mapping=MappingResult(
+            camera_grid=detection.grid_points,
+            projector_grid=detection.grid_points,
+            camera_to_projector_homography=np.eye(3, dtype=np.float32),
+            coverage_ratio=0.8,
+            decoded_ratio=0.0,
+            inlier_ratio=0.7,
+            rms_error=1.0,
+            maximum_error=2.0,
+        ),
+        validation=None,
+        mode="pattern-only",
+    )
+    store = CalibrationStore(tmp_path)
+    saved = store.save(
+        result,
+        camera_name="Camera",
+        camera_id="camera-id",
+        camera_resolution=(1920, 1080),
+        projector_name="Projector",
+        projector_resolution=(1280, 720),
+    )
+
+    metadata = json.loads(saved.read_text(encoding="utf-8"))
+    assert metadata["schema_version"] == 2
+    assert metadata["calibration_mode"] == "pattern-only"
+    assert metadata["validation"] is None
+    loaded = store.load_for_projector(
+        camera_id="camera-id",
+        camera_resolution=(1920, 1080),
+        projector_name="Projector",
+        projector_resolution=(1280, 720),
+    )
+    assert loaded is not None
+    assert loaded.result.mode == "pattern-only"
+    assert loaded.result.validation is None
 
 
 def test_calibration_store_archives_invalidated_mapping(tmp_path) -> None:

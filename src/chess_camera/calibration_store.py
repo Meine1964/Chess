@@ -32,9 +32,29 @@ class CalibrationStore:
         projector_resolution: tuple[int, int],
     ) -> Path:
         saved_at = datetime.now().astimezone()
+        validation = (
+            None
+            if result.validation is None
+            else {
+                "expected_camera_points": (
+                    result.validation.expected_points.tolist()
+                ),
+                "measured_camera_points": (
+                    result.validation.measured_points.tolist()
+                ),
+                "errors_camera_pixels": result.validation.errors.tolist(),
+                "mean_error_camera_pixels": result.validation.mean_error,
+                "rms_error_camera_pixels": result.validation.rms_error,
+                "maximum_error_camera_pixels": result.validation.maximum_error,
+                "maximum_square_fraction": (
+                    result.validation.maximum_square_fraction
+                ),
+            }
+        )
         metadata = {
-            "schema_version": 1,
+            "schema_version": 2,
             "saved_at": saved_at.isoformat(),
+            "calibration_mode": result.mode,
             "camera": {
                 "name": camera_name,
                 "id": camera_id,
@@ -65,21 +85,7 @@ class CalibrationStore:
                 "rms_error_projector_pixels": result.mapping.rms_error,
                 "maximum_error_projector_pixels": result.mapping.maximum_error,
             },
-            "validation": {
-                "expected_camera_points": (
-                    result.validation.expected_points.tolist()
-                ),
-                "measured_camera_points": (
-                    result.validation.measured_points.tolist()
-                ),
-                "errors_camera_pixels": result.validation.errors.tolist(),
-                "mean_error_camera_pixels": result.validation.mean_error,
-                "rms_error_camera_pixels": result.validation.rms_error,
-                "maximum_error_camera_pixels": result.validation.maximum_error,
-                "maximum_square_fraction": (
-                    result.validation.maximum_square_fraction
-                ),
-            },
+            "validation": validation,
         }
 
         self._root.mkdir(parents=True, exist_ok=True)
@@ -116,8 +122,16 @@ class CalibrationStore:
             ) from error
 
         try:
-            if metadata["schema_version"] != 1:
+            schema_version = metadata["schema_version"]
+            if schema_version not in (1, 2):
                 raise ValueError("Unsupported calibration schema version.")
+            mode = (
+                "full"
+                if schema_version == 1
+                else str(metadata["calibration_mode"])
+            )
+            if mode not in ("pattern-only", "gray-code", "full"):
+                raise ValueError("Unsupported calibration mode.")
             camera = metadata["camera"]
             projector = metadata["projector"]
             if (
@@ -146,34 +160,58 @@ class CalibrationStore:
                 mapping["camera_to_projector_homography"],
                 dtype=np.float32,
             )
-            expected_points = np.asarray(
-                validation["expected_camera_points"],
-                dtype=np.float32,
-            )
-            measured_points = np.asarray(
-                validation["measured_camera_points"],
-                dtype=np.float32,
-            )
-            errors = np.asarray(
-                validation["errors_camera_pixels"],
-                dtype=np.float32,
-            )
             if (
                 camera_grid.shape != (9, 9, 2)
                 or projector_grid.shape != (9, 9, 2)
                 or homography.shape != (3, 3)
-                or expected_points.shape != measured_points.shape
-                or expected_points.ndim != 2
-                or expected_points.shape[1] != 2
-                or errors.shape != (expected_points.shape[0],)
             ):
                 raise ValueError("Saved calibration arrays have invalid shapes.")
-            maximum_square_fraction = float(
-                validation["maximum_square_fraction"]
-            )
-            if maximum_square_fraction >= 0.1:
+            if (mode == "full") != (validation is not None):
                 raise ValueError(
-                    "Saved calibration exceeds the 10% alignment limit."
+                    "Calibration mode and validation data do not agree."
+                )
+            loaded_validation: ValidationResult | None = None
+            if validation is not None:
+                expected_points = np.asarray(
+                    validation["expected_camera_points"],
+                    dtype=np.float32,
+                )
+                measured_points = np.asarray(
+                    validation["measured_camera_points"],
+                    dtype=np.float32,
+                )
+                errors = np.asarray(
+                    validation["errors_camera_pixels"],
+                    dtype=np.float32,
+                )
+                if (
+                    expected_points.shape != measured_points.shape
+                    or expected_points.ndim != 2
+                    or expected_points.shape[1] != 2
+                    or errors.shape != (expected_points.shape[0],)
+                ):
+                    raise ValueError(
+                        "Saved calibration arrays have invalid shapes."
+                    )
+                maximum_square_fraction = float(
+                    validation["maximum_square_fraction"]
+                )
+                if maximum_square_fraction >= 0.1:
+                    raise ValueError(
+                        "Saved calibration exceeds the 10% alignment limit."
+                    )
+                loaded_validation = ValidationResult(
+                    measured_points=measured_points,
+                    expected_points=expected_points,
+                    errors=errors,
+                    mean_error=float(
+                        validation["mean_error_camera_pixels"]
+                    ),
+                    rms_error=float(validation["rms_error_camera_pixels"]),
+                    maximum_error=float(
+                        validation["maximum_error_camera_pixels"]
+                    ),
+                    maximum_square_fraction=maximum_square_fraction,
                 )
 
             detection = BoardDetection(
@@ -201,17 +239,8 @@ class CalibrationStore:
                         mapping["maximum_error_projector_pixels"]
                     ),
                 ),
-                validation=ValidationResult(
-                    measured_points=measured_points,
-                    expected_points=expected_points,
-                    errors=errors,
-                    mean_error=float(validation["mean_error_camera_pixels"]),
-                    rms_error=float(validation["rms_error_camera_pixels"]),
-                    maximum_error=float(
-                        validation["maximum_error_camera_pixels"]
-                    ),
-                    maximum_square_fraction=maximum_square_fraction,
-                ),
+                validation=loaded_validation,
+                mode=mode,
             )
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(
@@ -255,7 +284,7 @@ class CalibrationStore:
             return None
         try:
             metadata = json.loads(source.read_text(encoding="utf-8"))
-            if metadata["schema_version"] != 1:
+            if metadata["schema_version"] not in (1, 2):
                 raise ValueError("Unsupported calibration schema version.")
             projector = metadata["projector"]
             name = str(projector["name"])

@@ -204,6 +204,10 @@ class ManipulationSettlingDetector:
         self._activity_seen = False
         self._quiet_count = 0
 
+    def mark_activity(self) -> None:
+        self._activity_seen = True
+        self._quiet_count = 0
+
     def observe(
         self,
         frame: ImageArray,

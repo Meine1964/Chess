@@ -4,7 +4,6 @@ import hashlib
 import json
 from collections import deque
 from dataclasses import dataclass
-from itertools import combinations
 from pathlib import Path
 from typing import Sequence
 
@@ -142,64 +141,91 @@ def select_occupancy_threshold(
 
 def _choose_holdout(
     samples: list[tuple[str, str]],
-    available_sessions: frozenset[str],
+    available_groups: frozenset[str],
     target_count: float,
 ) -> frozenset[str]:
     total = len(samples)
     total_occupied = sum(label == "occupied" for _, label in samples)
     target_ratio = total_occupied / total
-    best: tuple[float, tuple[str, ...]] | None = None
-    sessions = sorted(available_sessions)
-    for count in range(1, len(sessions)):
-        for selected in combinations(sessions, count):
-            selected_set = set(selected)
-            rows = [
-                label
-                for session, label in samples
-                if session in selected_set
-            ]
-            if not rows or len(set(rows)) < 2:
-                continue
-            score = (
-                abs(len(rows) - target_count) / total
-                + abs(rows.count("occupied") / len(rows) - target_ratio)
-            )
-            candidate = (score, selected)
-            if best is None or candidate < best:
-                best = candidate
-    if best is None:
-        raise ValueError("Could not create a class-complete session split.")
-    return frozenset(best[1])
-
-
-def choose_occupancy_session_splits(
-    samples: list[tuple[str, str]],
-) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
-    sessions = frozenset(session for session, _ in samples)
-    if len(sessions) < 3:
-        raise ValueError(
-            "Session-grouped training requires at least three sessions."
+    summaries = {
+        group: (
+            sum(row_group == group for row_group, _label in samples),
+            sum(
+                row_group == group and label == "occupied"
+                for row_group, label in samples
+            ),
         )
-    target_count = len(samples) * 0.20
-    test_sessions = _choose_holdout(
-        samples,
-        sessions,
-        target_count,
-    )
-    validation_sessions = _choose_holdout(
-        samples,
-        sessions - test_sessions,
-        target_count,
-    )
-    training_sessions = sessions - validation_sessions - test_sessions
-    training_labels = [
-        label
-        for session, label in samples
-        if session in training_sessions
+        for group in sorted(available_groups)
+    }
+    beam: dict[tuple[int, int], tuple[str, ...]] = {(0, 0): ()}
+    for group, (group_total, group_occupied) in summaries.items():
+        expanded = dict(beam)
+        for (count, occupied), selected in beam.items():
+            key = (
+                count + group_total,
+                occupied + group_occupied,
+            )
+            candidate = (*selected, group)
+            previous = expanded.get(key)
+            if previous is None or candidate < previous:
+                expanded[key] = candidate
+        if len(expanded) > 4096:
+            beam = dict(sorted(
+                expanded.items(),
+                key=lambda item: (
+                    abs(item[0][0] - target_count) / total,
+                    (
+                        abs(item[0][1] / item[0][0] - target_ratio)
+                        if item[0][0]
+                        else 1.0
+                    ),
+                    item[1],
+                ),
+            )[:4096])
+        else:
+            beam = expanded
+    candidates = [
+        (
+            (
+                abs(count - target_count) / total
+                + abs(occupied / count - target_ratio)
+            ),
+            selected,
+        )
+        for (count, occupied), selected in beam.items()
+        if occupied > 0 and count - occupied > 0
     ]
-    if len(set(training_labels)) < 2:
-        raise ValueError("Training split must contain both occupancy classes.")
-    return training_sessions, validation_sessions, test_sessions
+    if not candidates:
+        raise ValueError("Could not create a class-complete capture-day split.")
+    return frozenset(min(candidates)[1])
+
+
+def choose_occupancy_validation_groups(
+    samples: list[tuple[str, str]],
+    target_count: float,
+) -> frozenset[str]:
+    groups = frozenset(group for group, _ in samples)
+    if len(groups) < 2:
+        raise ValueError(
+            "A fixed validation benchmark requires at least two "
+            "historical recording sessions."
+        )
+    validation_groups = _choose_holdout(
+        samples,
+        groups,
+        target_count,
+    )
+    training_labels = {
+        label
+        for group, label in samples
+        if group not in validation_groups
+    }
+    if len(training_labels) < 2:
+        raise ValueError(
+            "Historical recording sessions cannot provide class-complete "
+            "training and validation partitions."
+        )
+    return validation_groups
 
 
 class OccupancyAiModel:

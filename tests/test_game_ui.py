@@ -26,6 +26,7 @@ from src.chess_camera.camera_app import (
     _turn_indicator_state,
     _inferred_offline_game_for_source,
 )
+from src.chess_camera.chess_position import standard_position
 from src.chess_camera.legal_game import LegalGame
 from src.chess_camera.lichess_client import (
     LichessGameFull,
@@ -64,13 +65,22 @@ def test_lichess_token_status_reports_environment_without_revealing_value(
     )
 
 
-def test_promotion_edge_follows_physical_board_orientation() -> None:
-    move = ((1, 4), (0, 4))
+def test_white_promotion_choices_follow_physical_rank_one_edge() -> None:
+    capture = ((1, 7), (0, 6))
 
-    assert _physical_promotion_edge(move, 0) == "top"
-    assert _physical_promotion_edge(move, 1) == "right"
-    assert _physical_promotion_edge(move, 2) == "bottom"
-    assert _physical_promotion_edge(move, 3) == "left"
+    assert _physical_promotion_edge(capture, 0) == "bottom"
+    assert _physical_promotion_edge(capture, 1) == "left"
+    assert _physical_promotion_edge(capture, 2) == "top"
+    assert _physical_promotion_edge(capture, 3) == "right"
+
+
+def test_black_promotion_choices_follow_physical_rank_eight_edge() -> None:
+    capture = ((6, 7), (7, 6))
+
+    assert _physical_promotion_edge(capture, 0) == "top"
+    assert _physical_promotion_edge(capture, 1) == "right"
+    assert _physical_promotion_edge(capture, 2) == "bottom"
+    assert _physical_promotion_edge(capture, 3) == "left"
 
 
 def test_projected_turn_dot_tracks_a_file_and_board_orientation() -> None:
@@ -538,6 +548,33 @@ def test_promotion_blackout_detects_choice_and_shows_confirmation() -> None:
     window._show_promotion_confirmation.assert_called_once_with()
 
 
+def test_promotion_boundary_entry_marks_immediate_manipulation() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    detector = MagicMock()
+    window = SimpleNamespace(
+        _pending_promotion_selection=SimpleNamespace(
+            stage="confirmation",
+        ),
+        _latest_frame=np.zeros((20, 20, 3), dtype=np.uint8),
+        _calibration_result=SimpleNamespace(),
+        _board_edge_gate_blocks=MagicMock(return_value=True),
+        _promotion_activity_detector=detector,
+        _occupancy_status=MagicMock(),
+    )
+
+    CameraWindow._update_promotion_selection(window)
+
+    detector.mark_activity.assert_called_once_with()
+    detector.observe.assert_not_called()
+    window._occupancy_status.setText.assert_called_once_with(
+        "Promotion choices remain projected during manipulation."
+    )
+
+
 def test_promotion_confirmation_allows_changing_selected_piece() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -605,6 +642,11 @@ def test_verified_replacement_submits_selected_promotion() -> None:
     )
     result = MagicMock()
     controller = MagicMock()
+    controller.physical_position = {
+        (1, 4): "P",
+        (0, 4): "r",
+        (7, 4): "K",
+    }
     controller.prepare_local_move.return_value = ("e7e8n", result)
     tracker = MagicMock()
     tracker.observe.return_value = ReferenceTrackerUpdate(
@@ -632,6 +674,14 @@ def test_verified_replacement_submits_selected_promotion() -> None:
 
     CameraWindow._verify_promotion_replacement(window)
 
+    tracker.observe.assert_called_once_with(
+        window._latest_frame,
+        window._calibration_result.mapping.camera_grid,
+        0,
+        controller.physical_position,
+        controller.local_move_signatures,
+        settled_occupied_squares={(0, 4), (7, 4)},
+    )
     controller.prepare_local_move.assert_called_once_with(move, "n")
     begin_submission.assert_called_once_with(move, "e7e8n", result)
     assert window._pending_promotion_selection is None
@@ -1230,7 +1280,7 @@ def test_pending_turn_inference_is_restored_with_matching_position() -> None:
     assert window._startup_offline_reference_refresh_pending is True
 
 
-def test_restored_offline_game_compares_occupancy_before_reference() -> None:
+def test_restored_offline_game_skips_disabled_reconciliation() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -1238,16 +1288,15 @@ def test_restored_offline_game_compares_occupancy_before_reference() -> None:
         _startup_offline_reference_refresh_pending=True,
         _begin_physical_reconciliation=MagicMock(),
         _queue_clean_reconciliation_reference_capture=MagicMock(),
+        _cancel_disabled_reconciliation=MagicMock(),
     )
 
     CameraWindow._start_pending_offline_reference_refresh(window)
 
     assert window._startup_offline_reference_refresh_pending is False
-    window._begin_physical_reconciliation.assert_called_once_with(
-        "Restored Offline game; checking physical occupancy against the "
-        "saved position."
-    )
+    window._begin_physical_reconciliation.assert_not_called()
     window._queue_clean_reconciliation_reference_capture.assert_not_called()
+    window._cancel_disabled_reconciliation.assert_called_once_with()
 
 
 def test_startup_checks_wait_for_live_camera_grid_verification() -> None:
@@ -1617,6 +1666,7 @@ def test_stable_gameplay_occupancy_retains_correction_capture() -> None:
         _run_reference_first_gameplay_tick=MagicMock(return_value=False),
         _occupancy_detector=detector,
         _board_quarter_turns=0,
+        _board_illumination_percent=20,
         _piece_side_orientation_needs_detection=False,
         _board_widget=MagicMock(),
         _latest_stable_occupied_ui=None,
@@ -1629,6 +1679,7 @@ def test_stable_gameplay_occupancy_retains_correction_capture() -> None:
         _offline_restore_requested=False,
         _piece_synchronizer=SimpleNamespace(initialized=True),
         _reference_move_tracker=SimpleNamespace(initialized=True),
+        _ensure_offline_move_reference=MagicMock(return_value=False),
         _update_reference_move_tracking=MagicMock(),
         _complete_starting_position_reset=MagicMock(),
     )
@@ -1659,10 +1710,16 @@ def test_stable_gameplay_occupancy_retains_correction_capture() -> None:
 
 def test_live_camera_grid_check_enables_saved_calibration() -> None:
     from types import SimpleNamespace
-    from unittest.mock import MagicMock
+    from unittest.mock import MagicMock, call
 
     window = SimpleNamespace(
         _camera_geometry_ready=False,
+        _calibration_result=SimpleNamespace(validation=object()),
+        _latest_frame=None,
+        _set_calibration_indicator=MagicMock(),
+        _camera_calibration_indicator=object(),
+        _projector_calibration_indicator=object(),
+        _projector_window=MagicMock(),
         _projector_status=MagicMock(),
         _reset_occupancy=MagicMock(),
     )
@@ -1670,7 +1727,26 @@ def test_live_camera_grid_check_enables_saved_calibration() -> None:
     CameraWindow._camera_grid_checked(window)
 
     assert window._camera_geometry_ready is True
+    window._projector_window.set_calibration_overlays_suppressed.assert_called_once_with(
+        False
+    )
     window._reset_occupancy.assert_called_once()
+    window._set_calibration_indicator.assert_has_calls(
+        [
+            call(
+                window._camera_calibration_indicator,
+                "Camera calibration",
+                "ok",
+                "The current live camera grid was verified.",
+            ),
+            call(
+                window._projector_calibration_indicator,
+                "Projector calibration",
+                "ok",
+                "The active mapping passed independent projector validation.",
+            ),
+        ]
+    )
 
 
 def test_non_starting_occupancy_does_not_attempt_white_side_detection() -> None:
@@ -3146,6 +3222,88 @@ def test_illegal_correction_names_squares_legal_choices_and_turn() -> None:
         "requires the piece on b4. White to move. Return the piece to b4, "
         "then make a White move."
     )
+
+
+def test_saved_offline_position_establishes_missing_move_reference() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    position = standard_position()
+    frame = object()
+    grid = object()
+    tracker = SimpleNamespace(
+        initialized=False,
+        set_reference=MagicMock(),
+    )
+    window = SimpleNamespace(
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _piece_synchronizer=SimpleNamespace(
+            initialized=True,
+            position=position,
+        ),
+        _reference_move_tracker=tracker,
+        _latest_frame=frame,
+        _calibration_result=SimpleNamespace(
+            mapping=SimpleNamespace(camera_grid=grid),
+        ),
+        _board_quarter_turns=2,
+        _persist_move_reference=MagicMock(),
+        _occupancy_status=MagicMock(),
+        _piece_status=MagicMock(),
+        _board_widget=SimpleNamespace(
+            set_occupied_squares=MagicMock(),
+        ),
+    )
+
+    handled = CameraWindow._ensure_offline_move_reference(
+        window,
+        frozenset(position),
+    )
+
+    assert handled
+    tracker.set_reference.assert_called_once_with(frame, grid, 2)
+    window._persist_move_reference.assert_called_once_with()
+    window._board_widget.set_occupied_squares.assert_called_once_with(
+        frozenset(position)
+    )
+
+
+def test_saved_offline_position_mismatch_keeps_tracking_paused() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    position = standard_position()
+    observed = frozenset((set(position) - {(6, 4)}) | {(4, 4)})
+    tracker = SimpleNamespace(
+        initialized=False,
+        set_reference=MagicMock(),
+    )
+    window = SimpleNamespace(
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _piece_synchronizer=SimpleNamespace(
+            initialized=True,
+            position=position,
+        ),
+        _reference_move_tracker=tracker,
+        _latest_frame=object(),
+        _calibration_result=SimpleNamespace(
+            mapping=SimpleNamespace(camera_grid=object()),
+        ),
+        _board_quarter_turns=0,
+        _persist_move_reference=MagicMock(),
+        _occupancy_status=MagicMock(),
+        _piece_status=MagicMock(),
+        _board_widget=MagicMock(),
+    )
+
+    handled = CameraWindow._ensure_offline_move_reference(window, observed)
+
+    assert handled
+    tracker.set_reference.assert_not_called()
+    window._persist_move_reference.assert_not_called()
+    assert "e4, e2" in window._piece_status.setText.call_args.args[0]
 
 
 def test_illegal_relocation_projects_source_and_destination_red() -> None:

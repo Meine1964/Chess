@@ -53,8 +53,9 @@ TurnIndicatorCorner = Literal[
 ProjectedResult = Literal["1-0", "0-1", "1/2-1/2"]
 PROJECTED_ON_LIGHT_SQUARE = QColor("#007fff")
 PROJECTED_ON_DARK_SQUARE = QColor("#00ffff")
-PROJECTED_LEGAL_MOVE = QColor("#ffffff")
+PROJECTED_LEGAL_MOVE = QColor("#00ff00")
 PROJECTED_ILLEGAL_MOVE = QColor("#ff0000")
+PROJECTED_FOREGROUND = QColor("#ffffff")
 _TURN_INDICATOR_DISPLAY_MODES: frozenset[DisplayMode] = frozenset(
     {
         "black",
@@ -684,7 +685,7 @@ class ProjectorWindow(QWidget):
                 ):
                     if index == selected_index:
                         painter.setPen(Qt.PenStyle.NoPen)
-                        painter.setBrush(PROJECTED_LEGAL_MOVE)
+                        painter.setBrush(PROJECTED_FOREGROUND)
                         painter.drawPolygon(self._polygon(polygon))
                     else:
                         self._draw_promotion_glyph(
@@ -802,7 +803,7 @@ class ProjectorWindow(QWidget):
             )
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(PROJECTED_LEGAL_MOVE)
+            painter.setBrush(PROJECTED_FOREGROUND)
             painter.drawPolygon(self._polygon(polygon))
         if (
             not self._calibration_overlays_suppressed
@@ -811,7 +812,7 @@ class ProjectorWindow(QWidget):
         ):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(PROJECTED_LEGAL_MOVE)
+            painter.setBrush(PROJECTED_FOREGROUND)
             painter.drawPolygon(
                 self._polygon(
                     self._edge_activity_indicator_polygon(
@@ -1003,7 +1004,7 @@ class ProjectorWindow(QWidget):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(PROJECTED_LEGAL_MOVE)
+        painter.setBrush(PROJECTED_FOREGROUND)
         painter.setWorldTransform(transform, combine=True)
         margin = 8.0
         cell_width = (canonical_width - margin * 2) / len(text)
@@ -1069,7 +1070,7 @@ class ProjectorWindow(QWidget):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(PROJECTED_LEGAL_MOVE)
+        painter.setBrush(PROJECTED_FOREGROUND)
         painter.setWorldTransform(transform, combine=True)
         margin = 8.0
         cell_width = (canonical_width - margin * 2) / 3
@@ -1172,7 +1173,7 @@ class ProjectorWindow(QWidget):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(PROJECTED_LEGAL_MOVE)
+        painter.setBrush(PROJECTED_FOREGROUND)
         painter.setWorldTransform(transform, combine=True)
         painter.drawRect(QRectF(30.0, 18.0, 10.0, 92.0))
         painter.drawPolygon(
@@ -1328,7 +1329,7 @@ class ProjectorWindow(QWidget):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(
-            PROJECTED_ILLEGAL_MOVE if crossing else PROJECTED_LEGAL_MOVE
+            PROJECTED_ILLEGAL_MOVE if crossing else PROJECTED_FOREGROUND
         )
         painter.setFont(font)
         painter.setWorldTransform(transform, combine=True)
@@ -1401,7 +1402,7 @@ class ProjectorWindow(QWidget):
         font.setBold(True)
         font.setPixelSize(round(canonical_size * 0.68))
         painter.save()
-        painter.setPen(PROJECTED_LEGAL_MOVE)
+        painter.setPen(PROJECTED_FOREGROUND)
         painter.setFont(font)
         painter.setWorldTransform(transform, combine=True)
         painter.translate(canonical_size / 2, canonical_size / 2)

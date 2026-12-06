@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from time import monotonic
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -54,7 +55,8 @@ from .projector_calibration import (
 class CalibrationResult:
     board_detection: BoardDetection
     mapping: MappingResult
-    validation: ValidationResult
+    validation: ValidationResult | None
+    mode: Literal["pattern-only", "gray-code", "full"] = "full"
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,9 @@ class ProjectorCalibrationController(QObject):
         self._coded_pattern_mode = False
         self._adaptive_cropped_mode = False
         self._adaptive_phase = ""
+        self._adaptive_completion_stage: Literal[
+            "pattern-only", "gray-code", "full"
+        ] = "full"
         self._adaptive_rough_mapping: MappingResult | None = None
         self._adaptive_discovery_candidate: GrayImage | None = None
         self._adaptive_projector_mask: NDArray[np.bool_] | None = None
@@ -182,6 +187,7 @@ class ProjectorCalibrationController(QObject):
         self._adaptive_after_black = False
         self._adaptive_attempt = 0
         self._adaptive_attempt_failures: list[str] = []
+        self._verified_camera_grid: FloatArray | None = None
         self._failure_kind = FAILURE_UNRELIABLE
         self._adaptive_black_color: ImageArray | None = None
         self._adaptive_empty_squares: NDArray[np.bool_] | None = None
@@ -222,6 +228,12 @@ class ProjectorCalibrationController(QObject):
     @property
     def adaptive_cropped_mode(self) -> bool:
         return self._adaptive_cropped_mode
+
+    @property
+    def adaptive_completion_stage(
+        self,
+    ) -> Literal["pattern-only", "gray-code", "full"]:
+        return self._adaptive_completion_stage
 
     @property
     def failure_kind(self) -> str:
@@ -441,14 +453,32 @@ class ProjectorCalibrationController(QObject):
         self,
         projector_width: int,
         projector_height: int,
+        *,
+        completion_stage: Literal[
+            "pattern-only", "gray-code", "full"
+        ] = "full",
+        verified_camera_grid: FloatArray | None = None,
     ) -> None:
         if self._active:
             raise RuntimeError("Projector calibration is already active.")
         if projector_width <= 1 or projector_height <= 1:
             raise ValueError("Projector dimensions must be greater than one.")
+        if verified_camera_grid is not None and (
+            verified_camera_grid.shape != (9, 9, 2)
+            or not np.all(np.isfinite(verified_camera_grid))
+        ):
+            raise ValueError(
+                "Verified camera grid must be a finite 9x9x2 array."
+            )
 
+        self._adaptive_completion_stage = completion_stage
         self._adaptive_attempt = 1
         self._adaptive_attempt_failures = []
+        self._verified_camera_grid = (
+            None
+            if verified_camera_grid is None
+            else verified_camera_grid.astype(np.float32, copy=True)
+        )
         self._start_adaptive_attempt(projector_width, projector_height)
 
     def _start_adaptive_attempt(
@@ -532,7 +562,15 @@ class ProjectorCalibrationController(QObject):
             )
             for length in (projector_width, projector_height)
         )
-        self._progress_total = len(self._steps) + gray_steps + 10
+        self._progress_total = (
+            len(self._steps)
+            + (
+                0
+                if self._adaptive_completion_stage == "pattern-only"
+                else gray_steps
+            )
+            + (10 if self._adaptive_completion_stage == "full" else 0)
+        )
         if first_attempt:
             self.active_changed.emit(True)
             self.status_changed.emit(
@@ -966,11 +1004,18 @@ class ProjectorCalibrationController(QObject):
             ):
                 detection = self._detector.detect(averaged)
                 if detection is None:
-                    self._fail(
-                        "The board was not found in the camera image with "
-                        "the projector black.",
-                        FAILURE_BOARD_NOT_VISIBLE,
-                    )
+                    if self._verified_board_is_inside(averaged.shape):
+                        self._fail(
+                            "The board is inside the camera image, but pieces "
+                            "hide too much of its lattice for calibration.",
+                            FAILURE_CLEAR_PIECES,
+                        )
+                    else:
+                        self._fail(
+                            "The board was not found in the camera image with "
+                            "the projector black.",
+                            FAILURE_BOARD_NOT_VISIBLE,
+                        )
                     return
                 height, width = averaged.shape[:2]
                 outer = detection.grid_points[[0, 0, 8, 8], [0, 8, 8, 0]]
@@ -1001,6 +1046,21 @@ class ProjectorCalibrationController(QObject):
                 self._progress_total,
             )
             self._schedule(0, self._advance_capture)
+
+    def _verified_board_is_inside(
+        self,
+        image_shape: tuple[int, ...],
+    ) -> bool:
+        grid = self._verified_camera_grid
+        if grid is None or len(image_shape) < 2:
+            return False
+        height, width = image_shape[:2]
+        outer = grid[[0, 0, 8, 8], [0, 8, 8, 0]]
+        return bool(
+            np.min(outer) >= 0
+            and np.max(outer[:, 0]) <= width - 1
+            and np.max(outer[:, 1]) <= height - 1
+        )
 
     def _verify_gray_code_pair(self, inverse_key: str) -> bool:
         """Check a captured pair; recapture or fail when it is unreliable."""
@@ -1363,10 +1423,30 @@ class ProjectorCalibrationController(QObject):
                 self._adaptive_cropped_mode
                 and self._adaptive_phase == "discovery"
             ):
+                if self._adaptive_completion_stage == "pattern-only":
+                    if self._adaptive_rough_mapping is None:
+                        raise RuntimeError(
+                            "Coded discovery mapping is not available."
+                        )
+                    self._complete_unvalidated(
+                        self._adaptive_rough_mapping,
+                        "pattern-only",
+                    )
+                    return
                 self._prepare_adaptive_gray_code()
                 return
             elif self._adaptive_cropped_mode:
                 self._calculate_adaptive_mapping()
+                if self._adaptive_completion_stage == "gray-code":
+                    if self._mapping is None:
+                        raise RuntimeError(
+                            "Gray-code mapping is not available."
+                        )
+                    self._complete_unvalidated(
+                        self._mapping,
+                        "gray-code",
+                    )
+                    return
             elif self._coded_pattern_mode:
                 self._calculate_coded_mapping()
             else:
@@ -1374,6 +1454,37 @@ class ProjectorCalibrationController(QObject):
             self._start_validation()
         except (CalibrationError, ValueError, cv2.error) as error:
             self._fail_with_error(error)
+
+    def _complete_unvalidated(
+        self,
+        mapping: MappingResult,
+        mode: Literal["pattern-only", "gray-code"],
+    ) -> None:
+        if self._detection is None:
+            raise RuntimeError("Calibration board detection is not available.")
+        self._mapping = mapping
+        self._projector.set_projector_grid(mapping.projector_grid)
+        result = CalibrationResult(
+            board_detection=self._detection,
+            mapping=mapping,
+            validation=None,
+            mode=mode,
+        )
+        self._active = False
+        self._collecting = False
+        self._projector.show_grid()
+        self.active_changed.emit(False)
+        self.progress_changed.emit(
+            self._progress_total,
+            self._progress_total,
+        )
+        label = (
+            "Pattern-only calibration"
+            if mode == "pattern-only"
+            else "Calibration without dots"
+        )
+        self.status_changed.emit(f"{label} succeeded without validation.")
+        self.completed.emit(result)
 
     def _calculate_mapping(self) -> None:
         black = self._captures["black"]

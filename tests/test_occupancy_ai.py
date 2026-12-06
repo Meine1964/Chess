@@ -10,7 +10,6 @@ from src.chess_camera.occupancy_ai import (
     MODEL_INPUT_SIZE,
     OccupancyAiModel,
     OccupancyMetrics,
-    choose_occupancy_session_splits,
     occupancy_metrics,
     prepare_occupancy_input,
     select_occupancy_threshold,
@@ -71,28 +70,6 @@ def test_ai_occupancy_detector_requires_stable_model_agreement() -> None:
 
     detector.reset_observations()
     assert detector.observe(frame, grid).observation_count == 1
-
-
-def test_occupancy_session_splits_are_disjoint_and_deterministic() -> None:
-    samples = [
-        (session, label)
-        for session in "abcdef"
-        for label in ("empty", "occupied")
-        for _index in range(2)
-    ]
-
-    first = choose_occupancy_session_splits(samples)
-    second = choose_occupancy_session_splits(samples)
-
-    assert first == second
-    training, validation, test = first
-    assert training
-    assert validation
-    assert test
-    assert not training & validation
-    assert not training & test
-    assert not validation & test
-    assert training | validation | test == set("abcdef")
 
 
 def test_threshold_and_metrics_are_occupancy_specific() -> None:

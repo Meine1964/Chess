@@ -564,16 +564,18 @@ the context menu shall not make its squares selectable.
 For each square, the widget shall draw:
 
 1. Square background.
-2. Persistent last-move source and destination lightening.
+2. Persistent accepted-move source and destination green fill.
 3. Selected-square fill and border.
 4. Piece SVG.
 5. File and rank labels.
 
 Coordinate labels and the selected-square border shall remain visible.
 
-After an accepted move, both its source and destination squares shall remain
-visibly lighter on the UI board until another move is accepted. An explicit
-reset to the standard starting position shall clear the highlight.
+After an accepted legal move, both its source and destination squares shall
+remain green on the UI board until another move is accepted. Illegal and
+correction squares remain red. An explicit reset to the standard starting
+position shall clear the accepted-move highlight. Lichess pending-move
+guidance remains the separate white guidance state.
 
 In Offline legal mode, accepting a move shall illuminate its source and
 destination on the projector for exactly one second. The optional next-turn
@@ -894,6 +896,11 @@ verification, startup shall first compare stable physical occupancy with the
 saved piece map, as specified in section 4.4. Only a matching observation,
 taken after projector blackout and exposure settling, replaces and persists
 the appearance reference. Move tracking shall remain paused until then. If
+the piece synchronizer was already initialized from saved settings but its
+appearance reference was missing or incompatible, the matching stable
+observation shall still establish a fresh reference; restored logical state
+must not bypass this readiness step. A mismatch shall keep the saved position
+authoritative, report the differing squares, and accept no move. If
 occupancy detection is unreliable for a visibly correct board, the user may
 explicitly choose **Stop reconciliation** to accept the current board and
 capture a clean reference; this is never done automatically.

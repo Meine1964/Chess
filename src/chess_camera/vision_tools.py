@@ -8,13 +8,14 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from queue import Empty
+from threading import Thread
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 import cv2
 import numpy as np
 from PySide6.QtCore import (
-    QObject, QProcess, QSettings, QStandardPaths, QTimer, Qt,
+    QObject, QProcess, QSettings, QStandardPaths, QTimer, Qt, Signal,
 )
 from PySide6.QtGui import (
     QAction, QImage, QKeySequence, QPixmap, QResizeEvent, QShortcut,
@@ -36,6 +37,11 @@ from .chess_position import (
 )
 from .chessboard_widget import rotate_square
 from .hand_ai import HAND_AI_DIAGNOSTIC_THRESHOLD, HandAiModel
+from .model_disagreement import (
+    ModelPrediction,
+    disagreement_model_signature,
+    scan_model_predictions,
+)
 from .occupancy_ai import OccupancyAiModel
 from .piece_colour_ai import PieceColourAiModel
 from .projector_calibration import CalibrationError, detect_board_orientation
@@ -58,6 +64,7 @@ if TYPE_CHECKING:
 _VISION_DATA_ROOT = Path(__file__).resolve().parents[2] / "vision-data"
 _OCCUPANCY_AI_SETTLE_MS = 1000
 _INTERESTING_CANDIDATE_LIMIT = 8
+_MODEL_DISAGREEMENTS_FILTER = "Model disagreements"
 _VISION_DIALOG_SETTINGS_PREFIX = "vision/dialog"
 _LABEL_DISPLAY: dict[str, tuple[str, ...]] = {
     "occupancy": ("not occupied", "occupied", "unknown"),
@@ -129,6 +136,12 @@ class ReviewImage(QLabel):
         self.scale_image()
 
 
+class _DisagreementScanSignals(QObject):
+    completed = Signal(int, object, object, object)
+    failed = Signal(int, str)
+    progress = Signal(int, int, int)
+
+
 class VisionReviewDialog(QDialog):
     def __init__(
         self, parent: QWidget | None = None, dataset: VisionDataset | None = None,
@@ -154,6 +167,24 @@ class VisionReviewDialog(QDialog):
         self.occupied_colour = "unknown"
         self.occupied_piece_type = "unknown"
         self.shortcuts: list[QShortcut] = []
+        self._disagreement_predictions: dict[str, ModelPrediction] = {}
+        self._disagreement_cache_key: tuple[object, ...] | None = None
+        self._disagreement_cache_revision: tuple[int, int] | None = None
+        self._disagreement_scan_generation = 0
+        self._disagreement_scan_active = False
+        self._disagreement_scan_pending = False
+        self._disagreement_active_key: tuple[object, ...] | None = None
+        self._disagreement_active_revision: tuple[int, int] | None = None
+        self._disagreement_signals = _DisagreementScanSignals(self)
+        self._disagreement_signals.completed.connect(
+            self._disagreement_scan_completed
+        )
+        self._disagreement_signals.failed.connect(
+            self._disagreement_scan_failed
+        )
+        self._disagreement_signals.progress.connect(
+            self._disagreement_scan_progress
+        )
         layout = QVBoxLayout(self)
         toolbar = QHBoxLayout()
         self.filter_layout = toolbar
@@ -164,18 +195,25 @@ class VisionReviewDialog(QDialog):
         self.kind.addItems(
             ["All examples", "Piece detection", "Hand detection"]
         )
-        self.kind.currentIndexChanged.connect(self.reload)
+        self.kind.currentIndexChanged.connect(self._review_context_changed)
         toolbar.addWidget(self.kind)
         self.date_filter = QComboBox()
         self.date_filter.addItems(["Today", "All dates"])
         self.date_filter.currentIndexChanged.connect(self.reload)
         toolbar.addWidget(self.date_filter)
         self.label_filter = QComboBox()
-        self.label_filter.addItems(["Unlabelled", "Edge cases", "All labels"])
-        self.label_filter.currentIndexChanged.connect(self.reload)
+        self.label_filter.addItems([
+            "Unlabelled",
+            "Edge cases",
+            "All labels",
+            _MODEL_DISAGREEMENTS_FILTER,
+        ])
+        self.label_filter.currentIndexChanged.connect(
+            self._label_filter_changed
+        )
         toolbar.addWidget(self.label_filter)
         self.refresh_button = QPushButton("Refresh")
-        self.refresh_button.clicked.connect(self.reload)
+        self.refresh_button.clicked.connect(self._refresh_requested)
         toolbar.addWidget(self.refresh_button)
         self.export_button = QPushButton("Export manifest...")
         self.export_button.clicked.connect(self.export)
@@ -271,7 +309,9 @@ class VisionReviewDialog(QDialog):
         self.accept_all_button.clicked.connect(self.accept_all_displayed)
         buttons.addWidget(self.accept_all_button)
         self.discard_button = QPushButton("Discard observation")
-        self.discard_button.setToolTip("Delete this observation (Delete).")
+        self.discard_button.setToolTip(
+            "Delete this observation (lowercase d or Delete)."
+        )
         self.discard_button.clicked.connect(self.discard)
         buttons.addWidget(self.discard_button)
         self.discard_session_button = QPushButton("Discard session...")
@@ -287,6 +327,7 @@ class VisionReviewDialog(QDialog):
             ("Right", lambda: self.navigate(1)),
             ("Left", lambda: self.navigate(-1)),
             ("Delete", self.discard),
+            ("D", self.discard),
             ("1", lambda: self.set_label(0)),
             ("2", lambda: self.set_label(1)),
             ("3", lambda: self.set_label(2)),
@@ -310,35 +351,256 @@ class VisionReviewDialog(QDialog):
         try:
             self.dataset = VisionDataset(Path(path))
             self.index = 0
-            self.reload()
+            self._invalidate_disagreement_cache()
+            self._review_context_changed()
         except COLLECTION_ERRORS as error:
             self.status.setText(f"Could not open dataset: {error}")
             return
+
+    def _selected_review_kind(self) -> Literal["occupancy", "hand"] | None:
+        if self.kind.currentIndex() == 1:
+            return "occupancy"
+        if self.kind.currentIndex() == 2:
+            return "hand"
+        return None
+
+    def _disagreement_filter_active(self) -> bool:
+        return self.label_filter.currentText() == _MODEL_DISAGREEMENTS_FILTER
+
+    def _invalidate_disagreement_cache(self) -> None:
+        self._disagreement_scan_generation += 1
+        self._disagreement_predictions = {}
+        self._disagreement_cache_key = None
+        self._disagreement_cache_revision = None
+
+    def _review_context_changed(self) -> None:
+        self._invalidate_disagreement_cache()
+        if self._disagreement_filter_active():
+            self._start_disagreement_scan()
+        else:
+            self.reload()
+
+    def _label_filter_changed(self) -> None:
+        self._disagreement_scan_generation += 1
+        if self._disagreement_filter_active():
+            self._start_disagreement_scan()
+        else:
+            self.reload()
+
+    def _refresh_requested(self) -> None:
+        if self._disagreement_filter_active():
+            self._invalidate_disagreement_cache()
+            self._start_disagreement_scan()
+        else:
+            self.reload()
+
+    def _disagreement_context(
+        self,
+    ) -> tuple[
+        tuple[object, ...],
+        tuple[int, int],
+        Literal["occupancy", "hand"],
+    ]:
+        if self.dataset is None:
+            raise ValueError("Open a dataset first.")
+        kind = self._selected_review_kind()
+        if kind is None:
+            raise ValueError(
+                "Choose Piece detection or Hand detection for model disagreements."
+            )
+        signature = disagreement_model_signature(kind)
+        return (
+            (self.dataset.identity, kind, *signature),
+            self.dataset.revision,
+            kind,
+        )
+
+    def _start_disagreement_scan(self) -> None:
+        try:
+            key, revision, kind = self._disagreement_context()
+        except COLLECTION_ERRORS as error:
+            self.records = []
+            self.display()
+            self.status.setText(f"Model disagreement scan unavailable: {error}")
+            return
+        if (
+            self._disagreement_cache_key == key
+            and self._disagreement_cache_revision == revision
+        ):
+            self.reload()
+            return
+        if self._disagreement_scan_active:
+            if (
+                self._disagreement_active_key == key
+                and self._disagreement_active_revision == revision
+            ):
+                self.status.setText(
+                    "Scanning model disagreements in the background..."
+                )
+                return
+            self._disagreement_scan_pending = True
+            self.records = []
+            self.display()
+            self.status.setText(
+                "Waiting to restart the model disagreement scan..."
+            )
+            return
+        self._disagreement_scan_generation += 1
+        generation = self._disagreement_scan_generation
+        dataset = self.dataset
+        if dataset is None:
+            return
+        self._disagreement_scan_active = True
+        self._disagreement_scan_pending = False
+        self._disagreement_active_key = key
+        self._disagreement_active_revision = revision
+        self.records = []
+        self.display()
+        self.status.setText("Scanning model disagreements in the background...")
+
+        def scan() -> None:
+            try:
+                predictions = scan_model_predictions(
+                    dataset,
+                    kind,
+                    stop_requested=lambda: (
+                        generation != self._disagreement_scan_generation
+                    ),
+                    progress=lambda completed, total: (
+                        self._disagreement_signals.progress.emit(
+                            generation,
+                            completed,
+                            total,
+                        )
+                    ),
+                )
+            except COLLECTION_ERRORS as error:
+                self._disagreement_signals.failed.emit(
+                    generation,
+                    str(error),
+                )
+                return
+            self._disagreement_signals.completed.emit(
+                generation,
+                key,
+                revision,
+                predictions,
+            )
+
+        Thread(
+            target=scan,
+            name="model-disagreement-scan",
+            daemon=True,
+        ).start()
+
+    def _disagreement_scan_progress(
+        self,
+        generation: int,
+        completed: int,
+        total: int,
+    ) -> None:
+        if (
+            generation == self._disagreement_scan_generation
+            and self._disagreement_filter_active()
+        ):
+            self.status.setText(
+                "Scanning model disagreements in the background: "
+                f"{completed}/{total} model inputs."
+            )
+
+    def _disagreement_scan_completed(
+        self,
+        generation: int,
+        key: object,
+        revision: object,
+        predictions: object,
+    ) -> None:
+        self._disagreement_scan_active = False
+        self._disagreement_active_key = None
+        self._disagreement_active_revision = None
+        if (
+            generation != self._disagreement_scan_generation
+            or not self._disagreement_filter_active()
+        ):
+            if self._disagreement_scan_pending:
+                self._start_disagreement_scan()
+            return
+        if (
+            not isinstance(key, tuple)
+            or not isinstance(revision, tuple)
+            or not isinstance(predictions, dict)
+        ):
+            self._disagreement_scan_failed(
+                generation,
+                "The background scan returned invalid results.",
+            )
+            return
+        self._disagreement_cache_key = key
+        self._disagreement_cache_revision = revision
+        self._disagreement_predictions = predictions
+        try:
+            if self.dataset is None or self.dataset.revision != revision:
+                self._invalidate_disagreement_cache()
+                self._start_disagreement_scan()
+                return
+            self.reload()
+        except COLLECTION_ERRORS as error:
+            self._disagreement_scan_failed(generation, str(error))
+            return
+        if not self.records:
+            self.status.setText(
+                "No confident model disagreements match the active filters."
+            )
+
+    def _disagreement_scan_failed(
+        self,
+        generation: int,
+        message: str,
+    ) -> None:
+        self._disagreement_scan_active = False
+        self._disagreement_active_key = None
+        self._disagreement_active_revision = None
+        if generation != self._disagreement_scan_generation:
+            if self._disagreement_scan_pending:
+                self._start_disagreement_scan()
+            return
+        self._disagreement_predictions = {}
+        self._disagreement_cache_key = None
+        self._disagreement_cache_revision = None
+        self.records = []
+        self.display()
+        self.status.setText(f"Model disagreement scan failed: {message}")
+
+    def _refresh_cached_dataset_revision(self) -> None:
+        if (
+            self.dataset is not None
+            and self._disagreement_cache_key is not None
+        ):
+            self._disagreement_cache_revision = self.dataset.revision
+
     def reload(self) -> None:
+        if self._disagreement_filter_active():
+            try:
+                context = self._disagreement_context()
+                key, revision = context[0], context[1]
+            except COLLECTION_ERRORS as error:
+                self.records = []
+                self.display()
+                self.status.setText(
+                    f"Model disagreement scan unavailable: {error}"
+                )
+                return
+            if (
+                self._disagreement_cache_key != key
+                or self._disagreement_cache_revision != revision
+            ):
+                self._start_disagreement_scan()
+                return
         try:
             self.records = [] if self.dataset is None else self.dataset.records()
-            selected = ("", "occupancy", "hand")[self.kind.currentIndex()]
-            if selected:
-                self.records = [item for item in self.records if item.kind == selected]
-            if self.date_filter.currentIndex() == 0:
-                today = datetime.now().astimezone().date()
-                self.records = [
-                    item
-                    for item in self.records
-                    if datetime.fromisoformat(item.created_at)
-                    .astimezone()
-                    .date()
-                    == today
-                ]
-            if self.label_filter.currentIndex() == 0:
-                self.records = [
-                    item for item in self.records if not item.reviewed
-                ]
-            elif self.label_filter.currentIndex() == 1:
-                self.records = [
-                    item for item in self.records
-                    if item.metadata.get("edge_case_candidate") is True
-                ]
+            self.records = [
+                item for item in self.records if self._matches_filters(item)
+            ]
             if self.follow_latest:
                 self.index = max(0, len(self.records) - 1)
             else:
@@ -348,6 +610,52 @@ class VisionReviewDialog(QDialog):
             self.records = []
             self.display()
             self.status.setText(f"Could not load examples: {error}")
+
+    def _matches_filters(self, item: StoredSample) -> bool:
+        selected = ("", "occupancy", "hand")[self.kind.currentIndex()]
+        if selected and item.kind != selected:
+            return False
+        if self.date_filter.currentIndex() == 0:
+            today = datetime.now().astimezone().date()
+            if datetime.fromisoformat(item.created_at).astimezone().date() != today:
+                return False
+        if self.label_filter.currentIndex() == 0:
+            return not item.reviewed
+        if self.label_filter.currentIndex() == 1:
+            return item.metadata.get("edge_case_candidate") is True
+        if self._disagreement_filter_active():
+            prediction = self._disagreement_predictions.get(item.sample_id)
+            return (
+                prediction is not None
+                and bool(prediction.disagreement_reasons(item))
+            )
+        return True
+
+    def _update_current_record(
+        self,
+        item: StoredSample,
+        *,
+        advance: bool = False,
+    ) -> None:
+        current = self.current()
+        if current is None or current.sample_id != item.sample_id:
+            raise ValueError("The reviewed observation selection changed.")
+        if self._matches_filters(item):
+            self.records[self.index] = item
+            self.display()
+            if advance:
+                self.navigate(1)
+            return
+        self.records.pop(self.index)
+        self.index = min(self.index, max(0, len(self.records) - 1))
+        self.display()
+
+    def _remove_current_record(self) -> None:
+        if self.current() is None:
+            return
+        self.records.pop(self.index)
+        self.index = min(self.index, max(0, len(self.records) - 1))
+        self.display()
 
     def display(self) -> None:
         for label in (self.before, self.after):
@@ -481,11 +789,21 @@ class VisionReviewDialog(QDialog):
                 image = images["current"].copy()
                 image[images["current_valid"] == 0] = (60, 0, 60)
                 self.after.set_image(image, turns)
-            self.status.setText(
+            status = (
                 (review_problem + "\n" if review_problem else "")
                 + "Label selections save immediately. B/W commit occupied "
                 "+ colour; shortcuts B/W/1/2/3 show the next image."
             )
+            prediction = self._disagreement_predictions.get(item.sample_id)
+            if self._disagreement_filter_active() and prediction is not None:
+                reasons = prediction.disagreement_reasons(item)
+                if reasons:
+                    status += (
+                        "\nModel disagreement review candidate; no label was "
+                        "changed automatically.\n"
+                        + "\n".join(reasons)
+                    )
+            self.status.setText(status)
         except (KeyError, *COLLECTION_ERRORS) as error:
             self.primary_label.setEnabled(False)
             self.piece_colour.setEnabled(False)
@@ -518,7 +836,8 @@ class VisionReviewDialog(QDialog):
             self.dataset.review_input(
                 item.sample_id, field, self.square_colour.currentText(),
             )
-            self.reload()
+            self._refresh_cached_dataset_revision()
+            self._update_current_record(self.dataset.record(item.sample_id))
         except COLLECTION_ERRORS as error:
             self.display()
             self.status.setText(f"Could not save input: {error}. Stored inputs restored.")
@@ -605,18 +924,15 @@ class VisionReviewDialog(QDialog):
             self.dataset.review(
                 item.sample_id, label, piece_colour=colour, piece_type=piece_type,
             )
+            self._refresh_cached_dataset_revision()
             if field == "piece" and colour is not None and colour != "none":
                 self.occupied_colour = colour
             if field == "type" and piece_type is not None and piece_type != "none":
                 self.occupied_piece_type = piece_type
-            previous_sample_id = item.sample_id
-            self.reload()
-            if (
-                advance
-                and self.current() is not None
-                and self.current().sample_id == previous_sample_id
-            ):
-                self.navigate(1)
+            self._update_current_record(
+                self.dataset.record(item.sample_id),
+                advance=advance,
+            )
         except COLLECTION_ERRORS as error:
             self.display()
             self.status.setText(f"Could not save label: {error}. Stored labels restored.")
@@ -627,7 +943,9 @@ class VisionReviewDialog(QDialog):
             return
         try:
             self.dataset.discard(sample_id=item.sample_id, reason="reviewer-discard")
-            self.reload()
+            self._refresh_cached_dataset_revision()
+            self._disagreement_predictions.pop(item.sample_id, None)
+            self._remove_current_record()
         except COLLECTION_ERRORS as error:
             self.status.setText(f"Could not discard example: {error}")
 
@@ -1310,11 +1628,6 @@ class VisionTools(QObject):
         if self.collecting:
             self.message(
                 "Stop vision-data collection before retraining Hand AI."
-            )
-            return
-        if self.hand_ai_test_active:
-            self.message(
-                "Disable the Hand AI percentage test before retraining."
             )
             return
         if self.occupancy_ai_test_active:
@@ -2243,6 +2556,7 @@ class VisionTools(QObject):
             source[1].copy(),
             self.window._board_quarter_turns,
             parity,
+            int(getattr(self.window, "_board_illumination_percent", 20)),
             model.threshold,
             model.model_digest,
             colour_model.confidence_threshold,
@@ -2374,6 +2688,7 @@ class VisionTools(QObject):
             model.threshold,
             model.model_digest,
             self.window._board_quarter_turns,
+            int(getattr(self.window, "_board_illumination_percent", 20)),
         ))
         self._set_piece_colour_ai_correction_capture(PieceColourAiCapture(
             source[0].copy(),
@@ -2382,6 +2697,7 @@ class VisionTools(QObject):
             colour_model.confidence_threshold,
             colour_model.model_digest,
             self.window._board_quarter_turns,
+            int(getattr(self.window, "_board_illumination_percent", 20)),
         ))
         self.message(
             f"Occupancy AI: {occupied_count}/64 occupied; "
@@ -2689,17 +3005,26 @@ class VisionTools(QObject):
                 f"Could not determine visible square colours: {error}"
             )
             return False
-        if light_square_parity != 0:
-            self.message(
-                "Piece recording supports only 0° or 180° board orientation; "
-                "the visible square colours indicate 90° or 270°."
+        orientation_choices = (
+            (
+                ("White at bottom (0° grid mapping)", 0),
+                ("White at top (180° grid mapping)", 2),
             )
-            return False
-        choices = (
-            "White at bottom (0°)",
-            "White at top (180°)",
+            if light_square_parity == 0
+            else (
+                ("White at left in camera view (90° grid mapping)", 1),
+                ("White at right in camera view (270° grid mapping)", 3),
+            )
         )
-        current = 1 if self.window._board_quarter_turns == 2 else 0
+        choices = tuple(label for label, _turns in orientation_choices)
+        current = next(
+            (
+                index
+                for index, (_label, turns) in enumerate(orientation_choices)
+                if turns == self.window._board_quarter_turns
+            ),
+            0,
+        )
         selected, accepted = QInputDialog.getItem(
             self.window,
             "Piece-recording orientation",
@@ -2711,7 +3036,7 @@ class VisionTools(QObject):
         if not accepted:
             self.message("Piece recording cancelled: orientation not selected.")
             return False
-        turns = 2 if selected == choices[1] else 0
+        turns = dict(orientation_choices)[selected]
         try:
             self.window._set_piece_recording_orientation(turns)
         except (OSError, ValueError) as error:

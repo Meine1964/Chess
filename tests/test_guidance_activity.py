@@ -939,7 +939,9 @@ def _edge_gate_window(gate: MagicMock) -> SimpleNamespace:
             collecting=False,
             hand_collector=None,
             occupancy_ai_test_active=False,
+            candidate_collection_active=False,
             occupancy_ai_hand_observation=MagicMock(),
+            candidate_hand_observation=MagicMock(),
         ),
         _occupancy_status=MagicMock(),
         _projector_status=MagicMock(),
@@ -993,6 +995,10 @@ def test_board_edge_gate_skips_ticks_that_cannot_register() -> None:
         assert not CameraWindow._board_edge_gate_blocks(window)
     gate.observe.assert_not_called()
 
+    window._vision_tools.candidate_collection_active = True
+    assert CameraWindow._board_edge_gate_blocks(window)
+
+    window._vision_tools.candidate_collection_active = False
     window._vision_tools.occupancy_ai_test_active = True
     assert CameraWindow._board_edge_gate_blocks(window)
 
@@ -1001,7 +1007,7 @@ def test_board_edge_gate_skips_ticks_that_cannot_register() -> None:
     assert CameraWindow._board_edge_gate_blocks(window)
     window._reference_move_tracker.last_state = "activity"
     assert CameraWindow._board_edge_gate_blocks(window)
-    assert gate.observe.call_count == 3
+    assert gate.observe.call_count == 4
 
 
 def test_blocking_edge_gate_resets_ai_before_new_measurement() -> None:
@@ -1045,6 +1051,7 @@ def test_blocking_edge_gate_resets_ai_before_new_measurement() -> None:
         _occupancy_detector=detector,
         _board_quarter_turns=0,
         _board_edge_gate_blocks=MagicMock(return_value=True),
+        _run_reference_first_gameplay_tick=MagicMock(return_value=False),
         _update_reference_move_tracking=MagicMock(),
     )
 

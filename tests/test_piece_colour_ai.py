@@ -7,7 +7,6 @@ import pytest
 from src.chess_camera.piece_colour_ai import (
     PieceColourAiModel,
     PieceColourMetrics,
-    choose_piece_colour_session_splits,
     classify_piece_colours,
     piece_colour_metrics,
     select_piece_colour_threshold,
@@ -34,22 +33,6 @@ def test_piece_colour_metrics_include_uncertain_as_missed() -> None:
     )
     assert threshold <= 0.8
     assert selected.balanced_accuracy == 1.0
-
-
-def test_piece_colour_splits_are_session_grouped() -> None:
-    samples = [
-        (session, colour)
-        for session in "abcdef"
-        for colour in ("white", "black")
-        for _index in range(2)
-    ]
-
-    training, validation, test = choose_piece_colour_session_splits(samples)
-
-    assert training and validation and test
-    assert not training & validation
-    assert not training & test
-    assert not validation & test
 
 
 def test_piece_colour_runtime_validates_and_classifies(

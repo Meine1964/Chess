@@ -567,8 +567,11 @@ After calibration is completed or restored, the application:
    centroid as projector-plane evidence, because projection onto a raised
    piece is displaced by parallax.
 9. Accepts in-plane board movement when the updated square remains aligned.
-10. Requires two consecutive projected-square or remapping failures before
-   invalidation.
+10. Requires two consecutive genuine projected-square or remapping-geometry
+   failures before invalidation. A candidate board remap that would extend
+   beyond the physical projector display is rejected non-destructively: the
+   last valid mapping remains active and monitoring continues so moving the
+   board back into projector coverage can recover automatically.
 11. Silently retains the last confirmed mapping while a hand, piece, or other
    temporary obstruction prevents board detection. A missed detection never
    constitutes evidence of board movement or calibration loss.

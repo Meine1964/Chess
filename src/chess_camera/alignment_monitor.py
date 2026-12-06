@@ -16,6 +16,7 @@ from .board_detector import (
 )
 from .calibration_controller import CalibrationResult
 from .projector_calibration import (
+    BoardOutsideProjectorError,
     CalibrationError,
     GrayImage,
     MappingResult,
@@ -1048,6 +1049,14 @@ class AlignmentMonitor(QObject):
                     detection.grid_points,
                     self._projector_size,
                 )
+            except BoardOutsideProjectorError:
+                self._geometry_failure_count = 0
+                self._geometry_failure_source = None
+                self.status_changed.emit(
+                    "Board movement is outside projector coverage; retaining "
+                    "the last valid mapping and continuing to follow the board."
+                )
+                return
             except (CalibrationError, ValueError) as error:
                 self._geometry_failed(str(error), "camera")
                 return
@@ -1055,6 +1064,7 @@ class AlignmentMonitor(QObject):
                 board_detection=detection,
                 mapping=updated_mapping,
                 validation=self._result.validation,
+                mode=self._result.mode,
             )
             self._warp_black_reference(
                 old_camera_grid,

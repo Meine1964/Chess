@@ -12,11 +12,13 @@ import cv2
 from src.chess_camera.chess_position import Position, standard_position
 from src.chess_camera.chessboard_widget import rotate_square
 from src.chess_camera.vision_collection import (
-    AiOccupancyCapture, Capture, HandCapture, VisionCollector,
-    ai_occupancy_correction_samples, occupancy_samples,
+    AiOccupancyCapture, Capture, HandCapture, InterestingSquare,
+    InterestingSquareCapture, VisionCollector,
+    ai_occupancy_correction_samples, interesting_square_samples,
+    occupancy_samples,
 )
 from src.chess_camera.vision_data import (
-    VisionDataset, VisionSample, demonstration_samples, normalize_view,
+    StoredSample, VisionDataset, VisionSample, demonstration_samples, normalize_view,
     display_quarter_turns,
 )
 
@@ -38,6 +40,69 @@ def sample(session="session", *, demo=False):
          "valid": np.full((32, 32), 255, np.uint8)},
         {"label_source": "test"}, session, demo,
     )
+
+
+def test_stored_sample_capture_day_uses_recorded_local_date() -> None:
+    record = StoredSample(
+        "id",
+        "occupancy",
+        "empty",
+        "empty",
+        "session",
+        False,
+        {},
+        True,
+        "2026-12-06T00:15:00+01:00",
+    )
+
+    assert record.local_capture_day == "2026-12-06"
+
+    with pytest.raises(ValueError, match="UTC offset"):
+        replace(record, created_at="2026-12-06T00:15:00").local_capture_day
+
+
+def test_fixed_training_partition_persists_and_excludes_new_samples(
+    tmp_path,
+) -> None:
+    dataset = VisionDataset.create(tmp_path)
+    first_ids = dataset.save(
+        [sample("first"), sample("second")],
+        20_000_000,
+        reviewed=True,
+    )
+    frozen = frozenset((first_ids[0],))
+
+    assert dataset.freeze_training_partition(
+        "occupancy",
+        "validation",
+        frozen,
+    ) == frozen
+    dataset.save(
+        [sample("current-setup")],
+        20_000_000,
+        reviewed=True,
+    )
+
+    reopened = VisionDataset(tmp_path)
+    assert reopened.training_partition_ids(
+        "occupancy",
+        "validation",
+    ) == frozen
+    assert reopened.freeze_training_partition(
+        "piece-colour",
+        "validation",
+        frozenset((first_ids[1],)),
+    ) == frozenset((first_ids[1],))
+    assert reopened.training_partition_ids(
+        "piece-colour",
+        "validation",
+    ) == frozenset((first_ids[1],))
+    with pytest.raises(ValueError, match="already assigned"):
+        reopened.freeze_training_partition(
+            "occupancy",
+            "validation",
+            frozenset((first_ids[1],)),
+        )
 
 
 @pytest.mark.parametrize("metadata, expected", [
@@ -73,49 +138,14 @@ def test_hand_orientation_is_retained_for_current_images(tmp_path):
         collector.close(wait=True)
 
 
-def test_ai_occupancy_capture_stores_unreviewed_proposals(tmp_path):
-    dataset = VisionDataset.create(tmp_path)
-    collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
-    image, grid = recorded_board()
-    probabilities = tuple(
-        0.9 if index in (0, 63) else 0.1
-        for index in range(64)
-    )
-    try:
-        collector.ai_occupancy(AiOccupancyCapture(
-            image,
-            grid,
-            probabilities,
-            0.5,
-            "model-digest",
-            0,
-        ))
-        wait_for(
-            lambda: len(dataset.records()) == 64
-            or collector.failed.is_set()
-        )
-        assert not collector.failed.is_set()
-        records = dataset.records()
-        assert len(records) == 64
-        assert sum(item.label == "occupied" for item in records) == 2
-        assert all(not item.reviewed for item in records)
-        assert all(
-            item.metadata["label_source"] == "occupancy-ai-proposal"
-            and item.metadata["label_strength"] == "unreviewed-proposal"
-            and item.metadata["model_digest"] == "model-digest"
-            for item in records
-        )
-    finally:
-        collector.close(wait=True)
-
-
-def test_ai_occupancy_corrections_are_reviewed_and_orientation_safe(tmp_path):
+def test_ai_occupancy_corrections_are_unreviewed_and_orientation_safe(tmp_path):
     dataset = VisionDataset.create(tmp_path)
     image, grid = recorded_board()
     logical = (4, 2)
     physical = rotate_square(*logical, 1)
     probabilities = [0.1] * 64
-    probabilities[physical[0] * 8 + physical[1]] = 0.9
+    predictions = [False] * 64
+    predictions[physical[0] * 8 + physical[1]] = True
     capture = AiOccupancyCapture(
         image,
         grid,
@@ -123,6 +153,8 @@ def test_ai_occupancy_corrections_are_reviewed_and_orientation_safe(tmp_path):
         0.5,
         "model-digest",
         1,
+        60,
+        tuple(predictions),
     )
 
     samples = ai_occupancy_correction_samples(
@@ -130,17 +162,80 @@ def test_ai_occupancy_corrections_are_reviewed_and_orientation_safe(tmp_path):
         (logical, logical),
         "correction-session",
     )
-    dataset.save(samples, 20_000_000, reviewed=True)
+    dataset.save(samples, 20_000_000)
 
     records = dataset.records()
     assert len(records) == 1
     assert records[0].label == "empty"
-    assert records[0].reviewed
+    assert not records[0].reviewed
+    assert records[0].metadata["label_strength"] == "unreviewed-correction"
     assert records[0].metadata["algebraic_square"] == "c4"
     assert records[0].metadata["physical_square"] == list(physical)
     assert records[0].metadata["original_prediction"] == "occupied"
     assert records[0].metadata["label_source"] == "user-correction"
     assert records[0].metadata["model_digest"] == "model-digest"
+    assert records[0].metadata["model_probability"] == 0.1
+    assert records[0].metadata["board_illumination_percent"] == 60
+    assert (
+        records[0].metadata["prediction_source"]
+        == "stabilized-observations"
+    )
+
+
+def test_interesting_square_candidates_have_no_ai_training_label(tmp_path):
+    image, grid = recorded_board()
+    capture = InterestingSquareCapture(
+        image,
+        grid,
+        2,
+        0,
+        80,
+        0.4,
+        "occupancy-model",
+        0.75,
+        "colour-model",
+        (
+            InterestingSquare(
+                (2, 4),
+                0.42,
+                0.55,
+                0.8,
+                0.9,
+                0.7,
+                0.82,
+            ),
+        ),
+    )
+
+    samples = interesting_square_samples(capture, "session")
+
+    assert len(samples) == 1
+    sample = samples[0]
+    assert sample.label == "unknown"
+    assert sample.metadata["piece_colour"] == "unknown"
+    assert sample.metadata["label_strength"] == "unreviewed-candidate"
+    assert sample.metadata["source"] == "interesting-square-candidate"
+    assert sample.metadata["square_colour"] == "light"
+    assert sample.metadata["candidate_priority"] == pytest.approx(0.82)
+    assert sample.metadata["board_illumination_percent"] == 80
+
+    dataset = VisionDataset.create(tmp_path)
+    collector = VisionCollector(
+        dataset,
+        20_000_000,
+        tmp_path / "control",
+    )
+    try:
+        collector.interesting_squares(capture)
+        wait_for(
+            lambda: len(dataset.records()) == 1
+            or collector.failed.is_set()
+        )
+        assert not collector.failed.is_set()
+        assert dataset.records()[0].label == "unknown"
+        assert not dataset.records()[0].reviewed
+    finally:
+        collector.close(wait=True)
 
 
 def test_recorded_demo_retains_selected_orientation(tmp_path):
@@ -485,7 +580,16 @@ def test_occupancy_sampling_stores_empty_source_and_occupied_destination(turns):
     before: Position = {(6, 0): "P", (6, 1): "P", (7, 4): "K", (0, 4): "k"}
     after = {**before, (4, 0): "P"}
     del after[(6, 0)]
-    capture = Capture(image, grid, after, before, turns, "game", "move")
+    capture = Capture(
+        image,
+        grid,
+        after,
+        before,
+        turns,
+        "game",
+        "move",
+        light_square_parity=turns % 2,
+    )
     samples = occupancy_samples(capture, "session", 1)
     assert len(samples) == 2
     by_square = {
@@ -801,6 +905,37 @@ def test_hand_collection_keeps_current_observations_and_deduplicates_state(tmp_p
         wait_for(lambda: collector.jobs.unfinished_tasks == 0)
         assert dataset.records()[-1].label == "crossing"
         assert not collector.failed.is_set()
+    finally:
+        collector.close(wait=True)
+
+
+def test_timed_hand_collection_suppresses_unchanged_observations(tmp_path):
+    dataset = VisionDataset.create(tmp_path / "data")
+    collector = VisionCollector(dataset, 20_000_000, tmp_path / "control")
+    image, grid = recorded_board()
+    image = np.pad(image, ((10, 10), (10, 10), (0, 0)))
+    grid = grid + 10
+    try:
+        timed = HandCapture(
+            image,
+            grid,
+            False,
+            uncertain=True,
+            deduplicate=False,
+        )
+        collector.hand(timed)
+        wait_for(lambda: collector.jobs.unfinished_tasks == 0)
+        assert len(dataset.records()) == 1
+
+        collector.hand(timed)
+        wait_for(lambda: collector.jobs.unfinished_tasks == 0)
+        assert len(dataset.records()) == 1
+
+        changed = image.copy()
+        changed[60:100, 60:100] = 255
+        collector.hand(replace(timed, frame=changed))
+        wait_for(lambda: collector.jobs.unfinished_tasks == 0)
+        assert len(dataset.records()) == 2
     finally:
         collector.close(wait=True)
 

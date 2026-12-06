@@ -30,6 +30,8 @@ BOARD_ORIENTATIONS = (
     "Unknown", "White at bottom", "White at left", "White at top", "White at right",
 )
 SquareInputField = Literal["square_colour"]
+TrainingTask = Literal["occupancy", "piece-colour"]
+TrainingPartition = Literal["validation"]
 DATASET_FILENAME = "vision.sqlite3"
 DATASET_VERSION = 3
 HAND_IMAGE_SIZE = 512
@@ -160,6 +162,13 @@ class StoredSample:
             return {"occupancy": known}
         return {"current_obstruction": known}
 
+    @property
+    def local_capture_day(self) -> str:
+        captured = datetime.fromisoformat(self.created_at)
+        if captured.tzinfo is None or captured.utcoffset() is None:
+            raise ValueError("Stored sample creation time must include a UTC offset.")
+        return captured.date().isoformat()
+
 
 class VisionDataset:
     """Connections are short lived; never recreate a missing external dataset."""
@@ -175,6 +184,24 @@ class VisionDataset:
             self.identity = UUID(str(row[1])).hex
             if self.identity != row[1]:
                 raise ValueError("Invalid dataset identity.")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS training_partitions(
+                    task TEXT NOT NULL,
+                    sample TEXT NOT NULL REFERENCES samples(id) ON DELETE CASCADE,
+                    partition TEXT NOT NULL,
+                    created TEXT NOT NULL,
+                    PRIMARY KEY(task, sample))
+                """
+            )
+
+    @property
+    def revision(self) -> tuple[int, int]:
+        try:
+            status = self.path.stat()
+        except OSError as error:
+            raise ValueError(f"Could not inspect the vision dataset: {error}") from error
+        return status.st_mtime_ns, status.st_size
 
     @classmethod
     def create(cls, root: Path) -> "VisionDataset":
@@ -214,6 +241,12 @@ class VisionDataset:
                         label TEXT NOT NULL, created TEXT NOT NULL);
                     CREATE TABLE deletions(
                         sample TEXT PRIMARY KEY, reason TEXT, created TEXT);
+                    CREATE TABLE training_partitions(
+                        task TEXT NOT NULL,
+                        sample TEXT NOT NULL REFERENCES samples(id) ON DELETE CASCADE,
+                        partition TEXT NOT NULL,
+                        created TEXT NOT NULL,
+                        PRIMARY KEY(task, sample));
                     CREATE INDEX samples_session ON samples(session);
                     """
                 )
@@ -401,19 +434,114 @@ class VisionDataset:
             ).fetchall()
         result: list[StoredSample] = []
         for row in rows:
-            metadata = json.loads(row[6])
-            if (
-                row[1] not in LABELS or row[2] not in LABELS[row[1]]
-                or row[3] not in LABELS[row[1]] or not isinstance(metadata, dict)
-            ):
-                raise ValueError("Invalid stored sample schema or label.")
-            item = StoredSample(
-                row[0], row[1], row[2], row[3], row[4], bool(row[5]),
-                metadata, bool(row[8]), row[7],
-            )
+            item = self._stored_sample(row)
             if not training_only or any(item.training_targets.values()):
                 result.append(item)
         return result
+
+    def training_partition_ids(
+        self,
+        task: TrainingTask,
+        partition: TrainingPartition,
+    ) -> frozenset[str]:
+        if task not in ("occupancy", "piece-colour") or partition != "validation":
+            raise ValueError("Unsupported training partition.")
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT sample FROM training_partitions "
+                "WHERE task = ? AND partition = ? ORDER BY sample",
+                (task, partition),
+            ).fetchall()
+        return frozenset(str(row[0]) for row in rows)
+
+    def freeze_training_partition(
+        self,
+        task: TrainingTask,
+        partition: TrainingPartition,
+        sample_ids: frozenset[str],
+    ) -> frozenset[str]:
+        if task not in ("occupancy", "piece-colour") or partition != "validation":
+            raise ValueError("Unsupported training partition.")
+        if not sample_ids:
+            raise ValueError("A training partition cannot be empty.")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = frozenset(
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT sample FROM training_partitions "
+                    "WHERE task = ? AND partition = ?",
+                    (task, partition),
+                ).fetchall()
+            )
+            if existing:
+                if existing != sample_ids:
+                    raise ValueError(
+                        "The fixed training partition is already assigned."
+                    )
+                return existing
+            placeholders = ",".join("?" for _ in sample_ids)
+            rows = connection.execute(
+                f"SELECT id, kind FROM samples WHERE id IN ({placeholders})",
+                tuple(sample_ids),
+            ).fetchall()
+            if (
+                len(rows) != len(sample_ids)
+                or any(str(row[1]) != "occupancy" for row in rows)
+            ):
+                raise ValueError(
+                    "Training partitions require stored piece observations."
+                )
+            created = utc_now()
+            connection.executemany(
+                "INSERT INTO training_partitions VALUES (?, ?, ?, ?)",
+                (
+                    (task, sample_id, partition, created)
+                    for sample_id in sorted(sample_ids)
+                ),
+            )
+        return sample_ids
+
+    def record(self, sample_id: str) -> StoredSample:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT s.id, kind, label, original_label, session, demo, "
+                "metadata, created, reviewed FROM samples s WHERE s.id = ?",
+                (sample_id,),
+            ).fetchone()
+        if row is None:
+            raise ValueError("Missing observation.")
+        return self._stored_sample(row)
+
+    @staticmethod
+    def _stored_sample(row: tuple[object, ...]) -> StoredSample:
+        metadata = json.loads(str(row[6]))
+        kind = str(row[1])
+        label = str(row[2])
+        original_label = str(row[3])
+        if kind == "occupancy":
+            sample_kind: SampleKind = "occupancy"
+        elif kind == "hand":
+            sample_kind = "hand"
+        else:
+            raise ValueError("Invalid stored sample schema or label.")
+        if (
+            label not in LABELS[sample_kind]
+            or original_label not in LABELS[sample_kind]
+            or not isinstance(metadata, dict)
+        ):
+            raise ValueError("Invalid stored sample schema or label.")
+        return StoredSample(
+            str(row[0]),
+            sample_kind,
+            label,
+            original_label,
+            str(row[4]),
+            bool(row[5]),
+            metadata,
+            bool(row[8]),
+            str(row[7]),
+        )
 
     def images(
         self, sample_id: str, *, roles: tuple[str, ...] | None = None,

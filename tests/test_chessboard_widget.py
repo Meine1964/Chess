@@ -574,12 +574,8 @@ def test_widget_persists_last_move_source_and_destination_highlight(
     image = widget.grab().toImage()
 
     assert widget.last_move == ((4, 4), (5, 4))
-    assert QColor(image.pixel(180, 180)).name() == LICHESS_LIGHT.lighter(
-        135
-    ).name()
-    assert QColor(image.pixel(180, 220)).name() == LICHESS_DARK.lighter(
-        135
-    ).name()
+    assert QColor(image.pixel(180, 180)).name() == "#00ff00"
+    assert QColor(image.pixel(180, 220)).name() == "#00ff00"
     assert QColor(image.pixel(220, 180)).name() == LICHESS_DARK.name()
 
     widget.set_last_move(((3, 0), (2, 0)))

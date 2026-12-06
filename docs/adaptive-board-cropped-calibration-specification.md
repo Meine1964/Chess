@@ -128,9 +128,9 @@ repeated automatically and which instruction the player sees.
 
 | Category | Typical cause | Automatic retry | Instruction |
 |---|---|---|---|
-| Board not visible | Board not detected with the projector black, or an outer board corner lies outside the camera image | No | Point the camera so the whole board, including its border, is visible. |
+| Board not visible | Board not detected with the projector black and no current live-verified board grid proves that the board region remains inside the camera image, or an outer board corner lies outside the camera image | No | Point the camera so the whole board, including its border, is visible. |
 | Board outside projection | The board grid extends beyond the projector display | No | Move the board or aim the projector so the projected image covers the whole board. |
-| Clear pieces | Board lattice hidden, insufficient plane support, or too few usable validation squares | No | Clear the red-outlined squares in the camera view, or the red squares on the board. |
+| Clear pieces | Board lattice hidden, a current live-verified board grid is fully inside the camera image but fresh lattice detection fails, insufficient plane support, or too few usable validation squares | No | Clear the identified red-outlined/red squares when available; when initial detection fails before obstructing squares can be identified, remove all pieces. |
 | Projector focus | A Gray-code pair keeps less than 30% contrast | No | Focus the projector, keep shadows off the board, and dim strong room light. |
 | Camera | No fresh camera frames in time, or the camera resolution changed | Yes | Check the camera connection and close other programs that use the camera. |
 | Unreliable capture | Anything else: few coded markers, Gray-code agreement, mapping fit, or validation error | Yes | Keep hands and moving objects away, keep the camera and board still, and check that the projection is sharp. |
@@ -352,6 +352,11 @@ Every board-cropped failure shows an instruction that matches its category
 - When pieces hide the board lattice: "Too many pieces hide the board. Clear
   the squares outlined in red in the camera view, then start Calibration >
   Full calibration again."
+- When a current live-verified board grid proves that the board region remains
+  inside the camera image but the initial black-frame detector cannot recover
+  the lattice, report that pieces prevent board detection and instruct the
+  player to remove all pieces. Do not report that the board is outside the
+  camera view. Exact obstructing squares are unavailable at this stage.
 - Otherwise the category instruction, prefixed by "Green squares were usable
   for calibration." when a map is shown, and by "Calibration failed after N
   attempts." when automatic retries were made.
@@ -375,12 +380,30 @@ Every board-cropped failure shows an instruction that matches its category
 - Startup never calibrates automatically. Whenever the camera starts or the
   projector selection changes, the application loads the saved calibration
   for the selected projector and verifies it live with the alignment
-  monitor, as described in `chess-piece-ui-tracking-specification.md`.
+  monitor, as described in `chess-piece-ui-tracking-specification.md`. While
+  that initial camera-grid check is pending, the configured idle board
+  illumination is suppressed so levels up to 100% cannot erase the physical
+  square contrast required for board detection. The configured illumination
+  is restored immediately after the live grid is verified or recovery
+  completes.
 - Without a usable saved calibration, the application stays uncalibrated and
   the projector status says: "Not calibrated. Use Calibration > Full
   calibration." Board features stay disabled until a calibration succeeds.
   No dialog is shown.
-- This calibration is the menu action **Calibration > Full calibration**.
+- The board-cropped calibration has three menu completion levels:
+
+- **Calibration > Simple calibration (pattern only)** accepts the rough mapping
+  fitted from the black reference and coded discovery pattern, then stops
+  before Gray-code capture and validation dots.
+- **Calibration > Calibration without dots** continues through cropped
+  Gray-code decoding and the dense mapping fit, then stops before validation
+  dots and local refinement.
+- **Calibration > Full calibration** continues through independent validation
+  dots and bounded local mesh refinement.
+
+The first two results are explicitly unvalidated. They may be activated and
+saved for development use, but their persisted metadata must not contain
+fabricated validation measurements or zero-error metrics.
   It works with or without pieces on the board.
 - **Calibration > Focus and point camera** is a submenu with two actions so
   the player can focus the camera and the projector and point the camera at
@@ -409,14 +432,16 @@ Every board-cropped failure shows an instruction that matches its category
 
 ## Isolation
 
-- The Calibration menu offers only the **Focus and point camera** submenu
+- The Calibration menu offers the **Focus and point camera** submenu
   (**Cropped to previous calibration...** and **Full screen (not
-  cropped)...**), **Full calibration**, **Validate calibration**, and
-  **Cancel calibration**.
+  cropped)...**), **Simple calibration (pattern only)**, **Calibration without
+  dots**, **Full calibration**, **Validate calibration**, and **Cancel
+  calibration**.
 - The empty-board, populated, and quick-realignment calibration code stays in
   place but has no menu action. Its removal is a separate decision.
-- Saved calibration data uses the existing `CalibrationResult` and
-  `CalibrationStore` format.
+- Saved calibration schema 2 records the calibration mode and uses a null
+  validation value for the two reduced modes. Schema 1 full calibrations remain
+  loadable.
 
 ## Acceptance Criteria
 
@@ -438,8 +463,9 @@ Every board-cropped failure shows an instruction that matches its category
 9. Too few plane-consistent squares produce a calibration error that names
    the retained-square count.
 10. Startup loads and verifies the saved calibration and never starts a
-    calibration. Without a saved calibration it stays uncalibrated and
-    points the player to Calibration > Full calibration.
+    calibration. Its initial camera-grid check suppresses idle board
+    illumination until verification succeeds. Without a saved calibration it
+    stays uncalibrated and points the player to Calibration > Full calibration.
 11. A Gray-code pair whose predicted-pattern agreement or contrast is too low
     is recaptured at most twice, and then fails with a message naming the
     bit.
@@ -486,11 +512,11 @@ Every board-cropped failure shows an instruction that matches its category
 
 ## Implementation Status
 
-Implemented as the **Calibration > Full calibration** action (formerly
-"Board-cropped calibration - experimental"). The existing empty-board and
-populated methods retain their original capture sequences and code but no
-longer have menu actions. Hardware testing confirmed successful dense calibration
-and the faster transition-synchronized cropped Gray-code cycle. The
+Implemented as three staged Calibration-menu actions sharing the board-cropped
+pipeline. The existing empty-board and populated methods retain their original
+capture sequences and code but no longer have menu actions. Hardware testing
+confirmed successful dense calibration and the faster
+transition-synchronized cropped Gray-code cycle. The
 transition-synchronized, watchdog-bounded three-frame discovery policy and
 five-second completion-preview lifecycle are automated-test validated and
 await a final physical retest.
