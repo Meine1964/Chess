@@ -1,8 +1,6 @@
 # Application Menu and Settings Specification
 
-**Status:** Implemented and automated-test validated, except that the current
-vision-data and neural diagnostic controls documented below are superseded by
-the pending whole-board vision replacement.
+**Status:** Implemented and automated-test validated.
 
 ## 1. Purpose
 
@@ -15,96 +13,18 @@ main window.
 
 ### Tools: Vision data foundation
 
-> **Replacement boundary:** This section records the currently implemented
-> crop-based collection UI until it is removed. It does not define a
-> compatibility requirement. The replacement registries, generated-position
-> collection, automatic gameplay capture, Image Explorer, Board Recognition
-> AI, and Obstruction AI controls are defined by
-> [Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
-
-- **Vision data...** opens a modeless normalized-view and opt-in collection
-  and embedded labelling window. It does not change gameplay, calibrate, or
-  start collection by itself. The application uses the fixed
-  `vision-data/hand-detection` and `vision-data/piece-detection` directories;
-  no folder or collection-phase selection is required.
-- Its collection target, quota, review target, date filter, and label filter
-  persist across application starts. Restoring those choices never restores an
-  active recording session.
-- **Piece detection** is the default recording target. Starting Piece
-  detection or Both recording automatically selects the piece review, enters
-  Board setup / diagnostic mode, and reports that target explicitly. Starting
-  Hand detection recording leaves the game mode unchanged and reports that
-  only hand images are being collected. While recording, the target selector
-  is locked and the Stop button names the active target.
-- The same window corrects piece-detection and hand-detection examples;
-  labelling shall not open a separate window.
-  Label selections save immediately without advancing; there is no Save button.
-  Occupancy and piece colour remain consistent, remembering the previous piece
-  colour when toggling Empty/Occupied within the same observation. This
-  temporary choice is cleared on changing observations or closing the tool. Labels and
-  their semantic summary remain visible without scrolling; raw metadata is
-  available separately through **Technical details...**.
-  Separate titled groups identify **Model inputs** (images/masks,
-  square colour, location) and editable **Model outputs** (occupancy, piece
-  colour, and piece type, or the current-obstruction label for hand examples).
-  Projector state and colour
-  provenance remain in technical details, not the main label panel. Location
-  has side-by-side **Column** (a-h/unknown), then **Row** (1-8/unknown) entries,
-  both supporting typing and dropdown selection, above square colour. Partial locations retain
-  the missing coordinate as unknown. Only valid entries can be saved.
-  Technical details contains derived numeric
-  file/rank inputs and read-only horizontal/vertical perspective and ranged elevation,
-  with **Unknown** and a reason when calibrated angles are unavailable.
-  These are capture inputs, not editable output labels. Camera-relative
-  coordinates remain in technical details.
-  Square colour and square name are editable capture corrections and save
-  immediately without reviewing output labels. A known name also sets colour;
-  conflicting colour edits are rejected with guidance to correct/clear the name.
-  Both datasets show **unverified** square-local **Horizontal perspective**
-  (Left/Middle/Right), **Vertical perspective** (Front/Middle/Back), and
-  **Elevation** directly in the main input panel. Middle spans -15 through
-  +15 degrees on each axis. Front/back refer to the displayed crop's bottom/top
-  edges, not White/Black sides. Elevation choices show their ranges:
-  Shallow (0 to <30 deg), Oblique (30 to <70 deg), Overhead (70 to 90 deg).
-  These descriptions never substitute for
-  numeric angles. Technical details remains read-only. Input revisions preserve
-  previous values/provenance; failed writes restore stored selections.
-  Images display White at the bottom using recorded orientation. **White in
-  source** permits a remembered per-example viewing correction, including for
-  older hand/demo examples; unknown orientation is explicitly marked.
-  Perspective words rotate with the display and save back in source axes.
-  Stored pixels, square identities, and output review status remain unchanged.
-  Recorded previews remember manual orientation per image/grid contents.
-  Piece type offers king/queen/rook/bishop/knight/pawn/none/unknown for future
-  recognition training. New captures prefill it from the accepted logical
-  position; existing records without a type remain unknown. Type, colour, and
-  occupancy save atomically and consistently. Empty/Occupied toggling restores
-  the previous type/colour only within the current picture. This adds data
-  labels, not a new neural model or gameplay authority.
-  There is no redundant **Images** text row. **Previous/Next** stop at the
-  filtered-list boundaries without wrapping. A horizontal scrollbar directly
-  beneath the image moves quickly through the filtered pictures and remains
-  synchronized with the current picture. **First** jumps directly to the first
-  matching picture without changing the active filters.
-  Hand observations show only **Current observation** and the
-  **Current obstruction** label. Hand training data has no linked reference
-  image or reference-validity control. Failed writes restore stored selections
-  and report the outcome.
-  Dataset, date, and label-state filters are shown next to each other without
-  a separate **Label:** caption. One **Start recording / Stop recording**
-  toggle replaces separate start and pause controls. The coloured
-  **Stop recording** button is the sole recording-state indicator; no separate
-  **RECORDING** label duplicates it. Hand recording captures immediately and
-  then once per second without depending on gate transitions.
-  Primary labels are displayed with shortcut numbers. For hand detection these
-  are **1: clear**, **2: crossed**, and **3: unknown**; the numbers are UI
-  shortcuts and are not stored as model labels. Pressing a number saves the
-  semantic label and immediately shows the next matching image without wrapping.
-  The labelling area shows the latest image by default and provides
-  **Today / All dates** and **Unlabelled / Edge cases / All labels** filters.
-
-The replacement controls and data contracts are defined by
-[Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
+- **Image Explorer...** opens the whole-board review window. It shows the
+  canonical camera image beside the FEN-rendered board, permits FEN correction,
+  and lets the reviewer include or exclude individual squares from training.
+- **Select board and piece set...** stores independent positive numeric
+  identities for the active physical board and piece set.
+- **Automatic capture interval...** configures the number of accepted player
+  moves between automatic gameplay captures; the default is ten.
+- Board-recognition data is stored in
+  `vision-data/board-recognition`; obstruction data is stored in
+  `vision-data/obstruction-detection`.
+- The complete contracts are defined by
+  [Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
 
 ### 2.1 File
 
@@ -114,8 +34,10 @@ The replacement controls and data contracts are defined by
 ### 2.2 Camera
 
 - **Take snapshot**
-- **Resume live camera**
+- **Resume live camera**, dismisses a frozen image and returns to the UI
+  board if live preview is off and no focus preview is active.
 - **Show live preview**, a persistent checkable choice that defaults to off.
+  Turning it off dismisses a frozen image and returns to the UI board.
   The focus dialog and the projector focus pattern always show the live
   preview. See
   [move-detection-performance-specification.md](move-detection-performance-specification.md).
@@ -212,13 +134,6 @@ menu actions.
 
 ### 2.6 Diagnostics
 
-> **Vision diagnostics transition:** The Hand AI, separate Occupancy AI, and
-> separate Piece Colour AI controls below describe the implementation being
-> replaced.
-> They are removed rather than adapted when the whole-board Board Recognition
-> AI and replacement Obstruction AI are integrated. Non-vision diagnostics in
-> this section remain unchanged.
-
 - The always-visible **Diagnostics** menu shall contain **Capture raw camera
   frame**.
 - The command shall copy and save the latest camera frame through an
@@ -239,42 +154,12 @@ menu actions.
   dot on every currently detected occupied square. The toggle changes only
   rendering: all hidden state remains current and is restored immediately when
   disabled.
-- The same menu shall contain checkable **Hand AI percentage test**, defaulting
-  off on every launch. Enabling it loads the trained ONNX hand model and reports
-  activation errors explicitly.
-- While enabled, it shall project the current crossing probability as an
-  integer from 0 through 100 in the middle of the board and show
-  probability/threshold status without affecting gameplay. The number shall be
-  red at or above the active 30% diagnostic threshold and white below it, and
-  shall be removed when the test is disabled. When hand recording is also
-  active, uncertain predictions around that threshold shall mark those
-  unlabelled samples as edge-case candidates for rapid review.
-- The same menu shall contain checkable **Occupancy AI live test**, defaulting
-  off on every launch. Enabling it automatically enters Board setup / diagnostic
-  mode and performs one initial clean measurement. It does not refresh on a
-  timer. Deterministic board-edge hand entry removes the previous results;
-  confirmed departure starts a one-second clean measurement under normal board
-  illumination. Deterministic occupancy and the accepted piece map are not
-  references in this mode. Every thresholded AI-occupied square is filled
-  white with its probability in black; every AI-empty square remains unfilled
-  and shows only its probability in white. The result remains projected until
-  the next hand entry. The mode neither assesses correctness nor collects hard
-  examples. Disabling it removes the overlay and waits for normal board
-  illumination to settle before move tracking resumes.
-- Outside the optional projected live-test overlay, Occupancy AI is always the
-  sole square-occupancy provider for the normal UI, diagnostic setup, Offline
-  games, Lichess synchronization, reset checks, reconciliation, calibration
-  empty-square selection, and piece-data recording. Three clean observations
-  with two-way per-square agreement are required before a snapshot is
-  authoritative. Unknown squares keep the snapshot provisional. The former
-  deterministic occupancy classifier is not used as a fallback.
-- The same menu shall contain **Retrain Occupancy AI...**. It starts the
-  adaptive DirectML trainer with its fixed historical validation benchmark in
-  a separate process using the current interpreter and shows complete
-  progress/output in a modeless window. The
-  action is unavailable during collection, an Occupancy AI live test, or
-  another training run. Failure or cancellation preserves the current model;
-  success becomes active the next time the live test is enabled.
+- The menu shall contain **Image Explorer...**, opening the same whole-board
+  review surface as the Tools menu.
+- Board Recognition and Obstruction AI runtime failures shall be reported
+  explicitly in the visible status area. An unavailable or uncertain
+  obstruction result shall block move registration rather than appearing
+  clear.
 
 Acceptance criteria:
 
@@ -283,12 +168,21 @@ Acceptance criteria:
 3. Invoking the command never calls the board detector.
 4. No-frame and storage-failure paths leave application state unchanged apart
    from their visible status/error reporting.
-5. Hand AI testing is non-authoritative, projects a whole-number probability,
-   and stops inference and clears the number when unchecked.
-6. Occupancy AI testing is non-authoritative, captures before projecting,
-   reports all 64 probabilities, and clears the frozen overlay when unchecked.
+5. Image Explorer opens the current whole-board datasets without changing
+   gameplay or projector state.
 
-### 2.7 Silent pop-ups
+### 2.7 Tools: occupation AI
+
+These are the last two items in the Tools menu, below a separator.
+
+- **Train occupation AI** runs the whole-board trainer in a cancellable
+  progress dialog. A successful export becomes a test candidate only.
+- **Test occupation AI** opens a stoppable live projector diagnostic using
+  the newest successful test candidate. Predicted White pieces are green,
+  predicted Black pieces are red, and empty squares are not highlighted.
+  The diagnostic does not use Obstruction AI or register moves.
+
+### 2.8 Silent pop-ups
 
 No pop-up shall play a sound, because the application runs next to a chess
 game. Message, warning, error, and confirmation pop-ups shall therefore show

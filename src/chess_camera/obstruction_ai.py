@@ -1,0 +1,131 @@
+"""Current-image full-view obstruction recognition."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from .board_detector import FloatArray, ImageArray
+from .whole_board_data import canonical_board_image
+
+MODEL_SCHEMA_VERSION = 1
+MODEL_INPUT_SIZE = 256
+MODEL_CHANNELS = 3
+DEFAULT_MODEL_PATH = (
+    Path(__file__).resolve().parents[2] / "models" / "obstruction-detection.onnx"
+)
+ObstructionDecision = Literal["clear", "obstructed", "unknown"]
+
+
+@dataclass(frozen=True)
+class ObstructionResult:
+    decision: ObstructionDecision
+    probability: float
+
+
+def prepare_obstruction_input(
+    canonical: ImageArray,
+    *,
+    size: int = MODEL_INPUT_SIZE,
+) -> NDArray[np.float32]:
+    if (
+        canonical.dtype != np.uint8
+        or canonical.ndim != 3
+        or canonical.shape[2] != 3
+        or canonical.shape[0] != canonical.shape[1]
+    ):
+        raise ValueError("Obstruction AI requires a square uint8 BGR image.")
+    resized = cv2.resize(canonical, (size, size), interpolation=cv2.INTER_AREA)
+    rgb = resized[:, :, ::-1].astype(np.float32) / 255.0
+    return np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=np.float32)
+
+
+class ObstructionAiModel:
+    def __init__(self, path: Path = DEFAULT_MODEL_PATH) -> None:
+        metadata_path = path.with_suffix(".json")
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            model_bytes = path.read_bytes()
+        except OSError as error:
+            raise ValueError(f"Obstruction AI model is unavailable: {error}") from error
+        digest = hashlib.sha256(model_bytes).hexdigest()
+        threshold = metadata.get("threshold")
+        uncertainty = metadata.get("uncertainty")
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("schema_version") != MODEL_SCHEMA_VERSION
+            or metadata.get("input_size") != MODEL_INPUT_SIZE
+            or metadata.get("input_channels") != MODEL_CHANNELS
+            or metadata.get("onnx_sha256") != digest
+            or not isinstance(threshold, (int, float))
+            or not 0.0 < threshold < 1.0
+            or not isinstance(uncertainty, (int, float))
+            or not 0.0 <= uncertainty < 0.5
+        ):
+            raise ValueError("Obstruction AI metadata is invalid.")
+        try:
+            self._network = cv2.dnn.readNetFromONNX(str(path))
+        except cv2.error as error:
+            raise ValueError(
+                f"Obstruction AI model could not be loaded: {error}"
+            ) from error
+        self.threshold = float(threshold)
+        self.uncertainty = float(uncertainty)
+        self.model_digest = digest
+
+    def predict(self, canonical: ImageArray) -> float:
+        self._network.setInput(prepare_obstruction_input(canonical)[None, ...])
+        try:
+            output = self._network.forward()
+        except cv2.error as error:
+            raise ValueError(f"Obstruction AI inference failed: {error}") from error
+        values = np.asarray(output, np.float32).reshape(-1)
+        if values.size != 1:
+            raise ValueError("Obstruction AI returned an unexpected output.")
+        return float(1.0 / (1.0 + np.exp(-np.clip(values[0], -30.0, 30.0))))
+
+    def classify(self, probability: float) -> ObstructionDecision:
+        if not 0.0 <= probability <= 1.0:
+            raise ValueError("Obstruction probability must be between 0 and 1.")
+        if probability >= self.threshold + self.uncertainty:
+            return "obstructed"
+        if probability <= self.threshold - self.uncertainty:
+            return "clear"
+        return "unknown"
+
+
+class ObstructionDetector:
+    def __init__(self, model: ObstructionAiModel | None = None) -> None:
+        self._model = model
+        self.latest = ObstructionResult("unknown", 1.0)
+
+    @property
+    def model(self) -> ObstructionAiModel:
+        if self._model is None:
+            self._model = ObstructionAiModel()
+        return self._model
+
+    def observe(
+        self,
+        frame: ImageArray,
+        camera_grid: FloatArray,
+        white_quarter_turns: int,
+    ) -> ObstructionResult:
+        canonical = canonical_board_image(
+            frame,
+            camera_grid,
+            white_quarter_turns,
+        )
+        probability = self.model.predict(canonical)
+        self.latest = ObstructionResult(
+            self.model.classify(probability),
+            probability,
+        )
+        return self.latest

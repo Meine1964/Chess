@@ -9,7 +9,7 @@ from numpy.typing import NDArray
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from .board_detector import BoardDetection, BoardDetector, FloatArray, ImageArray
-from .occupancy_ai import ai_empty_square_candidates
+from .board_recognition import ai_empty_square_candidates
 from .projector import ProjectorWindow
 from .projector_calibration import (
     BoardLatticeHiddenError,

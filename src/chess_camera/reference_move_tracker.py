@@ -21,9 +21,9 @@ from .legal_signature_matcher import (
     match_pending_en_passant,
     prefilter_complete_signatures,
 )
-from .piece_colour_ai import (
-    PieceColourAiModel,
-    PieceColourPredictor,
+from .board_recognition import (
+    BoardPredictor,
+    BoardRecognitionModel,
     PieceColorClassification,
     classify_piece_colours,
 )
@@ -78,7 +78,7 @@ class ReferenceMoveTracker:
         candidate_observations: int = 2,
         minimum_square_change: float = 0.08,
         minimum_dominance: float = 0.025,
-        piece_colour_model: PieceColourPredictor | None = None,
+        piece_colour_model: BoardPredictor | None = None,
     ) -> None:
         if canonical_size < 320 or canonical_size % 8 != 0:
             raise ValueError(
@@ -962,7 +962,7 @@ class ReferenceMoveTracker:
         occupied_squares: Collection[Square] | None,
     ) -> dict[Square, PieceColorClassification]:
         if self._piece_colour_model is None:
-            self._piece_colour_model = PieceColourAiModel()
+            self._piece_colour_model = BoardRecognitionModel()
         return classify_piece_colours(
             self._piece_colour_model,
             frame,

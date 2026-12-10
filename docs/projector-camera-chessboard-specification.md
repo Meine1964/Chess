@@ -465,132 +465,33 @@ all-64 stepping remain planned test modes.
   component measurements. Repeat that evidence at no more than five-second
   intervals until it clears, then reset the stuck-duration timer.
 
-#### Board-edge hand gate
+#### Obstruction AI and camera framing
 
-> **Replacement note:** The deterministic gate below documents the currently
-> implemented safety mechanism. The whole-board project replaces its detection
-> implementation with Obstruction AI and retains the external requirement that
-> unsafe observations block recognition and move registration. No previous gate
-> or masked Hand AI compatibility path remains after promotion of the
-> replacement.
+Obstruction AI evaluates the current canonical unmasked 12x12 observation. It
+does not use a baseline, previous image, validity mask, game state, or object
+identity. Its result is `clear`, `obstructed`, or `unknown`.
 
-A hand that rests still across a corner can look like a settled legal move to
-the reference tracker: a hand over a1 and b1 changes the same two squares as
-Ra1-b1, and skin on light squares can stay below the tracker's obstruction
-threshold. The board image alone cannot separate these cases; only the arm's
-continuation beyond the board edge can. The board-edge hand gate therefore
-blocks move registration on the black board while an arm crosses the edge.
+- Only `clear` permits move registration or a new Board Recognition
+  observation. `obstructed`, `unknown`, model failure, inference failure, and
+  incomplete canonical coverage all block.
+- A blocking transition resets reference-tracker activity and stabilized
+  occupancy observations. A complete settling and candidate sequence must
+  follow a later clear result.
+- Runtime obstruction proposals may be stored as unverified full-view records.
+  Repeated identical states are not stored every tick.
+- The camera must show the board plus two square-widths outside every edge.
+  Completed calibration is rejected when this 12x12 view cannot be rectified
+  with source pixels on every side; incomplete captures are also rejected.
+- The focus guide draws the required two-square boundary and identifies any
+  clipped camera-picture edge so the camera can be moved back or zoomed out
+  before calibration.
+- Calibration status labels distinguish unavailable, unverified, verified, and
+  framing-rejected states. A failed candidate never upgrades the retained
+  calibration state.
 
-- The gate uses the same changed-pixel segmentation as the crossing detector,
-  but a crossing component must also cover at least 10 % of the inner scoring
-  region of at least one square (the square inset by 12 % on every side, the
-  region the tracker's square change score uses), as well as material pixels
-  outside the board and at the outer rim of the one-square observation halo.
-  The player's sleeve and body often overhang the near frame and cast slivers
-  of shadow along the edge squares; such crossings cannot change a square
-  score and must not block. Measured on the board image, the tracker's lowest
-  change threshold needs about 15-20 % inner coverage even for a high-contrast
-  sleeve, so 10 % keeps a safety margin while ignoring edge slivers.
-- The gate's observation band extends two square widths beyond the board,
-  instead of the indicator's one, and its outer rim is the outermost 15 % of
-  a square width of that band. A piece standing on an edge square hides frame
-  and floor behind it in the camera image; when it leaves or arrives, the
-  revealed or hidden area forms a permanent change from the edge square
-  outward that reaches about one square width beyond the board. An arm
-  continues to the player's body, well beyond two square widths. Observed on
-  2026-11-22: Bc1-e3 was held for 27 seconds because the bishop's outline on
-  c1 reached the one-square rim.
-- It compares against a clean baseline instead of a rolling one, so a hand
-  that rests still can never become part of the comparison image. The
-  baseline is the camera crop of the most recent tracker observation that
-  either matched the accepted reference with no motion (`watching`) or
-  accepted a move. Both observations themselves passed the gate.
-- Before every black-board tracker observation, including promotion
-  replacement verification, evaluate the gate. While it blocks, do not
-  observe the tracker, reset its activity so a complete settling and
-  candidate sequence must follow, and report that a hand or object crosses the
-  board edge. Capture the baseline after the occupancy tick in which the
-  tracker reported `watching`, `accepted`, or `compound-accepted`.
-- The crossing measurement costs about 35 ms with the two-square band. Skip it while the gate is not
-  blocking and the tracker's latest state is `watching` or `activity`: both
-  discard settled observations, and the tracker needs two settled
-  observations before it can register anything, so the next observation
-  cannot be a decision. Every settling, candidate, and decision observation,
-  and every observation while the gate blocks, is evaluated.
-- Without a baseline, or after the camera grid changes, the gate does not
-  block until the next qualifying tracker observation captures a new
-  baseline. An evaluation error likewise discards the baseline and reports
-  the error; tracking continues as before the gate existed.
-- Stillness backstop: when the crossing stays still for five seconds, adopt
-  the current image as the baseline and stop blocking. Stillness is judged
-  only within the crossing component's bounds enlarged by one square width:
-  no more than 1 % of those pixels may change by the crossing threshold
-  between consecutive observations, after brightness compensation. Distant
-  motion, such as the projected clock digits on the frame or the player
-  moving elsewhere, must not restart the five seconds. Observations in which
-  the crossing briefly drops below the thresholds do not restart the five
-  seconds either: stillness of the last crossing's region is still checked,
-  and only motion there restarts the timer. A faint crossing part flickering
-  in and out of detection previously restarted the timer every few seconds.
-  This releases an object left across the edge or a far-edge piece whose
-  silhouette reaches the halo rim. Any later movement is measured against
-  that new baseline.
-- Record `board-edge-gate-blocking`, `board-edge-gate-cleared`, and
-  `board-edge-gate-released` transitions with the camera image and component
-  measurements, including the largest inner-square coverage fraction, and
-  expose the gate state in runtime state.
-- Calibration status labels distinguish availability from verification:
-  - **Camera calibration: OK** is green only after the current live camera
-    grid has been verified. A newly loaded saved mapping remains amber
-    **UNVERIFIED** until that check succeeds.
-  - **Projector calibration: OK** is green only when the current live camera
-    grid is verified and the active calibration includes successful
-    independent validation targets. Pattern-only and Gray-code-without-dots
-    results remain amber **UNVERIFIED**, even though they may be used and
-    saved.
-  - A failed candidate calibration that retains the previous active mapping
-    restores the evidence-based state of that mapping; it shall not force an
-    unvalidated mapping to green or call it verified.
-- Camera framing: the gate's two-square band must lie inside the camera
-  picture; where the picture cuts it off, the picture edge acts as the band's
-  outer rim, so a piece outline reaching that picture edge can block like an
-  arm. Whenever a calibration result with a known camera grid is activated
-  (completed calibration, saved calibration for the same camera, alignment
-  recovery), measure for each camera picture edge (left, right, top, bottom)
-  how many square widths of the band fit before that edge, keeping 4 pixels
-  clear, by extrapolating the band corners outward exactly as the gate does.
-  The fault is attributed to the camera picture, not to a board side, because
-  the remedy is to aim or zoom the camera. When any edge has less than two
-  square widths, accept the calibration, but show a warning naming the
-  picture edges and their visible widths, for example "left 1.3 of 2
-  squares", append it to the projector status, and record
-  `camera-framing-short` with the per-edge widths. When the camera grid is
-  not yet known (saved calibration for a different camera), skip the check.
-  The alignment monitor's small remaps are not checked; the clipping fallback
-  covers them.
-- Show the framing result as a third status label beside the camera and
-  projector calibration labels: "Camera framing: OK" in green only after live
-  camera-grid verification, with the visible square widths per picture edge
-  as tooltip; amber "UNVERIFIED" when a saved in-frame grid is awaiting live
-  verification; "Camera framing: TOO TIGHT" in red, with the warning as
-  tooltip; grey "NOT CALIBRATED" while no calibration is active or the camera
-  grid is not yet known.
-- In the focus and pointing step, when the saved camera grid is shown as a
-  guide, and in the "Show focus pattern" preview, using the active
-  calibration's camera grid, draw the board outline and also the required
-  two-square band outline: green when it fits
-  the picture, red when it does not, with a red bar along each picture edge
-  that cuts it off. The guide is the saved target position, so a red band
-  means that the camera, aimed at that target, must be zoomed out or moved
-  back and then recalibrated.
-
-The previous design drove the indicator from the crossing detector at all
-times. A persistent scene change on the board frame could then keep the
-indicator on indefinitely while moves were still being registered, so the
-indicator did not reflect the actual registration gate.
-
-The operational indicator colors are currently fixed. Brightness, inset, and
-color controls remain possible future enhancements.
+The small board-edge activity indicator used while projected guidance is
+visible remains a projector-feedback aid. It is not the obstruction authority
+and cannot override Obstruction AI.
 
 ### FR-7: Alignment measurement
 

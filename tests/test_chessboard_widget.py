@@ -942,6 +942,10 @@ def test_main_commands_are_available_from_menus(
             self._lichess_game_selector.addItem("No ongoing games", None)
             self._lichess_connection_button = QPushButton()
             self._board_widget = ChessboardWidget()
+            self._settings = MagicMock()
+            self._settings.value.side_effect = (
+                lambda _key, default: default
+            )
             self._create_application_menus()
 
         def _show_settings_dialog(self) -> None:
@@ -969,13 +973,7 @@ def test_main_commands_are_available_from_menus(
         "",
         "Capture raw camera frame",
         "Show physical occupancy only",
-        "Hand AI percentage test",
-        "Occupancy AI live test",
-        "Correct Occupancy AI squares...",
-        "Correct Piece Colour AI squares...",
-        "Retrain Occupancy AI...",
-        "Retrain Piece Colour AI...",
-        "Retrain Hand AI...",
+        "Image Explorer...",
     ]
     game_menu = window.menuBar().actions()[2].menu()
     assert game_menu is not None
@@ -993,8 +991,15 @@ def test_main_commands_are_available_from_menus(
     assert window._board_widget.occupancy_only
     tools_menu = window.menuBar().actions()[6].menu()
     assert tools_menu is not None
-    assert [action.text() for action in tools_menu.actions()] == [
-        "Vision data...",
+    assert [None if action.isSeparator() else action.text() for action in tools_menu.actions()] == [
+        "Image Explorer...",
+        "Obstruction Image Explorer...",
+        "Collect generated positions...",
+        "Select board and piece set...",
+        "Automatic capture interval...",
+        None,
+        "Train occupation AI",
+        "Test occupation AI",
     ]
     assert window._settings_action.text() == "Settings..."
     camera_actions = {

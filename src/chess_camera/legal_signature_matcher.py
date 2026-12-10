@@ -6,7 +6,7 @@ import numpy as np
 from .board_detector import FloatArray
 from .chess_position import Position, Square
 from .legal_game import LegalMoveSignature
-from .piece_colour_ai import PieceColorClassification
+from .board_recognition import PieceColorClassification
 
 LEGAL_SOURCE_CHANGE_RATIO = 0.7
 COLOR_CONFIRMED_CAPTURE_CHANGE_RATIO = 0.3

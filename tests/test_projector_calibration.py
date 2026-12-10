@@ -1417,17 +1417,28 @@ def test_focus_pattern_preview_guides_with_active_calibration() -> None:
     assert CameraWindow._camera_guide_grid(window) is None
 
 
-def test_resume_live_camera_shows_notice_when_preview_is_off() -> None:
+@pytest.mark.parametrize(
+    ("resume", "snapshot_visible"), [(True, True), (False, True), (False, False)],
+)
+def test_stopping_camera_display_returns_to_the_ui_board(
+    resume: bool,
+    snapshot_visible: bool,
+) -> None:
     from unittest.mock import MagicMock
 
     from src.chess_camera.camera_app import CameraWindow
 
     window = SimpleNamespace(
-        _snapshot_visible=True,
-        _clearance_view_visible=True,
+        _snapshot_visible=snapshot_visible,
+        _clearance_view_visible=snapshot_visible,
+        _calibrator=SimpleNamespace(active=False),
         _snapshot_button=MagicMock(),
         _resume_button=MagicMock(),
         _live_preview_action=MagicMock(isChecked=lambda: False),
+        _settings=MagicMock(),
+        _top_stack=MagicMock(),
+        _camera_panel=object(),
+        _physical_panel=object(),
         _focus_dialog=None,
         _focus_pattern_preview_active=False,
         _current_pixmap=object(),
@@ -1437,9 +1448,14 @@ def test_resume_live_camera_shows_notice_when_preview_is_off() -> None:
         _display_frame=MagicMock(),
     )
 
-    CameraWindow._resume_live_camera(window)
+    if resume:
+        CameraWindow._resume_live_camera(window)
+    else:
+        CameraWindow._live_preview_preference_changed(window, False)
 
     assert not window._snapshot_visible
+    assert not window._clearance_view_visible
+    window._top_stack.setCurrentWidget.assert_called_once_with(window._physical_panel)
     assert window._current_pixmap is None
     window._display_frame.assert_not_called()
     assert "Live preview is off" in window._preview.setText.call_args.args[0]

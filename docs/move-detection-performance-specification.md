@@ -96,9 +96,12 @@ choice persists and defaults to off.
   limited to at most 10 frames per second. Each preview refresh uses the newest
   available frame; preview throttling must not queue stale frames or change
   calibration, alignment, occupancy, or move-tracking input.
-- Snapshots, calibration clearance views, and other frozen still images are
-  shown regardless of the setting. **Resume live camera** returns to the live
-  preview or physical position according to the setting.
+- Snapshots, calibration clearance views, and other frozen still images can
+  be opened with live preview off. Turning **Show live preview** off dismisses
+  any frozen image and immediately returns to the physical position unless a
+  focus preview is active. **Resume live camera** dismisses the frozen image
+  and immediately shows the live preview or physical position according to
+  the setting and focus state.
 
 ### 4.3 Acceptance criteria
 
@@ -254,23 +257,14 @@ a multi-move average remains to be recorded.
 
 ## 7. Stage 4: Reference-First Gameplay
 
-> **Whole-board recognition transition:** Reference-first scheduling and its
-> requests for stabilized absolute board evidence remain authoritative. Names
-> such as Occupancy AI and Piece Colour AI below describe the currently
-> implemented crop-based inference sources.
-> The target implementation replaces them with one Board Recognition adapter
-> backed by one spatial two-head CNN, as specified in
-> [Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
-> This replacement does not add a dual inference path or compatibility model.
-
-Continuous 64-square Occupancy AI inference shall not precede every
+Continuous 64-square Board Recognition inference shall not precede every
 reference-tracker observation after the physical position and accepted
 reference are initialized. In normal Offline and Lichess gameplay, after the
-board-edge hand gate is clear, the reference tracker shall receive the current
-frame directly. Ordinary move acceptance, activity, settling, and unchanged
-board observations therefore avoid Occupancy AI inference.
+Obstruction AI result is clear, the reference tracker shall receive the
+current frame directly. Ordinary move acceptance, activity, settling, and
+unchanged board observations therefore avoid Board Recognition inference.
 
-Full-board Occupancy AI remains authoritative and shall still run:
+The Board Recognition occupancy head remains authoritative and shall still run:
 
 - During initialization, automatic starting-position detection, reset
   verification, reconciliation, saved-game restoration, and diagnostic mode.
@@ -288,16 +282,11 @@ application shall return to reference-first observation rather than repeatedly
 running full-board inference on an unchanged ambiguous position. New activity
 may request another fallback cycle.
 
-Automatic starting-position detection shall consume this same on-demand
-full-board result. It shall not run a second Occupancy AI detector or perform a
-duplicate 64-square inference on the same gameplay tick.
-
-Starting-position detection shall tolerate one expected starting-rank square
-whose stabilized Occupancy AI label is `empty` only when its latest occupancy
-score is at least 75% of the model threshold and no square outside the 32
-starting squares is labelled occupied. This start-only recovery handles a
-single strongly indicated false-empty piece without accepting a genuinely
-missing piece or a misplaced piece elsewhere on the board.
+Starting-position detection shall consume this same on-demand whole-board
+result. It shall tolerate one expected starting-rank square whose occupancy
+label is `empty` only when its latest occupancy score is at least 75% of the
+model threshold and no square outside the 32 starting squares is labelled
+occupied.
 
 When automatic starting-position reset is enabled and the logical Offline game
 is not already at its initial state, ten consecutive reference-first
@@ -307,24 +296,24 @@ stable result restarts the ten-tick interval instead of continuing inference;
 an exact starting result performs the existing automatic new-game reset. This
 bounded probe ensures a board that was already present when a clean reference
 was captured is still recognized without restoring continuous inference.
-Starting-position recognition compares this fresh stable Occupancy AI result
+Starting-position recognition compares this fresh stable occupancy result
 with starting occupancy after orientation mapping. The accepted physical
 position is used only to avoid a redundant reset when the application is
 already authoritatively at the starting position.
 
-The board-edge gate, projector safety states, accepted-reference commits,
-illegal correction, move legality, and existing full-board occupancy consumers
-remain unchanged.
+Obstruction AI, projector safety states, accepted-reference commits, illegal
+correction, move legality, and existing full-board occupancy consumers remain
+unchanged.
 
 After a settled change, the reference tracker shall first attempt an exact
 unique two-square ordinary legal signature using geometric evidence alone.
-This fast path shall not run Piece Colour AI.
+This fast path shall not consult the Board Recognition colour head.
 Piece-color classification remains the fallback for every non-ordinary
 signature, compound move, weak or ambiguous ordinary signature, destination
 inference, and illegal-move analysis.
 
-That fallback shall use Piece Colour AI only after stable occupancy is
-available, batching the occupied-square crops in one inference call. Exact
+That fallback shall use the colour output from the same whole-board inference
+only after stable occupancy is available. Exact
 ordinary geometry shall continue to avoid both occupancy and colour inference.
 Ambiguous, pending-capture, pending-castling, pending-en-passant, and
 waiting-for-clear results shall request stable occupancy whenever they remain
@@ -343,7 +332,7 @@ occupancy-backed and occupancy-free observations.
 ### 7.1 Acceptance criteria
 
 1. An initialized unchanged gameplay board runs the reference tracker without
-   invoking Occupancy AI.
+   invoking Board Recognition.
 2. Ordinary legal and illegal relocations retain their existing tracker and UI
    results.
 3. Pending or ambiguous colour-dependent evidence requests a stable full-board
@@ -363,11 +352,10 @@ occupancy-backed and occupancy-free observations.
 8. A stable starting position with one strong sub-threshold expected square
    and no unexpected occupied square starts a new game; a genuinely absent
    piece or any occupied middle square does not.
-
 ### 7.2 Implementation status
 
 Implemented. Reference-first scheduling performs no neural inference for an
 exact ordinary move. Colour-dependent ambiguous or pending results request
-stable occupancy, then classify all occupied crops in one Piece Colour AI
-batch. The focused colour boundary passes 93 tests, the UI scheduling boundary
-passes 146 tests, and the repository quality gate passes with 731 tests.
+stable Board Recognition output, then consume the occupancy and colour heads
+from one complete-board inference. The dedicated starting-position model and
+all crop-based inference paths have been removed.

@@ -189,7 +189,8 @@ squares are unchanged. The authoritative legal signature supplies the rook
 source and destination. The castling move remains unaccepted until the full
 four-square signature is observed.
 
-When the same settled frame has a stable authoritative Occupancy AI result,
+When the same settled frame has a stable authoritative Board Recognition
+occupancy result,
 complete castling verification shall use that result for the four signature
 squares: the king and rook sources must be empty, and their destinations must
 be occupied. This exact final-state occupancy takes precedence over an
@@ -301,7 +302,7 @@ fixed post-motion delay.
 When a uniquely matched ordinary legal signature passes the general
 obstruction checks but fails only because its destination footprint is more
 than three times its source footprint, `waiting-for-clear` shall request one
-stable Occupancy AI fallback cycle. That stable result may waive only the
+stable Board Recognition fallback cycle. That stable result may waive only the
 upper destination-to-source footprint ratio when it confirms the source empty
 and destination occupied. The 70% hand-sized per-square bound, unexpected
 occupied squares, general obstruction checks, ambiguity checks, special moves,
@@ -396,20 +397,14 @@ source/destination evidence. Recognized captured-piece-first, king-first, and
 captured-pawn-first evidence shall remain pending against the original
 reference until the signature completes.
 
-> **Whole-board recognition transition:** The gameplay evidence semantics in
-> this section remain authoritative. References to separate Occupancy AI and
-> Piece Colour AI describe the currently implemented inference sources. The
-> target Board Recognition adapter supplies occupancy and colour evidence from
-> one shared whole-board CNN without changing move-selection policy; see
-> [Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
-
-Piece Colour AI is the sole authority for White/Black classification during
-gameplay and reconciliation. The deterministic reference-feature colour
-classifier shall not participate in runtime decisions. Because Piece Colour AI
-does not classify emptiness, stable Occupancy AI supplies `empty` labels and
-limits colour inference to squares it labels occupied. A colour-dependent move
-without stable occupancy shall request the existing one-cycle occupancy
-fallback before it can be accepted or rejected.
+The Board Recognition colour head is the sole authority for White/Black
+classification during gameplay and reconciliation. The deterministic
+reference-feature colour classifier shall not participate in runtime decisions.
+The occupancy and colour probabilities come from one shared whole-board
+inference. Stable occupancy supplies `empty` labels and limits consumption of
+colour output to squares it labels occupied. A colour-dependent move without
+stable occupancy shall request the existing one-cycle whole-board fallback
+before it can be accepted or rejected.
 
 An exact unique ordinary legal signature containing only its source and
 destination may be selected from geometric change evidence before piece-color
@@ -418,8 +413,7 @@ unexpected strong residual remains. The tracker shall defer full-board
 piece-color classification unless this geometry-only pass cannot uniquely
 accept the move. Captures, castling, en passant, promotions, compound moves,
 weak-evidence inference, ambiguity, and illegal-move analysis retain their
-existing color-dependent verification, using Piece Colour AI after stable
-occupancy is available.
+existing color-dependent verification, using the Board Recognition colour head after stable occupancy is available.
 
 For an ordinary permitted relocation, the destination may use the same reduced
 evidence floor as the vacated source only when piece-color classification
@@ -470,12 +464,12 @@ place; logical color alone shall not suppress the ambiguity.
 
 ### 12.1 Implementation status
 
-Implemented. Gameplay colour-dependent verification batches Piece Colour AI
-only after stable Occupancy AI evidence is available. Exact ordinary geometry
-remains colour-free, and the deterministic reference-feature classifier has
-been removed. Focused coverage includes the physical `Rb1xb4` capture shape:
-White destination inference accepts it, while Black or uncertain colour does
-not. The repository quality gate passes with 731 tests.
+Implemented. Gameplay colour-dependent verification consumes the whole-board
+colour head only after stable occupancy evidence is available. Exact ordinary
+geometry remains colour-free, and the deterministic reference-feature
+classifier has been removed. Focused coverage includes the physical `Rb1xb4`
+capture shape: White destination inference accepts it, while Black or
+uncertain colour does not.
 
 ## 13. Targeted Vacancy Tests
 

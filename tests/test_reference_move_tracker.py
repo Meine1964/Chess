@@ -1,5 +1,5 @@
-from collections.abc import Sequence
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import patch
 
 import cv2
@@ -13,8 +13,8 @@ from src.chess_camera.chess_position import (
 )
 from src.chess_camera.legal_game import LegalGame, LegalMoveSignature
 from src.chess_camera.lichess_game_controller import LichessGameController
-from src.chess_camera.piece_colour_ai import (
-    PieceColourAiLabel,
+from src.chess_camera.board_recognition import (
+    BoardProbabilities,
     PieceColorClassification,
 )
 from src.chess_camera.reference_move_tracker import (
@@ -24,7 +24,6 @@ from src.chess_camera.reference_move_tracker import (
     _matches_signature_result_state,
     square_change_scores,
 )
-from src.chess_camera.vision_data import Mask
 
 
 def _camera_grid(size: int = 800) -> np.ndarray:
@@ -73,17 +72,26 @@ def _draw_piece(
 
 
 class _SyntheticPieceColourModel:
-    def predict_batch(
-        self,
-        samples: Sequence[tuple[ImageArray, Mask]],
-    ) -> list[float]:
-        return [
-            1.0 if float(np.mean(image[90:110, 90:110])) > 150 else 0.0
-            for image, _valid in samples
-        ]
+    occupancy_threshold = 0.5
+    occupancy_uncertainty = 0.05
+    colour_confidence_threshold = 0.8
+    model_digest = "synthetic"
 
-    def classify(self, probability: float) -> PieceColourAiLabel:
-        return "white" if probability > 0.5 else "black"
+    def predict(self, canonical: ImageArray) -> BoardProbabilities:
+        board = canonical[200:1000, 200:1000]
+        white = np.zeros((8, 8), np.float32)
+        for row in range(8):
+            for column in range(8):
+                square = board[
+                    row * 100 : (row + 1) * 100,
+                    column * 100 : (column + 1) * 100,
+                ]
+                white[row, column] = (
+                    1.0
+                    if float(np.mean(square[40:60, 40:60])) > 150
+                    else 0.0
+                )
+        return BoardProbabilities(np.ones((8, 8), np.float32), white)
 
 
 @pytest.fixture(autouse=True)
@@ -91,8 +99,15 @@ def _use_synthetic_piece_colour_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "src.chess_camera.reference_move_tracker.PieceColourAiModel",
+        "src.chess_camera.reference_move_tracker.BoardRecognitionModel",
         _SyntheticPieceColourModel,
+    )
+    monkeypatch.setattr(
+        "src.chess_camera.board_recognition.canonical_board_image",
+        lambda frame, _grid, _turns: np.pad(
+            frame,
+            ((200, 200), (200, 200), (0, 0)),
+        ),
     )
 
 
@@ -695,19 +710,24 @@ def test_legal_signature_tracker_accepts_ordinary_capture(
     ("piece_colour", "accepted"),
     (("white", True), ("black", False), ("uncertain", False)),
 )
-def test_rook_capture_uses_piece_colour_ai_at_occupied_destination(
-    piece_colour: PieceColourAiLabel,
+def test_rook_capture_uses_board_colour_head_at_occupied_destination(
+    piece_colour: Literal["white", "black", "uncertain"],
     accepted: bool,
 ) -> None:
     class Model:
-        def predict_batch(
-            self,
-            samples: Sequence[tuple[ImageArray, Mask]],
-        ) -> list[float]:
-            return [0.9] * len(samples)
+        occupancy_threshold = 0.5
+        occupancy_uncertainty = 0.05
+        colour_confidence_threshold = 0.8
+        model_digest = "capture-colour"
 
-        def classify(self, probability: float) -> PieceColourAiLabel:
-            return piece_colour
+        def predict(self, _canonical: ImageArray) -> BoardProbabilities:
+            white = np.full((8, 8), 0.5, np.float32)
+            white[destination] = {
+                "white": 0.9,
+                "black": 0.1,
+                "uncertain": 0.5,
+            }[piece_colour]
+            return BoardProbabilities(np.ones((8, 8), np.float32), white)
 
     game = LegalGame("4k3/8/8/8/1p6/8/8/1R2K3 w - - 0 1")
     source = (7, 1)
@@ -1141,20 +1161,23 @@ def test_complete_castling_without_rights_rejects_king_move() -> None:
     assert rejected.move == ((7, 4), (7, 2))
 
 
-def test_piece_colour_ai_classifies_only_occupied_squares() -> None:
+def test_board_colour_head_classifies_only_occupied_squares() -> None:
     reference = _empty_board()
-    predicted_batch_sizes: list[int] = []
+    inference_calls = 0
 
     class Model:
-        def predict_batch(
-            self,
-            samples: Sequence[tuple[ImageArray, Mask]],
-        ) -> list[float]:
-            predicted_batch_sizes.append(len(samples))
-            return [0.99, 0.01]
+        occupancy_threshold = 0.5
+        occupancy_uncertainty = 0.05
+        colour_confidence_threshold = 0.8
+        model_digest = "occupied-only"
 
-        def classify(self, probability: float) -> PieceColourAiLabel:
-            return "white" if probability > 0.5 else "black"
+        def predict(self, _canonical: ImageArray) -> BoardProbabilities:
+            nonlocal inference_calls
+            inference_calls += 1
+            white = np.full((8, 8), 0.5, np.float32)
+            white[0, 0] = 0.99
+            white[7, 7] = 0.01
+            return BoardProbabilities(np.ones((8, 8), np.float32), white)
 
     tracker = ReferenceMoveTracker(piece_colour_model=Model())
 
@@ -1165,7 +1188,7 @@ def test_piece_colour_ai_classifies_only_occupied_squares() -> None:
         frozenset({(0, 0), (7, 7)}),
     )
 
-    assert predicted_batch_sizes == [2]
+    assert inference_calls == 1
     assert colors[(0, 0)].label == "white"
     assert colors[(7, 7)].label == "black"
     assert colors[(4, 4)].label == "empty"

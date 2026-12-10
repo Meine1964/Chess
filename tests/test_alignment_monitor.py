@@ -1,4 +1,6 @@
+import json
 import os
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -15,6 +17,7 @@ from src.chess_camera.alignment_monitor import (
 )
 from src.chess_camera.board_detector import BoardDetection, BoardDetector
 from src.chess_camera.calibration_controller import CalibrationResult
+from src.chess_camera.calibration_store import CalibrationStore
 from src.chess_camera.projector_calibration import MappingResult, ValidationResult
 
 
@@ -304,6 +307,7 @@ def _recovering_monitor(
     *,
     camera_changed: bool = False,
     occupied: frozenset[tuple[int, int]] = frozenset(),
+    saved_result: CalibrationResult | None = None,
 ) -> tuple[AlignmentMonitor, dict[str, list[object]], _Clock]:
     clock = _Clock()
     monitor = AlignmentMonitor(BoardDetector(), clock=clock)
@@ -330,7 +334,7 @@ def _recovering_monitor(
     )
     monitor.camera_grid_checked.connect(lambda: events["checked"].append(True))
     monitor.configure(
-        _result(),
+        saved_result if saved_result is not None else _result(),
         (200, 200),
         startup_verification=True,
         camera_changed=camera_changed,
@@ -487,9 +491,13 @@ def test_startup_recovery_adopts_an_exact_hypothesis_without_refinement(
 @pytest.mark.parametrize("occupied", [frozenset(), _STARTING_POSITION])
 def test_combined_camera_and_board_movement_is_re_measured(
     occupied: frozenset[tuple[int, int]],
+    tmp_path,
 ) -> None:
     moved = _detection(offset_x=8)
-    monitor, events, clock = _recovering_monitor(moved, occupied=occupied)
+    original = replace(_result(), mode="pattern-only", validation=None)
+    monitor, events, clock = _recovering_monitor(
+        moved, occupied=occupied, saved_result=original,
+    )
 
     _drive_recovery(
         monitor,
@@ -532,6 +540,35 @@ def test_combined_camera_and_board_movement_is_re_measured(
     expected = _detection(offset_x=2).grid_points
     np.testing.assert_allclose(result.mapping.projector_grid, expected, atol=0.3)
     np.testing.assert_allclose(result.mapping.camera_grid, moved.grid_points)
+
+    store = CalibrationStore(tmp_path)
+    latest = store.save(
+        result, camera_name="Camera", camera_id="camera-id",
+        camera_resolution=(200, 200), projector_name="Projector",
+        projector_resolution=(200, 200),
+    )
+    loaded = store.load_for_projector(
+        camera_id="camera-id", camera_resolution=(200, 200),
+        projector_name="Projector", projector_resolution=(200, 200),
+    )
+    assert loaded is not None
+    assert loaded.result.mode == "pattern-only"
+    assert loaded.result.validation is None
+
+    backup = store.backup("before-recovery")
+    metadata = json.loads(latest.read_text(encoding="utf-8"))
+    metadata["calibration_mode"] = "full"
+    latest.write_text(json.dumps(metadata), encoding="utf-8")
+    fallback = store.load_projection_fallback(
+        projector_name="Projector", projector_resolution=(200, 200),
+    )
+    assert fallback is not None
+    source, grid = fallback
+    assert source == backup
+    np.testing.assert_allclose(grid, result.mapping.projector_grid)
+    assert store.load_projection_fallback(
+        projector_name="Another display", projector_resolution=(200, 200),
+    ) is None
 
 
 def test_failed_fringe_refinement_keeps_the_measured_offset_correction() -> None:

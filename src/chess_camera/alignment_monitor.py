@@ -1407,10 +1407,10 @@ class AlignmentMonitor(QObject):
             return
         state.detection = detection
         state.board_camera_grid = detection.grid_points.copy()
-        hypothesis = CalibrationResult(
+        hypothesis = replace(
+            self._result,
             board_detection=detection,
             mapping=mapping,
-            validation=self._result.validation,
         )
         state.candidate = hypothesis
         self._queue_recovery_patterns("measure", mapping.projector_grid)

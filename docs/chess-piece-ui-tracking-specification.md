@@ -351,8 +351,11 @@ Restored settings are provisional until the startup checks below succeed.
    - An adopted result is activated as live verified and saved as the new
      calibration record for the active camera and projector, after the
      previous record is copied to
-     `calibrations/before-recovery-<timestamp>.json`. The camera calibration
-     indicator keeps showing which hypothesis was recovered, or that the
+     `calibrations/before-recovery-<timestamp>.json`. The calibration mode
+     and its validation data are retained: recovery does not turn a
+     pattern-only or Gray-code calibration into a full dot-validated one.
+     The recovered record must load again after restart.
+     The camera calibration indicator keeps showing which hypothesis was recovered, or that the
      alignment was re-measured. The projector returns to black and startup
      continues with occupancy.
    - A failure marks the calibration unusable for this run, keeps the saved
@@ -616,10 +619,8 @@ The cache shall be invalidated when the effective rendering size changes.
 ### 5.4 Occupancy dots
 
 Occupancy dots are driven exclusively by the stabilized absolute board
-recognition snapshot. The current implementation obtains that snapshot from
-Occupancy AI; the target implementation obtains it from the whole-board Board
-Recognition adapter.
-The legacy colour/feature occupancy classifier is not a runtime fallback.
+recognition snapshot supplied by the whole-board Board Recognition adapter.
+No colour/feature or crop-based occupancy fallback exists.
 
 When a logical position is synchronized:
 

@@ -14,6 +14,57 @@ PromotionPolygons: TypeAlias = NDArray[np.float32]
 PROMOTION_CHOICES: tuple[PromotionPiece, ...] = ("n", "b", "r", "q")
 
 
+def outside_edge_strip_polygon(
+    grid: FloatArray,
+    edge: PromotionEdge,
+) -> NDArray[np.float32]:
+    points = np.asarray(grid, dtype=np.float32)
+    if points.shape != (9, 9, 2) or not np.isfinite(points).all():
+        raise ValueError("Outside-edge projection requires a finite 9x9 grid.")
+    if edge == "top":
+        board_edge = points[0]
+        outer_edge = board_edge + (board_edge - points[1])
+    elif edge == "bottom":
+        board_edge = points[8]
+        outer_edge = board_edge + (board_edge - points[7])
+    elif edge == "left":
+        board_edge = points[:, 0]
+        outer_edge = board_edge + (board_edge - points[:, 1])
+    elif edge == "right":
+        board_edge = points[:, 8]
+        outer_edge = board_edge + (board_edge - points[:, 7])
+    else:
+        raise ValueError(f"Unsupported outside-board edge: {edge}")
+    first_line, second_line = (
+        (outer_edge, board_edge)
+        if edge in ("top", "left")
+        else (board_edge, outer_edge)
+    )
+    polygon = np.asarray(
+        (
+            first_line[0],
+            first_line[8],
+            second_line[8],
+            second_line[0],
+        ),
+        dtype=np.float32,
+    )
+    if edge in ("top", "right"):
+        polygon = polygon[[1, 0, 3, 2]]
+    return polygon
+
+
+def validate_outside_edge_strip(
+    polygon: NDArray[np.float32],
+    width: int,
+    height: int,
+) -> None:
+    values = np.asarray(polygon, dtype=np.float32)
+    if values.shape != (4, 2):
+        raise ValueError("Outside-edge instruction polygon has an invalid shape.")
+    _validate_polygons_in_frame(values[None, :, :], width, height)
+
+
 def promotion_choice_polygons(
     grid: FloatArray,
     edge: PromotionEdge,

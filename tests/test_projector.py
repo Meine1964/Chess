@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from src.chess_camera.projector import (
     DEFAULT_BOARD_ILLUMINATION_PERCENT,
     PROJECTED_FOREGROUND,
+    PROJECTED_COLLECTION_PLACE,
     PROJECTED_LEGAL_MOVE,
     PROJECTED_ON_DARK_SQUARE,
     PROJECTED_ILLEGAL_MOVE,
@@ -83,6 +84,36 @@ def test_projector_grid_update_repaints_active_output(
     update.assert_called_once_with()
 
 
+def test_training_position_projects_grid_and_labels_until_blackout(
+    application: QApplication,
+) -> None:
+    window = ProjectorWindow()
+    window.resize(440, 440)
+    window.set_board_illumination_percent(0)
+    coordinates = np.arange(60, 381, 40, dtype=np.float32)
+    x_grid, y_grid = np.meshgrid(coordinates, coordinates)
+    window.set_projector_grid(np.stack((x_grid, y_grid), axis=2))
+    window.show_grid()
+    window.show()
+    grid_only = window.grab().toImage()
+
+    window.show_training_position(((0, 0, "WQ"),))
+    training = window.grab().toImage()
+    for line in coordinates:
+        assert training.pixelColor(120, int(line)) == grid_only.pixelColor(120, int(line))
+        assert training.pixelColor(int(line), 120) == grid_only.pixelColor(int(line), 120)
+        assert training.pixelColor(120, int(line)).red() == 255
+        assert training.pixelColor(int(line), 120).red() == 255
+    label_area = (65, 65, 30, 30)
+    assert training.copy(*label_area) != grid_only.copy(*label_area)
+
+    window.show_black()
+    blackout = window.grab().toImage()
+    assert blackout.pixelColor(120, 60).red() == 0
+    assert blackout.copy(*label_area) == grid_only.copy(*label_area)
+    window.close()
+
+
 def test_projector_illuminates_complete_board_at_configured_level(
     application: QApplication,
 ) -> None:
@@ -146,7 +177,7 @@ def test_calibration_suppression_makes_illuminated_board_black(
     assert window.grab().toImage().pixelColor(90, 90).red() == 0
 
 
-def test_hand_ai_percentage_is_projected_in_board_center(
+def test_guided_occupancy_instruction_projects_beyond_white_edge(
     application: QApplication,
 ) -> None:
     window = ProjectorWindow()
@@ -156,41 +187,28 @@ def test_hand_ai_percentage_is_projected_in_board_center(
     window.set_projector_grid(
         np.stack((x_grid, y_grid), axis=2).astype(np.float32)
     )
-    window.show_black()
+    window.show_occupancy_collection_instruction(
+        "01/16 PLACE WQ d1",
+        "bottom",
+        ((7, 3),),
+        place=True,
+    )
     window.show()
     application.processEvents()
-    before = window.grab().toImage()
 
-    window.set_hand_ai_percentage(73)
-    application.processEvents()
-    after = window.grab().toImage()
-
-    changed = False
-    for y in range(130, 191):
-        for x in range(130, 191):
-            if after.pixelColor(x, y).red() > before.pixelColor(x, y).red():
-                changed = True
-                break
-        if changed:
-            break
-    assert changed
-
-    window.set_hand_ai_percentage(73, crossing=True)
-    application.processEvents()
-    crossing = window.grab().toImage()
+    image = window.grab().toImage()
+    assert window.output_mode == "occupancy_collection_instruction"
+    assert image.pixelColor(145, 265) == PROJECTED_COLLECTION_PLACE
     assert any(
-        crossing.pixelColor(x, y).red()
-        > crossing.pixelColor(x, y).green()
-        for y in range(130, 191)
-        for x in range(130, 191)
+        image.pixelColor(x, y).red() > 220
+        and image.pixelColor(x, y).green() > 220
+        and image.pixelColor(x, y).blue() > 220
+        for y in range(282, 310)
+        for x in range(45, 276)
     )
 
-    window.set_hand_ai_percentage(None)
-    application.processEvents()
-    assert window.grab().toImage() == before
 
-
-def test_occupancy_ai_projects_all_percentages_and_clears(
+def test_guided_occupancy_instruction_highlights_multiple_targets(
     application: QApplication,
 ) -> None:
     window = ProjectorWindow()
@@ -200,55 +218,81 @@ def test_occupancy_ai_projects_all_percentages_and_clears(
     window.set_projector_grid(
         np.stack((x_grid, y_grid), axis=2).astype(np.float32)
     )
-    window.show_black()
+    targets = tuple((index, index) for index in range(8))
+    window.show_occupancy_collection_instruction(
+        "ARRANGE WHITE PAWNS",
+        "bottom",
+        targets,
+        place=True,
+    )
     window.show()
     application.processEvents()
-    before = window.grab().toImage()
-    results = tuple(
-        (row, column, 75, (row, column) != (0, 0))
-        for row in range(8)
-        for column in range(8)
+
+    image = window.grab().toImage()
+    for index in range(8):
+        centre = 55 + index * 30
+        assert image.pixelColor(centre, centre) == PROJECTED_COLLECTION_PLACE
+
+
+def test_guided_occupancy_instruction_rejects_missing_edge_space(
+    application: QApplication,
+) -> None:
+    window = ProjectorWindow()
+    window.resize(320, 320)
+    coordinates = np.linspace(40, 300, 9, dtype=np.float32)
+    x_grid, y_grid = np.meshgrid(coordinates, coordinates)
+    window.set_projector_grid(
+        np.stack((x_grid, y_grid), axis=2).astype(np.float32)
     )
 
-    window.set_occupancy_ai_results(results)
+    with pytest.raises(ValueError, match="outside the camera or projector"):
+        window.show_occupancy_collection_instruction(
+            "PLACE WQ d1",
+            "bottom",
+            ((7, 3),),
+            place=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("edge", "region"),
+    (
+        ("top", (40, 280, 10, 40)),
+        ("right", (280, 310, 40, 280)),
+        ("bottom", (40, 280, 280, 310)),
+        ("left", (10, 40, 40, 280)),
+    ),
+)
+def test_guided_occupancy_instruction_is_visible_on_every_white_edge(
+    application: QApplication,
+    edge: str,
+    region: tuple[int, int, int, int],
+) -> None:
+    window = ProjectorWindow()
+    window.resize(320, 320)
+    coordinates = np.linspace(40, 280, 9, dtype=np.float32)
+    x_grid, y_grid = np.meshgrid(coordinates, coordinates)
+    window.set_projector_grid(
+        np.stack((x_grid, y_grid), axis=2).astype(np.float32)
+    )
+    window.show_occupancy_collection_instruction(
+        "PLACE WQ d1",
+        edge,
+        ((7, 3),),
+        place=True,
+    )
+    window.show()
     application.processEvents()
-    projected = window.grab().toImage()
 
-    assert window.output_mode == "occupancy_ai"
-    assert not any(
-        projected.pixelColor(x, y).red() > 200
-        and projected.pixelColor(x, y).green() < 80
-        and projected.pixelColor(x, y).blue() < 80
-        for y in range(40, 71)
-        for x in range(40, 71)
-    )
-    assert projected.pixelColor(45, 45) == before.pixelColor(45, 45)
+    image = window.grab().toImage()
+    left, right, top, bottom = region
     assert any(
-        projected.pixelColor(x, y).red() > 240
-        and projected.pixelColor(x, y).green() > 240
-        and projected.pixelColor(x, y).blue() > 240
-        for y in range(40, 71)
-        for x in range(40, 71)
+        image.pixelColor(x, y).red() > 220
+        and image.pixelColor(x, y).green() > 220
+        and image.pixelColor(x, y).blue() > 220
+        for y in range(top, bottom)
+        for x in range(left, right)
     )
-    assert any(
-        projected.pixelColor(x, y).red() > 240
-        and projected.pixelColor(x, y).green() > 240
-        and projected.pixelColor(x, y).blue() > 240
-        for y in range(40, 71)
-        for x in range(70, 101)
-    )
-    assert any(
-        projected.pixelColor(x, y).red() < 40
-        and projected.pixelColor(x, y).green() < 40
-        and projected.pixelColor(x, y).blue() < 40
-        for y in range(40, 71)
-        for x in range(70, 101)
-    )
-
-    window.set_occupancy_ai_results(None)
-    application.processEvents()
-    assert window.output_mode == "black"
-    assert window.grab().toImage() == before
 
 
 def test_promotion_icons_rotate_toward_physical_viewer_edge() -> None:
@@ -692,6 +736,45 @@ def test_projector_places_timeout_result_between_clocks(
         for y in range(10, 41)
     )
     assert expiration_flag_pixels > 10
+
+
+def test_guided_collection_suppresses_and_restores_gameplay_overlays(
+    application: QApplication,
+) -> None:
+    window = ProjectorWindow()
+    clean = ProjectorWindow()
+    for candidate in (window, clean):
+        candidate.resize(360, 180)
+        x_values = np.linspace(100, 260, 9, dtype=np.float32)
+        y_values = np.linspace(30, 150, 9, dtype=np.float32)
+        x_grid, y_grid = np.meshgrid(x_values, y_values)
+        candidate.set_projector_grid(
+            np.stack((x_grid, y_grid), axis=2).astype(np.float32)
+        )
+        candidate.show_black()
+        candidate.show()
+    window.set_turn_indicator("bottom-left")
+    window.set_edge_clocks(
+        "05:14",
+        "02:37",
+        board_quarter_turns=1,
+        result="1-0",
+    )
+    window.set_edge_activity_indicator(True)
+    application.processEvents()
+    with_overlays = window.grab().toImage()
+    clean_image = clean.grab().toImage()
+    assert with_overlays != clean_image
+
+    window.set_guided_collection_active(True)
+    application.processEvents()
+
+    assert window.grab().toImage() == clean_image
+
+    window.set_guided_collection_active(False)
+    application.processEvents()
+
+    assert window.grab().toImage() == with_overlays
 
 
 def test_projector_places_terminal_result_without_clocks(

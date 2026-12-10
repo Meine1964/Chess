@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .board_detector import BoardDetection
+from .board_detector import BoardDetection, FloatArray
 from .calibration_controller import CalibrationResult
 from .projector_calibration import MappingResult, ValidationResult
 
@@ -111,7 +111,65 @@ class CalibrationStore:
         projector_name: str,
         projector_resolution: tuple[int, int],
     ) -> SavedCalibration | None:
-        source = self._root / "latest.json"
+        return self._load_for_projector(
+            self._root / "latest.json",
+            camera_id=camera_id,
+            camera_resolution=camera_resolution,
+            projector_name=projector_name,
+            projector_resolution=projector_resolution,
+        )
+
+    def load_projection_fallback(
+        self,
+        *,
+        projector_name: str,
+        projector_resolution: tuple[int, int],
+    ) -> tuple[Path, FloatArray] | None:
+        prefixes = ("before-recovery-", "invalidated-")
+        archived = sorted(
+            (path for prefix in prefixes for path in self._root.glob(f"{prefix}*.json")),
+            key=lambda path: path.name.removeprefix(prefixes[0]).removeprefix(prefixes[1]),
+            reverse=True,
+        )
+        failure: str | None = None
+        width, height = projector_resolution
+        for source in (self._root / "latest.json", *archived):
+            try:
+                saved = self._load_for_projector(
+                    source,
+                    camera_id=None,
+                    camera_resolution=None,
+                    projector_name=projector_name,
+                    projector_resolution=projector_resolution,
+                )
+            except (OSError, ValueError) as error:
+                if failure is None:
+                    failure = str(error)
+                continue
+            if saved is not None:
+                grid = saved.result.mapping.projector_grid
+                if (
+                    np.all(np.isfinite(grid))
+                    and np.all(grid >= -0.5)
+                    and np.all(grid[..., 0] <= width - 0.5)
+                    and np.all(grid[..., 1] <= height - 0.5)
+                ):
+                    return source, grid
+                if failure is None:
+                    failure = f"Saved grid in {source.name} is outside the projector image."
+        if failure is not None:
+            raise ValueError(f"No usable saved projection grid. {failure}")
+        return None
+
+    def _load_for_projector(
+        self,
+        source: Path,
+        *,
+        camera_id: str | None,
+        camera_resolution: tuple[int, int] | None,
+        projector_name: str,
+        projector_resolution: tuple[int, int],
+    ) -> SavedCalibration | None:
         if not source.exists():
             return None
         try:

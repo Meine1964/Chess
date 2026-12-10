@@ -1,7 +1,9 @@
 # Whole-Board Vision Data, Training, and Recognition Specification
 
 **Version:** 3.0 draft
-**Status:** Authoritative target design; implementation pending
+**Status:** Implemented and automated-test validated; trained production
+artifacts and target-hardware accuracy remain dependent on collecting and
+reviewing the new datasets
 **Updated:** 10 December 2026
 **Platform:** Python on Windows
 
@@ -110,10 +112,18 @@ In the stored image:
 - rank 8 is at the top and rank 1 at the bottom;
 - file `a` is at the left and file `h` at the right;
 - `a8` is the top-left board square; and
-- `h1` is the bottom-right board square.
+- `a1` is the dark bottom-left square when viewed from White's side (the
+  physical left side of the installation).
 
 The same mapping applies to labels, review, model outputs, metrics, and error
 annotations.
+
+Before saving a training image, check the live checkerboard parity against
+the calibrated White orientation. If the bottom-left would be light, or the
+parity cannot be measured, report the reason and do not save the capture.
+Do not silently rotate the image or change the saved orientation. This check
+detects quarter-turn parity errors, not a 180-degree reversal; the existing
+White-side orientation remains authoritative.
 
 ### 4.3 Stored pixels
 
@@ -270,34 +280,60 @@ are not required by the initial implementation.
 The workflow is:
 
 1. Select the numbered board and piece set.
-2. Generate and display the requested arrangement.
-3. Let the user arrange the pieces.
-4. Accept **OK** only as a signal that arrangement is complete.
-5. Remove board instructions and complete normal fresh-frame settling.
-6. Capture one unobstructed canonical image.
-7. Display the captured image beside the requested board.
-8. Let the user correct the FEN piece placement.
-9. Require explicit confirmation of image/label agreement.
-10. Atomically save the verified capture.
+2. Opening collection leaves gameplay for **Board setup / diagnostic** mode,
+   preserving the offline game and pausing its clock. A Lichess connection
+   is stopped locally without aborting or resigning the remote game; the
+   server clock can continue running. Opening collection cancels any in-progress
+   calibration; it does not wait for automatic alignment recovery. Collection
+   cannot begin while a remote game command is in flight.
+   The collector immediately generates, displays, and projects its first
+   arrangement. **New position** does the same for subsequent arrangements;
+   there is no separate projection button. If calibration or the projector
+   is    unavailable, the collector reports that projection failed. If the active
+   calibration was lost, use the most recent readable saved projector grid
+   for the same display and resolution, including archived calibrations.
+   Identify the old grid as a projection-only guide; it is not activated,
+   saved over the active calibration, or used to label training images.
+3. Keep the calibrated 8x8 grid visible alongside the piece labels so the user
+   can realign a shifted board before arranging the pieces. Pause live
+   alignment while this guide is projected so it does not follow the board.
+4. Once the physical board matches the displayed position, choose **Capture
+   only** or **Capture and review**. Either action accepts the entire displayed
+   position as the training label; it does not independently recognize the
+   physical pieces.
+5. Remove both the grid and the piece labels, keep automatic alignment paused
+   so it cannot project during blackout settling, and require a fresh camera frame with valid
+   checkerboard parity and complete canonical coverage.
+6. Atomically save the image with the displayed FEN as training-ready and all
+   64 squares eligible for training. Record that the label came from the
+   displayed generated position. After a successful **Capture only**, immediately
+   generate a different position and project it with the alignment grid, without
+   opening Image Explorer. A failed capture keeps the same position for retry.
+   If projecting the next position fails, report that separately from the
+   already successful save. **Capture and review** opens Image Explorer on the
+   new record without advancing.
+7. In Image Explorer, the reviewer can correct the FEN or exclude the capture
+   if it does not match the image. The original requested FEN remains intact.
 
-Pressing **OK** does not itself verify the label. The requested and corrected
-piece placements are both retained. Cancellation preserves earlier committed
-records but saves no unfinished arrangement.
+Closing the collector before the pending capture completes saves nothing;
+closing review does not discard an already saved capture. Closing the
+collector clears its projection if the
+guide is still active and restores normal alignment. Physical move and
+automatic start detection are suspended throughout collection, including
+capture blackout; closing collection does not resume a game or reconnect.
 
 ### 7.2 Initial generation strategy
 
-The first generator uses a simple coverage score. It shall:
+Each generated layout places 8–24 pieces sampled without exceeding the
+standard inventory. For **New position** and automatic advance after
+**Capture only**, at least 16 of the 64 squares must change between occupied
+and empty compared with the current layout. Same-square piece swaps do not
+count. The generator samples a fresh layout subject to this minimum rather
+than optimizing for fewer pieces to move.
 
-- balance empty, White, and Black observations by square;
-- distribute available piece types across locations;
-- vary adjacent empty, same-colour, and opposite-colour configurations;
-- vary near/far occlusion relationships in the physical camera direction;
-- include central and perimeter squares;
-- avoid exact and near-duplicate arrangements; and
-- use reduced rearrangement effort as a secondary tie-breaker.
-
-Positions need not be legal chess positions. Sophisticated optimization and
-active learning are deferred.
+Positions need not be legal chess positions. Systematic coverage balancing by
+square, piece type, adjacency, and camera-direction occlusion, as well as
+active learning, are deferred.
 
 ### 7.3 Automatic gameplay capture
 
@@ -335,11 +371,10 @@ flags squares having:
 Additional blur, geometry, or obstruction checks may reject the complete
 capture but shall not invent a label.
 
-The Image Explorer presents flagged squares first. A reviewer may confirm or
-correct each square, leave it unresolved, or reject the capture. The 64-value
-training mask allows confirmed and otherwise trusted squares to train while
-unresolved squares contribute no loss. Correcting a square updates the FEN
-piece placement and audit history.
+The 64-value training mask allows trusted squares to train while unresolved
+squares contribute no loss. This automatic gameplay mask is not edited in
+Image Explorer. A reviewer can correct the stored FEN or exclude the
+entire capture.
 
 ### 7.5 Error and representative capture
 
@@ -370,21 +405,48 @@ without requiring live camera or projector access.
 
 For board recognition it shows:
 
-- a board rendered from the stored FEN piece placement;
+- the same Lichess-style board and file/rank coordinates as the main UI, in
+  canonical White orientation to align with the photograph. The editable FEN
+  piece placement remains the stored format and updates the board preview
+  when it parses successfully. The bottom-right square (`h1`) remains light
+  and the bottom-left (`a1`) dark;
 - the complete canonical camera image in the same orientation;
-- corresponding square selection and zoom;
-- doubtful and erroneous square highlights;
 - requested and current piece placements;
-- verification and training-mask state;
 - capture source, session, equipment, camera, geometry, illumination, model
   predictions, notes, and revision history.
 
 For obstruction records it shows the complete image, label, probability,
 threshold, provenance, and revision history.
 
-Default mode is read-only. Explicit **Edit**, **Save**, and **Cancel** controls
-protect changes. Navigation warns before discarding unsaved edits. Missing or
-corrupt images show the exact error rather than a success-shaped placeholder.
+The Explorer shows editable board, piece set, projector illumination
+(0–100% or Unknown), and reviewer notes directly beside the capture details.
+**Save properties** updates only these fields and records revisions atomically,
+without committing any draft label changes. **Save changes** or **Save label**
+likewise does not commit draft properties. The UI identifies unsaved property
+edits and warns before navigation, exclusion, or closing would discard them.
+Invalid input changes nothing. Property edits do not modify the image,
+original requested placement, verification, source, timestamps, session, or
+technical provenance. Verification changes only through explicit review
+actions:
+
+- The explorer opens on the saved labels. FEN changes are drafts until
+  **Save changes**; they do not change the saved training mask or eligibility.
+  The UI indicates when there are unsaved changes and warns before
+  navigation or closing would discard them. There are no individual square
+  checks, unchecked-square markers, or a bulk **Verify all** action.
+  Existing captures are not automatically promoted to training-ready.
+- For obstruction captures, **Save label** explicitly confirms a Clear or
+  Obstructed label; Unknown remains unverified.
+- **Exclude from training** keeps the saved capture and labels but removes
+  it from training eligibility. It does not save any pending draft. For an
+  excluded capture, the disabled button reads **Excluded from training**;
+  internal verification status is not shown as a capture property.
+- **Delete** requires confirmation and removes the capture, its image,
+  revisions, predictions, and partition assignment. It does not remove any
+  other capture or the shared equipment records.
+
+Missing or corrupt images show the exact error rather than a success-shaped
+placeholder. A visual piece editor is not part of this change.
 
 ## 9. Board-recognition CNN
 
@@ -540,6 +602,18 @@ a training command requires it; no run silently claims a different device.
 Candidate artifacts are written atomically and never replace production files
 until validation, metadata compatibility, and ONNX inference checks pass.
 
+**Tools > Train occupation AI** runs the existing whole-board trainer on the
+board-recognition dataset using DirectML, with progress and cancellation.
+It uses the shared backbone and two 8x8, spatially shared heads; it does not
+train a separate classifier for each square. A successful run must load and
+perform ONNX inference before the candidate directory is published under
+`models/board-recognition-test/`. The latest published candidate is used only
+by the diagnostic. Failure or cancellation preserves previous candidates
+and never replaces the gameplay model.
+Retraining keeps the existing validation capture IDs and excludes their
+entire sessions from training, including later additions to those sessions.
+New eligible captures in other sessions can enter training.
+
 ## 12. Runtime integration
 
 One camera acquisition component owns the USB camera and supplies timestamped
@@ -561,6 +635,21 @@ The replacement changes recognition implementation, not gameplay policy:
 
 Errors are explicit. Missing, invalid, slow, or incompatible models do not
 produce empty boards, clear-obstruction decisions, or success-shaped defaults.
+
+### 12.1 Live occupation test
+
+**Tools > Test occupation AI** requires a published candidate, active
+calibration, a camera frame, and the selected projector. It uses the same
+exclusive Board setup transition as generated collection; gameplay detection
+and automatic alignment are suspended until the dialog closes. Each cycle
+clears both highlight colours, allows the projection to settle, waits for a
+new camera frame, then predicts once. At or above the candidate's occupancy
+threshold, a White probability of at least 0.5 projects green; otherwise the
+square is red. Below the occupancy threshold there is no highlight. The usual
+board illumination remains unchanged. This test shows the model's best
+colour guess without applying gameplay colour-confidence or obstruction gates.
+The test does not save frames or apply moves. Missing frames, projector loss, and
+inference failures stop the test with an explanation and clear its overlay.
 
 ## 13. Removal of the replaced implementation
 
@@ -593,21 +682,31 @@ Ordinary Git history is sufficient for tracked source files.
 - Delayed work from an obsolete generation: discard it without mutating current
   state.
 
-## 15. Implementation sequence
+## 15. Implementation status
 
-1. Implement common 12x12 rectification, coverage validation, and image
-   integrity.
-2. Implement separate board and piece-set registries.
-3. Implement board/obstruction databases and Image Explorer.
-4. Implement generated-position collection and FEN confirmation.
-5. Integrate periodic gameplay persistence using the retained accepted-move
-   frame and focused doubtful-square review.
-6. Train and evaluate the spatial two-head board-recognition CNN.
-7. Train and evaluate the replacement Obstruction AI.
-8. Integrate both through narrow adapters while preserving existing gameplay
-   and projector behavior.
-9. Validate on target hardware, promote the replacement, and remove obsolete
-    implementation surfaces.
+Implemented:
+
+1. Common 12x12 rectification, coverage validation, image integrity, separate
+   equipment registries, and transactional board/obstruction datasets.
+2. Image Explorer review, per-square training masks, generated-position
+   projection/capture, and accepted-frame gameplay capture.
+3. Spatial shared-backbone Board Recognition and current-image Obstruction AI
+   trainers, frozen session-grouped validation, data-driven thresholds,
+   independent metrics, and atomic ONNX/metadata export.
+4. Runtime adapters for occupancy, colour, and obstruction decisions.
+5. Removal of the crop-based collectors, models, trainers, tests, local legacy
+   datasets, dedicated starting-position model, and deterministic hand gate.
+6. Separate occupation training candidates and live two-colour square testing.
+   The test leaves gameplay paused in Board setup when closed. Automated tests
+   cover candidate publication, frozen validation sessions, both projected
+   colours, and fresh-frame selection. Synthetic CPU training was validated
+   through ONNX inference; DirectML training and live projection still need
+   target-hardware validation.
+
+Remaining operational work is data and hardware validation rather than another
+software architecture: collect and review the new datasets, train production
+artifacts, benchmark them on the target camera/GPU, and tune only from measured
+validation and gameplay results.
 
 ## 16. Acceptance criteria
 
@@ -618,13 +717,29 @@ Ordinary Git history is sufficient for tracked source files.
 2. The central board maps exactly from `a8` at top-left to `h1` at bottom-right.
 3. Board and piece-set identities are independent and every capture records
    both.
-4. Generated captures require image/FEN confirmation; pressing **OK** alone
-   never verifies a label.
+4. **Capture only** saves a fresh image and the displayed FEN for immediate
+   training on all 64 squares, then
+   projects the next position without opening Image Explorer. It does not
+   advance on a failed save. **Capture and review** opens the saved record
+   with the same training eligibility and without advancing.
 5. Gameplay capture reuses the retained move frame and starts no second
    acquisition or settling cycle.
 6. Doubtful squares are highlighted and unresolved labels contribute no loss.
 7. Asset integrity, revisions, historical predictions, and persistent grouped
    partitions survive restart and explicit corruption tests.
+8. Training capture rejects reversed checkerboard parity and insufficient
+   contrast. The canonical image has a dark `a1` at bottom-left.
+9. Editing capture properties preserves the image, original position, review,
+   and source. Saving valid corrections records each changed field; invalid
+   equipment selections save nothing.
+10. **New position** projects the labels and calibrated grid in one action.
+    No grid or labels remain during capture or after closing the collector.
+11. The first position is projected on entry without a button click, after
+    leaving gameplay. No collection frames are interpreted as game moves.
+
+The collection controls, FEN preview, property persistence, and orientation
+check are implemented and covered by offscreen tests with synthetic images.
+Live camera and projector verification remains a hardware check.
 
 ### 16.2 Board recognition
 
@@ -638,6 +753,13 @@ Ordinary Git history is sufficient for tracked source files.
    accuracy/coverage, completely correct boards, setup breakdowns, and target
    hardware latency.
 5. The adapter preserves existing gameplay uncertainty and failure semantics.
+6. Only a successful test-model export and runtime inference publish a
+   candidate; failure or cancellation leaves gameplay and prior candidates
+   unchanged.
+7. The test ignores obstruction state. It projects occupied squares in the
+   predicted colour (White green, Black red) in calibrated physical orientation,
+   using a distinct post-settle frame after both highlight colours are cleared.
+   Empty squares are not highlighted, and closing clears the projection.
 
 ### 16.3 Obstruction recognition
 

@@ -3,7 +3,7 @@ from typing import Mapping
 
 from .chess_position import PieceCode, Position, Square, square_name
 from .legal_game import LegalGame, LegalMoveResult, LegalMoveSignature
-from .piece_colour_ai import PieceColorLabel
+from .board_recognition import PieceColorLabel
 
 _PIECE_NAMES = {
     "K": "white king",

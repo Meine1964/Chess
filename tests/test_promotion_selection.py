@@ -4,7 +4,9 @@ import numpy as np
 from src.chess_camera.promotion_selection import (
     ManipulationSettlingDetector,
     observe_promotion_choices,
+    outside_edge_strip_polygon,
     promotion_choice_polygons,
+    validate_outside_edge_strip,
 )
 
 
@@ -36,6 +38,38 @@ def test_promotion_choices_support_vertical_board_edges() -> None:
     )
     centers = np.mean(polygons, axis=1)
     assert np.allclose(np.diff(centers[:, 1]), (50, 50, 50))
+
+
+def test_outside_edge_instruction_strips_face_each_viewer() -> None:
+    grid = _grid()
+
+    assert np.allclose(
+        outside_edge_strip_polygon(grid, "top"),
+        ((500, 50), (100, 50), (100, 100), (500, 100)),
+    )
+    assert np.allclose(
+        outside_edge_strip_polygon(grid, "bottom"),
+        ((100, 500), (500, 500), (500, 550), (100, 550)),
+    )
+    assert np.allclose(
+        outside_edge_strip_polygon(grid, "left"),
+        ((50, 100), (50, 500), (100, 500), (100, 100)),
+    )
+    assert np.allclose(
+        outside_edge_strip_polygon(grid, "right"),
+        ((500, 500), (500, 100), (550, 100), (550, 500)),
+    )
+
+
+def test_outside_edge_instruction_requires_projector_space() -> None:
+    polygon = outside_edge_strip_polygon(_grid(), "top")
+
+    validate_outside_edge_strip(polygon, 600, 600)
+    with np.testing.assert_raises_regex(
+        ValueError,
+        "outside the camera or projector",
+    ):
+        validate_outside_edge_strip(polygon, 500, 600)
 
 
 def test_single_changed_virtual_square_selects_piece() -> None:

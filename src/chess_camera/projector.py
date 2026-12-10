@@ -26,7 +26,9 @@ from .legal_game import PromotionPiece
 from .promotion_selection import (
     PROMOTION_CHOICES,
     PromotionEdge,
+    outside_edge_strip_polygon,
     promotion_choice_polygons,
+    validate_outside_edge_strip,
     validate_promotion_polygons,
 )
 
@@ -42,7 +44,9 @@ DisplayMode = Literal[
     "reconciliation",
     "promotion_choices",
     "promotion_confirmation",
-    "occupancy_ai",
+    "occupancy_collection_instruction",
+    "training_position",
+    "occupation_test",
 ]
 TurnIndicatorCorner = Literal[
     "top-left",
@@ -56,6 +60,8 @@ PROJECTED_ON_DARK_SQUARE = QColor("#00ffff")
 PROJECTED_LEGAL_MOVE = QColor("#00ff00")
 PROJECTED_ILLEGAL_MOVE = QColor("#ff0000")
 PROJECTED_FOREGROUND = QColor("#ffffff")
+PROJECTED_COLLECTION_PLACE = QColor("#007fff")
+PROJECTED_COLLECTION_REMOVE = QColor("#ff7f00")
 _TURN_INDICATOR_DISPLAY_MODES: frozenset[DisplayMode] = frozenset(
     {
         "black",
@@ -164,10 +170,17 @@ class ProjectorWindow(QWidget):
         ] | None = None
         self._reconciliation_squares: tuple[tuple[int, int], ...] = ()
         self._move_squares: tuple[tuple[int, int, bool], ...] = ()
+        self._test_occupation_squares: tuple[tuple[int, int, bool], ...] = ()
         self._promotion_edge: PromotionEdge | None = None
         self._promotion_viewer_edge: PromotionEdge | None = None
         self._promotion_piece: PromotionPiece | None = None
         self._promotion_destination: tuple[int, int] | None = None
+        self._collection_instruction: str | None = None
+        self._collection_instruction_edge: PromotionEdge | None = None
+        self._collection_targets: tuple[tuple[int, int], ...] = ()
+        self._collection_place = True
+        self._guided_collection_active = False
+        self._training_position: tuple[tuple[int, int, str], ...] = ()
         self._turn_indicator_corner: TurnIndicatorCorner | None = None
         self._white_clock_text: str | None = None
         self._black_clock_text: str | None = None
@@ -175,16 +188,6 @@ class ProjectorWindow(QWidget):
         self._expired_player: Literal["white", "black"] | None = None
         self._clock_board_quarter_turns = 0
         self._edge_activity_indicator_active = False
-        self._hand_ai_percentage: int | None = None
-        self._hand_ai_crossing = False
-        self._occupancy_ai_results: tuple[
-            tuple[int, int, int, bool],
-            ...,
-        ] | None = None
-        self._piece_colour_ai_results: tuple[
-            tuple[int, int, int, str],
-            ...,
-        ] | None = None
         self.setWindowTitle("Chess Projector Output")
         self.setCursor(Qt.CursorShape.BlankCursor)
 
@@ -214,85 +217,38 @@ class ProjectorWindow(QWidget):
     def show_black(self) -> None:
         self._show_mode("black")
 
+    def set_guided_collection_active(self, active: bool) -> None:
+        if self._guided_collection_active == active:
+            return
+        self._guided_collection_active = active
+        self.update()
+
     def set_edge_activity_indicator(self, active: bool) -> None:
         if self._edge_activity_indicator_active == active:
             return
         self._edge_activity_indicator_active = active
         self.update()
 
-    def set_hand_ai_percentage(
+    def show_training_position(
         self,
-        percentage: int | None,
-        *,
-        crossing: bool = False,
+        pieces: tuple[tuple[int, int, str], ...],
     ) -> None:
-        if percentage is not None and not 0 <= percentage <= 100:
-            raise ValueError("Hand AI percentage must be between 0 and 100.")
-        if percentage is None and crossing:
-            raise ValueError("A cleared Hand AI percentage cannot be crossing.")
-        if (
-            self._hand_ai_percentage == percentage
-            and self._hand_ai_crossing == crossing
-        ):
-            return
-        self._hand_ai_percentage = percentage
-        self._hand_ai_crossing = crossing
-        self.update()
-
-    def set_occupancy_ai_results(
-        self,
-        results: tuple[tuple[int, int, int, bool], ...] | None,
-    ) -> None:
-        if results is not None:
-            squares: set[tuple[int, int]] = set()
-            for row, column, percentage, occupied in results:
-                if (
-                    not 0 <= row < 8
-                    or not 0 <= column < 8
-                    or not 0 <= percentage <= 100
-                    or type(occupied) is not bool
-                ):
-                    raise ValueError("Invalid Occupancy AI projection result.")
-                squares.add((row, column))
-            if len(results) != 64 or len(squares) != 64:
-                raise ValueError(
-                    "Occupancy AI projection requires all 64 squares."
-                )
-        if self._occupancy_ai_results == results:
-            return
-        self._occupancy_ai_results = results
-        if results is None:
-            self._piece_colour_ai_results = None
-        if results is not None:
-            self._show_mode("occupancy_ai")
-        elif self._display_mode == "occupancy_ai":
-            self._show_mode("black")
-        else:
-            self.update()
-
-    def set_piece_colour_ai_results(
-        self,
-        results: tuple[tuple[int, int, int, str], ...] | None,
-    ) -> None:
-        if results is not None:
-            squares: set[tuple[int, int]] = set()
-            for row, column, percentage, label in results:
-                if (
-                    not 0 <= row < 8
-                    or not 0 <= column < 8
-                    or not 0 <= percentage <= 100
-                    or label not in ("white", "black", "uncertain")
-                ):
-                    raise ValueError(
-                        "Invalid Piece Colour AI projection result."
-                    )
-                squares.add((row, column))
-            if len(squares) != len(results):
-                raise ValueError(
-                    "Piece Colour AI projection has duplicate squares."
-                )
-        self._piece_colour_ai_results = results
-        self.update()
+        squares: set[tuple[int, int]] = set()
+        for row, column, label in pieces:
+            if (
+                not 0 <= row < 8
+                or not 0 <= column < 8
+                or label not in {
+                    "WK", "WQ", "WR", "WB", "WN", "WP",
+                    "BK", "BQ", "BR", "BB", "BN", "BP",
+                }
+            ):
+                raise ValueError("Invalid training-position piece.")
+            squares.add((row, column))
+        if len(squares) != len(pieces):
+            raise ValueError("Training-position squares must be unique.")
+        self._training_position = pieces
+        self._show_mode("training_position")
 
     def set_calibration_overlays_suppressed(self, suppressed: bool) -> None:
         if self._calibration_overlays_suppressed == suppressed:
@@ -390,6 +346,16 @@ class ProjectorWindow(QWidget):
         if self._projector_grid is None:
             raise RuntimeError("No calibrated projector grid is available.")
         self._show_mode("grid")
+
+    def show_test_occupation(
+        self, squares: tuple[tuple[int, int, bool], ...],
+    ) -> None:
+        if self._projector_grid is None:
+            raise RuntimeError("No calibrated projector grid is available.")
+        if any(not (0 <= row < 8 and 0 <= col < 8) for row, col, _ in squares):
+            raise ValueError("Projected square must be inside the 8x8 board.")
+        self._test_occupation_squares = squares
+        self._show_mode("occupation_test")
 
     def show_all_squares(self) -> None:
         if self._projector_grid is None:
@@ -524,6 +490,37 @@ class ProjectorWindow(QWidget):
         self._promotion_destination = destination
         self._show_mode("promotion_confirmation")
 
+    def show_occupancy_collection_instruction(
+        self,
+        instruction: str,
+        edge: PromotionEdge,
+        targets: tuple[tuple[int, int], ...],
+        *,
+        place: bool,
+    ) -> None:
+        if self._projector_grid is None:
+            raise RuntimeError("No calibrated projector grid is available.")
+        text = instruction.strip()
+        if not text:
+            raise ValueError("Collection instruction text is required.")
+        unique_targets = tuple(dict.fromkeys(targets))
+        if not unique_targets:
+            raise ValueError("At least one collection target is required.")
+        for row, column in unique_targets:
+            if not 0 <= row < 8 or not 0 <= column < 8:
+                raise ValueError("Collection targets must be inside the board.")
+        polygon = outside_edge_strip_polygon(self._projector_grid, edge)
+        validate_outside_edge_strip(
+            polygon,
+            max(1, self.width()),
+            max(1, self.height()),
+        )
+        self._collection_instruction = text
+        self._collection_instruction_edge = edge
+        self._collection_targets = unique_targets
+        self._collection_place = place
+        self._show_mode("occupancy_collection_instruction")
+
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(0, 0, 0))
@@ -554,7 +551,10 @@ class ProjectorWindow(QWidget):
             )
         if self._display_mode == "pattern" and self._pattern is not None:
             painter.drawImage(self.rect(), self._pattern)
-        elif self._display_mode == "grid" and self._projector_grid is not None:
+        elif (
+            self._display_mode in ("grid", "training_position")
+            and self._projector_grid is not None
+        ):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(QPen(QColor(255, 0, 0), 2))
             for row in range(9):
@@ -593,16 +593,20 @@ class ProjectorWindow(QWidget):
             painter.setBrush(color)
             painter.drawPolygon(self._polygon(polygon))
         elif (
-            self._display_mode == "move"
+            self._display_mode in ("move", "occupation_test")
             and self._projector_grid is not None
-            and self._move_squares
         ):
             polygons = square_polygons(self._projector_grid)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            for move_square in self._move_squares:
-                row, column = move_square[:2]
-                painter.setBrush(PROJECTED_LEGAL_MOVE)
+            testing = self._display_mode == "occupation_test"
+            squares = self._test_occupation_squares if testing else self._move_squares
+            for row, column, is_white in squares:
+                painter.setBrush(
+                    PROJECTED_ILLEGAL_MOVE
+                    if testing and not is_white
+                    else PROJECTED_LEGAL_MOVE
+                )
                 painter.drawPolygon(
                     self._polygon(polygons[row * 8 + column])
                 )
@@ -706,8 +710,37 @@ class ProjectorWindow(QWidget):
                     self._promotion_edge,
                     self._promotion_viewer_edge,
                 )
+        elif (
+            self._display_mode == "occupancy_collection_instruction"
+            and self._projector_grid is not None
+            and self._collection_instruction is not None
+            and self._collection_instruction_edge is not None
+            and self._collection_targets
+        ):
+            polygons = square_polygons(self._projector_grid)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(
+                PROJECTED_COLLECTION_PLACE
+                if self._collection_place
+                else PROJECTED_COLLECTION_REMOVE
+            )
+            for target_row, target_column in self._collection_targets:
+                painter.drawPolygon(self._polygon(
+                    polygons[target_row * 8 + target_column]
+                ))
+            self._draw_collection_instruction(
+                painter,
+                outside_edge_strip_polygon(
+                    self._projector_grid,
+                    self._collection_instruction_edge,
+                ),
+                self._collection_instruction_edge,
+                self._collection_instruction,
+            )
         if (
             not self._calibration_overlays_suppressed
+            and not self._guided_collection_active
             and self._display_mode
             in (
                 "black",
@@ -792,6 +825,7 @@ class ProjectorWindow(QWidget):
                     )
         if (
             not self._calibration_overlays_suppressed
+            and not self._guided_collection_active
             and self._display_mode in _TURN_INDICATOR_DISPLAY_MODES
             and self._projector_grid is not None
             and self._turn_indicator_corner is not None
@@ -807,6 +841,7 @@ class ProjectorWindow(QWidget):
             painter.drawPolygon(self._polygon(polygon))
         if (
             not self._calibration_overlays_suppressed
+            and not self._guided_collection_active
             and self._edge_activity_indicator_active
             and self._projector_grid is not None
         ):
@@ -821,54 +856,15 @@ class ProjectorWindow(QWidget):
                 )
             )
         if (
-            not self._calibration_overlays_suppressed
-            and self._display_mode in _TURN_INDICATOR_DISPLAY_MODES
+            self._display_mode == "training_position"
             and self._projector_grid is not None
-            and self._hand_ai_percentage is not None
-        ):
-            polygon = board_quadrilateral_polygon(
-                self._projector_grid,
-                (
-                    (3.0, 3.0),
-                    (5.0, 3.0),
-                    (5.0, 5.0),
-                    (3.0, 5.0),
-                ),
-            )
-            self._draw_hand_ai_percentage(
-                painter,
-                polygon,
-                self._hand_ai_percentage,
-                crossing=self._hand_ai_crossing,
-            )
-        if (
-            not self._calibration_overlays_suppressed
-            and self._display_mode == "occupancy_ai"
-            and self._projector_grid is not None
-            and self._occupancy_ai_results is not None
         ):
             polygons = square_polygons(self._projector_grid)
-            colour_results = {
-                (row, column): (percentage, label)
-                for row, column, percentage, label in (
-                    self._piece_colour_ai_results or ()
-                )
-            }
-            for row, column, percentage, occupied in (
-                self._occupancy_ai_results
-            ):
-                colour = colour_results.get((row, column))
-                self._draw_occupancy_ai_percentage(
+            for row, column, label in self._training_position:
+                self._draw_training_label(
                     painter,
                     polygons[row * 8 + column],
-                    percentage,
-                    occupied=occupied,
-                    colour_percentage=(
-                        colour[0] if colour is not None else None
-                    ),
-                    colour_label=(
-                        colour[1] if colour is not None else None
-                    ),
+                    label,
                 )
         painter.end()
         event.accept()
@@ -1305,83 +1301,22 @@ class ProjectorWindow(QWidget):
         }[viewer_edge]
 
     @staticmethod
-    def _draw_hand_ai_percentage(
+    def _draw_training_label(
         painter: QPainter,
         polygon: NDArray[np.float32],
-        percentage: int,
-        *,
-        crossing: bool,
-    ) -> None:
-        canonical_size = 256.0
-        source = QPolygonF(
-            [
-                QPointF(0.0, 0.0),
-                QPointF(canonical_size, 0.0),
-                QPointF(canonical_size, canonical_size),
-                QPointF(0.0, canonical_size),
-            ]
-        )
-        target = ProjectorWindow._polygon(polygon)
-        transform = QTransform.quadToQuad(source, target)
-        font = QFont(painter.font())
-        font.setBold(True)
-        font.setPixelSize(round(canonical_size * 0.58))
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(
-            PROJECTED_ILLEGAL_MOVE if crossing else PROJECTED_FOREGROUND
-        )
-        painter.setFont(font)
-        painter.setWorldTransform(transform, combine=True)
-        painter.drawText(
-            QRectF(0.0, 0.0, canonical_size, canonical_size),
-            Qt.AlignmentFlag.AlignCenter,
-            str(percentage),
-        )
-        painter.restore()
-
-    @staticmethod
-    def _draw_occupancy_ai_percentage(
-        painter: QPainter,
-        polygon: NDArray[np.float32],
-        percentage: int,
-        *,
-        occupied: bool,
-        colour_percentage: int | None = None,
-        colour_label: str | None = None,
+        label: str,
     ) -> None:
         bounds = ProjectorWindow._polygon(polygon).boundingRect()
         font = QFont(painter.font())
         font.setBold(True)
         font.setPixelSize(
-            max(8, round(min(bounds.width(), bounds.height()) * 0.48))
+            max(8, round(min(bounds.width(), bounds.height()) * 0.42))
         )
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(
-            Qt.GlobalColor.black if occupied else Qt.GlobalColor.white
-        )
-        if occupied:
-            painter.setBrush(Qt.GlobalColor.white)
-            painter.drawPolygon(ProjectorWindow._polygon(polygon))
+        painter.setPen(PROJECTED_FOREGROUND)
         painter.setFont(font)
-        text = str(percentage)
-        if colour_percentage is not None and colour_label is not None:
-            marker = {
-                "white": "W",
-                "black": "B",
-                "uncertain": "?",
-            }[colour_label]
-            text = f"{percentage}\n{marker}{colour_percentage}"
-            font.setPixelSize(
-                max(8, round(min(bounds.width(), bounds.height()) * 0.30))
-            )
-            painter.setFont(font)
-        painter.drawText(
-            bounds,
-            Qt.AlignmentFlag.AlignCenter,
-            text,
-        )
+        painter.drawText(bounds, Qt.AlignmentFlag.AlignCenter, label)
         painter.restore()
 
     @staticmethod
@@ -1418,6 +1353,67 @@ class ProjectorWindow(QWidget):
             PROMOTION_GLYPHS[piece],
         )
         painter.restore()
+
+    @staticmethod
+    def _draw_collection_instruction(
+        painter: QPainter,
+        polygon: NDArray[np.float32],
+        edge: PromotionEdge,
+        text: str,
+    ) -> None:
+        values = np.asarray(polygon, dtype=np.float32)
+        minimum = np.min(values, axis=0)
+        maximum = np.max(values, axis=0)
+        horizontal = edge in ("top", "bottom")
+        long_side = float(
+            maximum[0] - minimum[0]
+            if horizontal
+            else maximum[1] - minimum[1]
+        )
+        thickness = float(
+            maximum[1] - minimum[1]
+            if horizontal
+            else maximum[0] - minimum[0]
+        )
+        image = QImage(
+            max(1, round(long_side)),
+            max(1, round(thickness)),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        image.fill(Qt.GlobalColor.transparent)
+        text_painter = QPainter(image)
+        text_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = QFont(text_painter.font())
+        font.setBold(True)
+        font.setPixelSize(max(8, round(thickness * 0.48)))
+        text_painter.setPen(PROJECTED_FOREGROUND)
+        text_painter.setFont(font)
+        text_painter.drawText(
+            image.rect(),
+            Qt.AlignmentFlag.AlignCenter,
+            text,
+        )
+        text_painter.end()
+        angle = {
+            "top": 180.0,
+            "right": -90.0,
+            "bottom": 0.0,
+            "left": 90.0,
+        }[edge]
+        if angle:
+            image = image.transformed(
+                QTransform().rotate(angle),
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        painter.drawImage(
+            QRectF(
+                float(minimum[0]),
+                float(minimum[1]),
+                float(maximum[0] - minimum[0]),
+                float(maximum[1] - minimum[1]),
+            ),
+            image,
+        )
 
     @staticmethod
     def _promotion_glyph_transform(
