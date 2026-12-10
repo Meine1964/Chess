@@ -396,6 +396,13 @@ source/destination evidence. Recognized captured-piece-first, king-first, and
 captured-pawn-first evidence shall remain pending against the original
 reference until the signature completes.
 
+> **Whole-board recognition transition:** The gameplay evidence semantics in
+> this section remain authoritative. References to separate Occupancy AI and
+> Piece Colour AI describe the currently implemented inference sources. The
+> target Board Recognition adapter supplies occupancy and colour evidence from
+> one shared whole-board CNN without changing move-selection policy; see
+> [Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
+
 Piece Colour AI is the sole authority for White/Black classification during
 gameplay and reconciliation. The deterministic reference-feature colour
 classifier shall not participate in runtime decisions. Because Piece Colour AI

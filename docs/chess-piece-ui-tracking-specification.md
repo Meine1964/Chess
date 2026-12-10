@@ -615,7 +615,10 @@ The cache shall be invalidated when the effective rendering size changes.
 
 ### 5.4 Occupancy dots
 
-Occupancy dots are driven exclusively by the stabilized Occupancy AI snapshot.
+Occupancy dots are driven exclusively by the stabilized absolute board
+recognition snapshot. The current implementation obtains that snapshot from
+Occupancy AI; the target implementation obtains it from the whole-board Board
+Recognition adapter.
 The legacy colour/feature occupancy classifier is not a runtime fallback.
 
 When a logical position is synchronized:

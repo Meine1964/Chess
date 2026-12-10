@@ -1,6 +1,8 @@
 # Application Menu and Settings Specification
 
-**Status:** Implemented and automated-test validated
+**Status:** Implemented and automated-test validated, except that the current
+vision-data and neural diagnostic controls documented below are superseded by
+the pending whole-board vision replacement.
 
 ## 1. Purpose
 
@@ -12,6 +14,13 @@ main window.
 ## 2. Menu Structure
 
 ### Tools: Vision data foundation
+
+> **Replacement boundary:** This section records the currently implemented
+> crop-based collection UI until it is removed. It does not define a
+> compatibility requirement. The replacement registries, generated-position
+> collection, automatic gameplay capture, Image Explorer, Board Recognition
+> AI, and Obstruction AI controls are defined by
+> [Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
 
 - **Vision data...** opens a modeless normalized-view and opt-in collection
   and embedded labelling window. It does not change gameplay, calibrate, or
@@ -94,7 +103,8 @@ main window.
   The labelling area shows the latest image by default and provides
   **Today / All dates** and **Unlabelled / Edge cases / All labels** filters.
 
-See [Neural vision data and recognition](./neural-vision-data-and-recognition-specification.md).
+The replacement controls and data contracts are defined by
+[Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
 
 ### 2.1 File
 
@@ -201,6 +211,13 @@ Existing availability rules shall continue to enable and disable the matching
 menu actions.
 
 ### 2.6 Diagnostics
+
+> **Vision diagnostics transition:** The Hand AI, separate Occupancy AI, and
+> separate Piece Colour AI controls below describe the implementation being
+> replaced.
+> They are removed rather than adapted when the whole-board Board Recognition
+> AI and replacement Obstruction AI are integrated. Non-vision diagnostics in
+> this section remain unchanged.
 
 - The always-visible **Diagnostics** menu shall contain **Capture raw camera
   frame**.

@@ -30,9 +30,9 @@ The implemented minimally disruptive hybrid method is specified in
 Camera-derived occupied-square marking on the digital chessboard is specified
 in
 [Chess-Square Occupancy and UI Marking](./chess-square-occupancy-ui-specification.md).
-Future normalized-view data collection and neural occupancy/hand recognition
-are specified in
-[Neural Vision Data and Recognition](./neural-vision-data-and-recognition-specification.md).
+Replacement normalized-view data collection, Board Recognition AI, and
+Obstruction AI are specified in
+[Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
 The initial occupied-square classifier and UI dots are implemented
 experimentally. Further occupancy hardware tuning remains open. Legal chess
 rules and reference-image physical move recognition are implemented for
@@ -466,6 +466,13 @@ all-64 stepping remain planned test modes.
   intervals until it clears, then reset the stuck-duration timer.
 
 #### Board-edge hand gate
+
+> **Replacement note:** The deterministic gate below documents the currently
+> implemented safety mechanism. The whole-board project replaces its detection
+> implementation with Obstruction AI and retains the external requirement that
+> unsafe observations block recognition and move registration. No previous gate
+> or masked Hand AI compatibility path remains after promotion of the
+> replacement.
 
 A hand that rests still across a corner can look like a settled legal move to
 the reference tracker: a hand over a1 and b1 changes the same two squares as

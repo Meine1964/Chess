@@ -5,11 +5,12 @@
 reconciliation, and restoration workflows; further hardware tuning pending
 **Platform:** Python on Windows  
 
-> **Superseded occupancy authority:** Runtime square classification is now
-> provided exclusively by the stabilized Occupancy AI contract in
-> `neural-vision-data-and-recognition-specification.md`. Deterministic feature
-> classification requirements below are retained only as historical design
-> context and are not runtime behavior.
+> **Superseded occupancy authority:** The target runtime square classification
+> is provided by the stabilized Board Recognition adapter in
+> `chessboard-vision-training-specification.md`. The currently implemented
+> crop-based Occupancy AI and deterministic feature-classification requirements
+> below are retained only as historical design context and create no
+> compatibility obligation.
 
 **Related specifications:**
 
@@ -18,7 +19,7 @@ reconciliation, and restoration workflows; further hardware tuning pending
 - [Single-shot coded-pattern calibration](./single-shot-coded-pattern-calibration-specification.md)
 - [Chess-piece UI rendering and move synchronization](./chess-piece-ui-tracking-specification.md)
 - [Reference-image move tracking](./reference-image-move-tracking-specification.md)
-- [Neural vision data and recognition](./neural-vision-data-and-recognition-specification.md)
+- [Whole-board vision data, training, and recognition](./chessboard-vision-training-specification.md)
 
 Post-initialization move inference is superseded by the reference-image
 specification. The absolute occupancy classifier remains responsible only for

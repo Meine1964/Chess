@@ -254,6 +254,15 @@ a multi-move average remains to be recorded.
 
 ## 7. Stage 4: Reference-First Gameplay
 
+> **Whole-board recognition transition:** Reference-first scheduling and its
+> requests for stabilized absolute board evidence remain authoritative. Names
+> such as Occupancy AI and Piece Colour AI below describe the currently
+> implemented crop-based inference sources.
+> The target implementation replaces them with one Board Recognition adapter
+> backed by one spatial two-head CNN, as specified in
+> [Whole-Board Vision Data, Training, and Recognition](./chessboard-vision-training-specification.md).
+> This replacement does not add a dual inference path or compatibility model.
+
 Continuous 64-square Occupancy AI inference shall not precede every
 reference-tracker observation after the physical position and accepted
 reference are initialized. In normal Offline and Lichess gameplay, after the
