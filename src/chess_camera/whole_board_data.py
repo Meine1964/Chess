@@ -68,6 +68,13 @@ def generated_training_position(
 ) -> Position:
     """Generate a fresh layout differing on at least 16 occupied/empty squares."""
     generator = random_source or random.Random()
+    occupied = previous if previous is not None else {}
+    minimum_changes = 16 if previous is not None else 0
+    minimum_count = max(1, minimum_changes - len(occupied))
+    if minimum_count <= 5 and generator.randrange(5) == 0:
+        count = generator.randint(minimum_count, 5)
+    else:
+        count = generator.randint(max(8, minimum_count), 24)
     pieces: list[PieceCode] = [
         piece
         for piece, count in STANDARD_PIECE_INVENTORY.items()
@@ -76,9 +83,6 @@ def generated_training_position(
     generator.shuffle(pieces)
     squares = [(row, column) for row in range(8) for column in range(8)]
     generator.shuffle(squares)
-    occupied = previous if previous is not None else {}
-    minimum_changes = 16 if previous is not None else 0
-    count = generator.randint(max(8, minimum_changes - len(occupied)), 24)
     # Each square occupied in both layouts subtracts two occupancy changes.
     overlap_budget = (len(occupied) + count - minimum_changes) // 2
     position: Position = {}

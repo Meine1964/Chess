@@ -15,9 +15,15 @@ populated complementary-coded calibration methods unchanged.
    pattern, reject frames that still match the black reference, and require
    three mutually stable changed frames. Return the projector to black before
    performing coded-marker detection and rough-fit processing.
-5. Fit a permissive rough camera-to-projector homography from at least four
-   coded markers observed on the board plane. This rough fit is used only to
-   localize later projection and is not accepted as the final calibration.
+5. Fit a rough camera-to-projector homography from at least four coded
+   markers observed on the board plane. If too few markers decode or too few
+   corners agree, retry marker decoding on the same captured images at twice
+   the resolution. Convert the recovered corners back to native camera
+   coordinates before fitting and apply the same fit thresholds. This rough
+   fit localizes later projection; it is not a substitute for Gray code or
+   validation in Full calibration. If a new automatic attempt is needed,
+   alternate between two marker placements so that a marker split by a
+   light/dark square boundary is not always projected in the same place.
 6. Transform the board into projector coordinates and create a convex mask
    expanded by half the median projected square size.
 7. Project every normal and inverse Gray-code image only inside that expanded
@@ -595,6 +601,11 @@ without retry, each category produces its instruction, and Full calibration
 failures show the instruction dialog. The resynchronization fix for the field
 failures (stale coded frames in the first Gray-code capture) awaits a
 hardware retest.
+
+Automated tests cover magnified marker decoding and staggered retries.
+Replaying the captured marker frames that previously failed reaches Gray
+code and passes dot validation with simulated later frames. Live hardware
+confirmation remains separate from that replay.
 
 Validation:
 

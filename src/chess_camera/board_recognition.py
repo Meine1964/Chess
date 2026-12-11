@@ -99,7 +99,7 @@ class BoardRecognitionModel:
             or not isinstance(occupancy_uncertainty, (int, float))
             or not 0.0 <= occupancy_uncertainty < 0.5
             or not isinstance(colour_threshold, (int, float))
-            or not 0.5 < colour_threshold < 1.0
+            or not 0.5 <= colour_threshold < 1.0
         ):
             raise ValueError("Board Recognition AI thresholds are invalid.")
         try:

@@ -15,6 +15,7 @@ from src.chess_camera.calibration_store import CalibrationStore
 from src.chess_camera.projector_calibration import (
     BoardLatticeHiddenError,
     CalibrationError,
+    CodedMarkerSupportError,
     MappingResult,
     ValidationResult,
     board_circle_polygon,
@@ -242,6 +243,25 @@ def test_inverse_coded_marker_pattern_decodes_same_coordinates() -> None:
     )
     assert len(np.unique(marker_ids)) == 240
     assert np.max(np.abs(camera_points - projector_points)) < 0.5
+
+
+def test_magnified_marker_decoding_recovers_small_codes_in_native_coordinates() -> None:
+    pattern = coded_marker_pattern(1280, 720)
+    scale = 0.18
+    captured = cv2.resize(
+        pattern.image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA,
+    )
+    black = np.zeros_like(captured)
+    _, _, native_ids = detect_coded_marker_correspondences(
+        black, captured, pattern, minimum_markers=0,
+    )
+    points, projector_points, magnified_ids = detect_coded_marker_correspondences(
+        black, captured, pattern, magnify=True,
+    )
+
+    assert len(np.unique(magnified_ids)) > max(16, 2 * len(np.unique(native_ids)))
+    expected = (projector_points + 0.5) * scale - 0.5
+    assert np.percentile(np.linalg.norm(points - expected, axis=1), 95) < 1.0
 
 
 def test_coded_marker_error_reports_measured_response() -> None:
@@ -3108,7 +3128,10 @@ def test_adaptive_calibration_waits_for_stable_discovery_frames() -> None:
     assert np.all(controller._captures["x_0_normal"] == 101)
 
 
-def test_adaptive_discovery_fit_failure_stops_without_reflashing() -> None:
+@pytest.mark.parametrize("recovered", [False, True])
+def test_adaptive_discovery_redecodes_same_capture_without_reflashing(
+    recovered: bool,
+) -> None:
     from unittest.mock import MagicMock, patch
 
     projector = MagicMock()
@@ -3130,17 +3153,37 @@ def test_adaptive_discovery_fit_failure_stops_without_reflashing() -> None:
     )
     failures: list[str] = []
     controller.failed.connect(failures.append)
+    initial_error = CodedMarkerSupportError("15 consistent corners.")
+    mapping = MagicMock(spec=MappingResult)
+    retry = (
+        (controller._detection, mapping)
+        if recovered
+        else CodedMarkerSupportError("Only 3 coded markers.")
+    )
 
     with patch(
         "src.chess_camera.calibration_controller.fit_coded_pattern_mapping",
-        side_effect=CalibrationError("No markers detected."),
-    ):
+        side_effect=[initial_error, retry],
+    ) as fit:
         controller._fit_adaptive_discovery_candidate()
 
-    assert not controller.active
-    assert failures == ["Coded discovery failed: No markers detected."]
+    first, second = fit.call_args_list
+    assert first.args[1] is second.args[1]
+    assert not first.kwargs["magnify_markers"]
+    assert second.kwargs["magnify_markers"]
     projector.show_pattern.assert_not_called()
-    projector.show_black.assert_called_once_with()
+    if recovered:
+        assert controller.active
+        assert failures == []
+        assert controller._adaptive_rough_mapping is mapping
+        assert controller._mapping is None
+    else:
+        assert not controller.active
+        assert failures == [
+            "Coded discovery failed: 15 consistent corners. "
+            "Magnified decoding: Only 3 coded markers."
+        ]
+        projector.show_black.assert_called_once_with()
 
 
 def test_adaptive_unreliable_failure_retries_then_reports() -> None:
@@ -3149,13 +3192,11 @@ def test_adaptive_unreliable_failure_retries_then_reports() -> None:
     from src.chess_camera.calibration_controller import FAILURE_UNRELIABLE
 
     controller = ProjectorCalibrationController(MagicMock(), MagicMock())
-    scheduled: list[object] = []
+    scheduled: list[Callable[[], None]] = []
     controller._schedule = lambda _delay, callback: scheduled.append(callback)
-    controller._start_adaptive_attempt = MagicMock()
-    controller._active = True
-    controller._adaptive_cropped_mode = True
-    controller._projector_size = (320, 180)
-    controller._adaptive_attempt = 1
+    controller._display_current_step = MagicMock()
+    controller.start_adaptive_cropped(1280, 720)
+    discovery_patterns = [controller._steps[1].pattern]
     attempts: list[str] = []
     failures: list[str] = []
     controller.attempt_failed.connect(attempts.append)
@@ -3166,9 +3207,12 @@ def test_adaptive_unreliable_failure_retries_then_reports() -> None:
         for callback in scheduled:
             callback()
         scheduled.clear()
+        if controller.active:
+            discovery_patterns.append(controller._steps[1].pattern)
 
     assert attempts == ["glitch 1", "glitch 2"]
-    assert controller._start_adaptive_attempt.call_count == 2
+    assert len(discovery_patterns) == 3
+    assert not np.array_equal(discovery_patterns[0], discovery_patterns[1])
     assert failures == ["glitch 3"]
     assert controller.failure_kind == FAILURE_UNRELIABLE
     assert controller.diagnostic_details["previous_attempt_failures"] == [

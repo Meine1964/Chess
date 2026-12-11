@@ -13,9 +13,10 @@ from uuid import uuid4
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QProcess, QTimer, Qt
-from PySide6.QtGui import QImage, QPixmap, QTextCursor
+from PySide6.QtCore import QPoint, QProcess, QTimer, Qt
+from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -29,12 +30,13 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QVBoxLayout,
+    QWidget,
 )
 
 from .board_detector import FloatArray, ImageArray
 from .board_recognition import BoardPredictor, BoardRecognitionModel
-from .chess_position import Position
-from .chessboard_widget import ChessboardWidget
+from .chess_position import PieceCode, Position, Square, square_name
+from .chessboard_widget import ChessboardWidget, square_at_position
 from .projector_calibration import (
     CalibrationError,
     bgr_to_gray,
@@ -47,6 +49,7 @@ from .whole_board_data import (
     VerificationStatus,
     ObstructionLabel,
     canonical_board_image,
+    fen_piece_placement,
     generated_training_position,
     parse_fen_piece_placement,
     STANDARD_EQUIPMENT_INVENTORY,
@@ -61,6 +64,14 @@ _BOARD_DATA = _PROJECT_ROOT / "vision-data" / "board-recognition"
 _OBSTRUCTION_DATA = _PROJECT_ROOT / "vision-data" / "obstruction-detection"
 _TEST_MODELS = _PROJECT_ROOT / "models" / "board-recognition-test"
 _CANDIDATE_FILENAME = "board-recognition.onnx"
+_REVIEW_PIECES: tuple[tuple[str, PieceCode, PieceCode], ...] = (
+    ("King", "K", "k"),
+    ("Queen", "Q", "q"),
+    ("Rook", "R", "r"),
+    ("Bishop", "B", "b"),
+    ("Knight", "N", "n"),
+    ("Pawn", "P", "p"),
+)
 _BOARD_ID_SETTING = "vision/board_id"
 _PIECE_SET_ID_SETTING = "vision/piece_set_id"
 _CAPTURE_INTERVAL_SETTING = "vision/gameplay_capture_interval"
@@ -136,9 +147,11 @@ class ImageExplorer(QDialog):
             ),
             max(0, len(self._captures) - 1),
         )
+        self._training_mask: tuple[bool, ...] = ()
         self._board = ChessboardWidget()
-        self._board.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
-        self._board.setToolTip("Position shown from the FEN below.")
+        self._board.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._board.customContextMenuRequested.connect(self._show_square_menu)
+        self._board.setToolTip("Right-click a square to edit its piece or training inclusion.")
         self._image = QLabel()
         self._image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._details = QLabel()
@@ -171,6 +184,13 @@ class ImageExplorer(QDialog):
         close = QPushButton("Close")
         previous.clicked.connect(lambda: self._navigate(-1))
         next_button.clicked.connect(lambda: self._navigate(1))
+        self._previous_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Left), self)
+        self._next_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Right), self)
+        self._previous_shortcut.activated.connect(lambda: self._navigate(-1))
+        self._next_shortcut.activated.connect(lambda: self._navigate(1))
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.focusChanged.connect(self._update_navigation_shortcuts)
         self._save.clicked.connect(self._save_labels)
         self._exclude.clicked.connect(self._exclude_capture)
         self._delete.clicked.connect(self._delete_capture)
@@ -214,12 +234,20 @@ class ImageExplorer(QDialog):
         self._illumination.valueChanged.connect(self._update_edit_state)
         self._notes.textChanged.connect(self._update_edit_state)
         self._display()
+        next_button.setFocus()
 
     def _navigate(self, offset: int) -> None:
         index = self._index + offset
         if 0 <= index < len(self._captures) and self._confirm_discard_changes():
             self._index = index
             self._display()
+
+    def _update_navigation_shortcuts(
+        self, _previous: QWidget | None, focused: QWidget | None,
+    ) -> None:
+        enabled = not isinstance(focused, (QLineEdit, QComboBox, QSpinBox))
+        self._previous_shortcut.setEnabled(enabled)
+        self._next_shortcut.setEnabled(enabled)
 
     def reject(self) -> None:
         if self._confirm_discard_changes():
@@ -230,7 +258,7 @@ class ImageExplorer(QDialog):
             return False
         capture = self._captures[self._index]
         saved = capture.fen_piece_placement or capture.obstruction_label
-        return self._fen.text() != saved
+        return self._fen.text() != saved or self._training_mask != capture.training_mask
 
     def _confirm_discard_changes(self) -> bool:
         return not (self._has_label_draft() or self._has_property_draft()) or QMessageBox.question(
@@ -265,11 +293,16 @@ class ImageExplorer(QDialog):
         )
         if property_draft:
             status += " Unsaved capture properties."
+        if board and capture.verification_status in ("verified", "partially_verified"):
+            excluded_count = self._training_mask.count(False)
+            if excluded_count:
+                status += f" Squares excluded from training: {excluded_count}."
         if self._equipment_error is not None:
             status += f" Capture properties unavailable: {self._equipment_error}"
         self._edit_state.setText(status)
 
     def _display(self) -> None:
+        self._training_mask = ()
         self._delete.setEnabled(bool(self._captures))
         self._fen.setEnabled(bool(self._captures))
         properties_enabled = bool(self._captures) and self._equipment_error is None
@@ -286,6 +319,7 @@ class ImageExplorer(QDialog):
             self._update_edit_state()
             return
         capture = self._captures[self._index]
+        self._training_mask = capture.training_mask
         excluded = capture.verification_status == "rejected"
         self._exclude.setText(
             "Excluded from training" if excluded else "Exclude from training"
@@ -333,6 +367,64 @@ class ImageExplorer(QDialog):
                 0, f"Original position (FEN): {capture.requested_fen_piece_placement}",
             )
         self._details.setText("\n".join(details))
+
+    def _show_square_menu(self, point: QPoint) -> None:
+        if not self._captures:
+            return
+        capture = self._captures[self._index]
+        if capture.task != "board":
+            return
+        square = square_at_position(
+            point.toPointF(), self._board.width(), self._board.height(),
+        )
+        if square is None:
+            return
+        menu = QMenu(self)
+        menu.addSection(square_name(square))
+        menu.addAction("Empty").triggered.connect(
+            lambda: self._set_square_piece(square, None)
+        )
+        white_menu = menu.addMenu("White")
+        black_menu = menu.addMenu("Black")
+        for name, white, black in _REVIEW_PIECES:
+            white_menu.addAction(name).triggered.connect(
+                lambda _checked=False, piece=white: self._set_square_piece(square, piece)
+            )
+            black_menu.addAction(name).triggered.connect(
+                lambda _checked=False, piece=black: self._set_square_piece(square, piece)
+            )
+        if capture.verification_status in ("verified", "partially_verified"):
+            row, column = square
+            index = row * 8 + column
+            included = self._training_mask[index]
+            menu.addSeparator()
+            menu.addAction(
+                "Exclude this square from training" if included
+                else "Include this square in training"
+            ).triggered.connect(lambda: self._set_square_inclusion(index, not included))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self._board.mapToGlobal(point))
+
+    def _set_square_piece(self, square: Square, piece: PieceCode | None) -> None:
+        try:
+            position = parse_fen_piece_placement(self._fen.text().strip())
+            if piece is None:
+                position.pop(square, None)
+            else:
+                position[square] = piece
+            fen = fen_piece_placement(position)
+        except ValueError as error:
+            QMessageBox.warning(self, "Square not changed", str(error))
+            return
+        self._fen.setText(fen)
+        self._preview_position(fen)
+        self._update_edit_state()
+
+    def _set_square_inclusion(self, index: int, included: bool) -> None:
+        mask = list(self._training_mask)
+        mask[index] = included
+        self._training_mask = tuple(mask)
+        self._update_edit_state()
 
     def _preview_position(self, value: str) -> None:
         if not self._captures or self._captures[self._index].task != "board":
@@ -438,7 +530,7 @@ class ImageExplorer(QDialog):
                 self._dataset.review_board_capture(
                     capture.capture_id,
                     position,
-                    capture.training_mask,
+                    capture.training_mask if exclude else self._training_mask,
                     status,
                 )
             else:
@@ -485,6 +577,7 @@ class ImageExplorer(QDialog):
         keep_property_draft: bool = False,
     ) -> None:
         fen = self._fen.text() if keep_label_draft else None
+        training_mask = self._training_mask
         properties = self._property_values() if keep_property_draft else None
         self._captures = self._dataset.captures()
         self._index = next(
@@ -494,6 +587,7 @@ class ImageExplorer(QDialog):
         self._display()
         if fen is not None:
             self._fen.setText(fen)
+            self._training_mask = training_mask
             self._preview_position(fen)
             self._update_edit_state()
         if properties is not None:
@@ -1024,6 +1118,7 @@ class WholeBoardVisionTools:
                         trusted.append(
                             occupancy >= high
                             and white <= 1.0 - colour_threshold
+                            and white < 0.5
                         )
             capture_id = self.board_dataset.save_board_capture(
                 canonical,

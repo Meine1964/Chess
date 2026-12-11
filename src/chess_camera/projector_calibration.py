@@ -17,6 +17,10 @@ class CalibrationError(RuntimeError):
     pass
 
 
+class CodedMarkerSupportError(CalibrationError):
+    """Too few decoded on-board markers or consistent marker corners."""
+
+
 class BoardOutsideProjectorError(CalibrationError):
     """The board is not entirely inside the projected image."""
 
@@ -166,10 +170,18 @@ def detect_coded_marker_correspondences(
     *,
     inverse: bool = False,
     minimum_markers: int = 4,
+    magnify: bool = False,
 ) -> tuple[FloatArray, FloatArray, IntArray]:
     if black.shape != illuminated.shape or black.ndim != 2:
         raise ValueError(
             "Coded-pattern captures must be equally sized grayscale images."
+        )
+    if magnify:
+        black = cv2.resize(
+            black, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC,
+        )
+        illuminated = cv2.resize(
+            illuminated, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC,
         )
     difference = np.maximum(
         illuminated.astype(np.int16) - black.astype(np.int16),
@@ -218,9 +230,11 @@ def detect_coded_marker_correspondences(
         expected_corners = pattern.marker_corners.get(marker_id)
         if expected_corners is None:
             continue
-        camera_points.append(
-            np.asarray(corners, dtype=np.float32).reshape(4, 2)
-        )
+        native_corners = np.asarray(corners, dtype=np.float32).reshape(4, 2)
+        if magnify:
+            # Undo OpenCV resize's half-pixel centre offset.
+            native_corners = (native_corners + 0.5) * 0.5 - 0.5
+        camera_points.append(native_corners)
         projector_points.append(expected_corners)
         marker_ids.append(marker_id)
     if len(camera_points) < minimum_markers:
@@ -680,6 +694,7 @@ def fit_coded_pattern_mapping(
     inverse_pattern: CodedPattern | None = None,
     require_quadrant_coverage: bool = True,
     allowed_marker_mask: BoolArray | None = None,
+    magnify_markers: bool = False,
 ) -> tuple[BoardDetection, MappingResult]:
     refined_detection = fit_visible_middle_lattice(
         black,
@@ -701,6 +716,7 @@ def fit_coded_pattern_mapping(
             capture_pattern,
             inverse=inverse,
             minimum_markers=0,
+            magnify=magnify_markers,
         )
         for capture, inverse, capture_pattern in captures
     ]
@@ -754,7 +770,7 @@ def fit_coded_pattern_mapping(
     inside_marker_ids = marker_ids[inside_markers]
     inside_marker_count = int(np.unique(inside_marker_ids).size)
     if inside_marker_count < 4:
-        raise CalibrationError(
+        raise CodedMarkerSupportError(
             f"Only {inside_marker_count} coded markers were visible on the "
             "rough board plane."
         )
@@ -772,7 +788,7 @@ def fit_coded_pattern_mapping(
     inliers = np.asarray(inlier_mask, dtype=bool).reshape(-1)
     inlier_ratio = float(np.mean(inliers))
     if np.count_nonzero(inliers) < 16 or inlier_ratio < 0.6:
-        raise CalibrationError(
+        raise CodedMarkerSupportError(
             f"Coded-pattern plane support is unreliable: "
             f"{np.count_nonzero(inliers)} corners, "
             f"{inlier_ratio:.0%} inliers."

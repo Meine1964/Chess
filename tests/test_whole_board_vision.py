@@ -8,9 +8,13 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QContextMenuEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QMenu,
     QMessageBox,
     QPushButton,
     QWidget,
@@ -263,13 +267,14 @@ def test_dataset_stores_one_hashed_image_and_independent_equipment(tmp_path) -> 
     assert dataset.image(capture).shape == image.shape
 
 
+@pytest.mark.parametrize("sparse_board", [False, True])
 def test_generated_capture_saves_for_training_and_capture_only_advances(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, sparse_board: bool,
 ) -> None:
     app = QApplication.instance() or QApplication([])
     parent = QWidget()
     initial = {(0, 0): "K"}
-    arranged = {(1, 2): "K"}
+    arranged = {(1, 2): "K", (2, 4): "q"} if sparse_board else {(1, 2): "K"}
     following = {(3, 4): "q"}
     generate = MagicMock(side_effect=[initial, arranged, following, initial])
     monkeypatch.setattr(
@@ -313,7 +318,10 @@ def test_generated_capture_saves_for_training_and_capture_only_advances(
     assert projector.output_mode == "training_position"
     window._alignment_monitor.set_paused.assert_called_once()
     buttons["New position"].click()
-    projector.show_training_position.assert_called_with(((1, 2, "WK"),))
+    if sparse_board:
+        projector.show_training_position.assert_called_with(((1, 2, "WK"), (2, 4, "BQ")))
+    else:
+        projector.show_training_position.assert_called_with(((1, 2, "WK"),))
     capture = buttons["Capture only"]
     capture.click()
     assert projector.output_mode == "black"
@@ -333,8 +341,11 @@ def test_generated_capture_saves_for_training_and_capture_only_advances(
     assert record.verification_status == "verified"
     [(_, occupancy, colour, mask)] = prepare_records(dataset, [record])
     assert mask.sum() == 64
-    assert occupancy.sum() == 1
+    assert occupancy.sum() == len(arranged)
     assert occupancy[0, 1, 2] == colour[0, 1, 2] == 1
+    if sparse_board:
+        assert occupancy[0, 2, 4] == 1
+        assert colour[0, 2, 4] == 0
     tools.show_explorer.assert_not_called()
     generate.assert_called_with(arranged)
     assert collector._position == following
@@ -447,6 +458,129 @@ def test_capture_property_corrections_preserve_review_and_provenance(
         ]
 
 
+def test_explorer_arrow_keys_navigate_without_interfering_with_edits(
+    tmp_path, monkeypatch,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    image = np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8)
+    for column in range(2):
+        dataset.save_board_capture(
+            image, {(0, column): "K"}, requested_position=None,
+            verification_status="verified", training_mask=[True] * 64,
+            capture_type="generated", frame_timestamp="2026-12-10T12:00:00+00:00",
+            session_id="run", board_id=1, piece_set_id=1,
+        )
+    first, second = dataset.captures()
+    explorer = ImageExplorer(dataset, parent, capture_id=first.capture_id)
+    explorer.show()
+    app.processEvents()
+    next_button = next(
+        button for button in explorer.findChildren(QPushButton) if button.text() == "Next"
+    )
+    assert explorer.focusWidget() is next_button
+    QTest.keyClick(next_button, Qt.Key.Key_Right)
+    assert second.capture_id in explorer._details.text()
+    QTest.keyClick(next_button, Qt.Key.Key_Right)
+    assert second.capture_id in explorer._details.text()
+    QTest.keyClick(next_button, Qt.Key.Key_Left)
+    assert first.capture_id in explorer._details.text()
+
+    explorer._notes.setFocus()
+    QTest.keyClicks(explorer._notes, "draft")
+    QTest.keyClick(explorer._notes, Qt.Key.Key_Left)
+    assert explorer._notes.cursorPosition() == 4
+    QTest.keyClick(explorer._notes, Qt.Key.Key_Right)
+    QTest.keyClick(explorer._notes, Qt.Key.Key_Right)
+    assert first.capture_id in explorer._details.text()
+
+    confirm = MagicMock(return_value=QMessageBox.StandardButton.Cancel)
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    next_button.setFocus()
+    QTest.keyClick(next_button, Qt.Key.Key_Right)
+    confirm.assert_called_once()
+    assert first.capture_id in explorer._details.text()
+    assert explorer._notes.text() == "draft"
+
+
+def test_explorer_square_menu_saves_piece_and_training_mask_together(
+    tmp_path, monkeypatch,
+) -> None:
+    def unexpected_warning(_parent: QWidget, title: str, message: str) -> None:
+        pytest.fail(f"{title}: {message}")
+
+    monkeypatch.setattr(QMessageBox, "warning", unexpected_warning)
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    capture_id = dataset.save_board_capture(
+        np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8),
+        {(0, 0): "K", (0, 1): "P"}, requested_position=None,
+        verification_status="verified", training_mask=[True] * 64,
+        capture_type="generated", frame_timestamp="2026-12-10T12:00:00+00:00",
+        session_id="run", board_id=1, piece_set_id=1,
+    )
+    explorer = ImageExplorer(dataset, parent, capture_id=capture_id)
+    explorer.show()
+    app.processEvents()
+    board = explorer._board
+    size = min(board.width(), board.height())
+
+    def choose(column: int, *labels: str) -> None:
+        point = QPoint(
+            (board.width() - size) // 2 + size * (2 * column + 1) // 16,
+            (board.height() - size) // 2 + size // 16,
+        )
+        QApplication.sendEvent(
+            board, QContextMenuEvent(
+                QContextMenuEvent.Reason.Mouse, point, board.mapToGlobal(point),
+            ),
+        )
+        popup = QApplication.activePopupWidget()
+        assert isinstance(popup, QMenu)
+        try:
+            menu = popup
+            for label in labels[:-1]:
+                submenu = next(
+                    action.menu() for action in menu.actions() if action.text() == label
+                )
+                assert submenu is not None
+                menu = submenu
+            next(action for action in menu.actions() if action.text() == labels[-1]).trigger()
+        finally:
+            popup.close()
+
+    choose(0, "Black", "Knight")
+    choose(1, "Empty")
+    choose(0, "Exclude this square from training")
+    assert board.pieces == {(0, 0): "n"}
+    assert "Squares excluded from training: 1." in explorer._edit_state.text()
+
+    explorer._notes.setText("Reviewed")
+    explorer._update_edit_state()
+    explorer._save_properties_button.click()
+    [original] = dataset.captures()
+    assert original.fen_piece_placement == "KP6/8/8/8/8/8/8/8"
+    assert all(original.training_mask)
+    assert original.metadata["notes"] == "Reviewed"
+
+    explorer._save.click()
+    [saved] = dataset.captures()
+    assert saved.fen_piece_placement == "n7/8/8/8/8/8/8/8"
+    assert saved.training_mask == (False,) + (True,) * 63
+    assert saved.verification_status == "verified"
+
+    choose(0, "Include this square in training")
+    assert explorer._save.isEnabled()
+    explorer._save.click()
+    assert all(dataset.captures()[0].training_mask)
+
+
 def test_explorer_preserves_board_colours_and_distinguishes_exclusion_from_deletion(
     tmp_path, monkeypatch,
 ) -> None:
@@ -528,19 +662,28 @@ def test_explorer_preserves_board_colours_and_distinguishes_exclusion_from_delet
 
 
 def test_generated_positions_change_at_least_sixteen_occupied_squares() -> None:
-    sparse = {(1, column): "p" for column in range(8)}
+    small = {(1, column): "p" for column in range(8)}
+    started_sparse = False
+    advanced_to_sparse = False
     for seed in range(64):
         generator = random.Random(seed)
         first = generated_training_position(random_source=generator)
-        second = generated_training_position(sparse, random_source=generator)
+        second = generated_training_position(small, random_source=generator)
         third = generated_training_position(second, random_source=generator)
+        after_sparse = generated_training_position(
+            {(1, 0): "p"}, random_source=generator,
+        )
 
-        assert len(set(sparse) ^ set(second)) >= 16
+        assert len(set(small) ^ set(second)) >= 16
         assert len(set(second) ^ set(third)) >= 16
+        assert len({(1, 0)} ^ set(after_sparse)) >= 16
+        started_sparse |= 1 <= len(first) <= 5
+        advanced_to_sparse |= 1 <= len(third) <= 5
         for position in (first, second, third):
-            assert 8 <= len(position) <= 24
+            assert 1 <= len(position) <= 5 or 8 <= len(position) <= 24
             for piece, maximum in STANDARD_PIECE_INVENTORY.items():
                 assert tuple(position.values()).count(piece) <= maximum
+    assert started_sparse and advanced_to_sparse
 
 
 def test_obstruction_review_updates_label_and_status(tmp_path) -> None:
@@ -569,9 +712,11 @@ def test_obstruction_review_updates_label_and_status(tmp_path) -> None:
     assert capture.verification_status == "verified"
 
 
+@pytest.mark.parametrize("colour_threshold", [0.49, 0.5, 0.8])
 def test_board_model_returns_spatial_heads_and_detector_stabilizes(
     tmp_path,
     monkeypatch,
+    colour_threshold: float,
 ) -> None:
     model_path = tmp_path / "board.onnx"
     model_bytes = b"board model"
@@ -584,7 +729,7 @@ def test_board_model_returns_spatial_heads_and_detector_stabilizes(
         "square_order": "a8-h8,...,a1-h1",
         "occupancy_threshold": 0.5,
         "occupancy_uncertainty": 0.1,
-        "colour_confidence_threshold": 0.8,
+        "colour_confidence_threshold": colour_threshold,
         "onnx_sha256": hashlib.sha256(model_bytes).hexdigest(),
     }))
 
@@ -604,6 +749,10 @@ def test_board_model_returns_spatial_heads_and_detector_stabilizes(
         "src.chess_camera.board_recognition.cv2.dnn.readNetFromONNX",
         lambda _path: Network(),
     )
+    if colour_threshold < 0.5:
+        with pytest.raises(ValueError, match="thresholds are invalid"):
+            BoardRecognitionModel(model_path)
+        return
     model = BoardRecognitionModel(model_path)
     canonical = np.zeros(
         (CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3),
@@ -727,8 +876,10 @@ def test_validation_selects_data_driven_board_and_safe_obstruction_thresholds(
     assert metrics["false_clear_rate"] == 0.0
 
 
+@pytest.mark.parametrize("colour_threshold", [0.5, 0.8])
 def test_gameplay_collection_reuses_every_tenth_accepted_frame(
     monkeypatch,
+    colour_threshold: float,
 ) -> None:
     canonical = np.zeros(
         (CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3),
@@ -739,6 +890,8 @@ def test_gameplay_collection_reuses_every_tenth_accepted_frame(
         lambda *_args: canonical,
     )
     frame, grid = checkerboard_frame_and_grid()
+    occupancy = np.full((8, 8), 0.1, np.float32)
+    occupancy[0, :2] = 0.9
     tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
     tools.window = SimpleNamespace(
         _latest_frame=frame,
@@ -750,10 +903,10 @@ def test_gameplay_collection_reuses_every_tenth_accepted_frame(
             model=SimpleNamespace(
                 occupancy_threshold=0.5,
                 occupancy_uncertainty=0.05,
-                colour_confidence_threshold=0.8,
+                colour_confidence_threshold=colour_threshold,
                 model_digest="model",
                 predict=MagicMock(return_value=SimpleNamespace(
-                    occupancy=np.full((8, 8), 0.1, np.float32),
+                    occupancy=occupancy,
                     white=np.full((8, 8), 0.5, np.float32),
                 )),
             )
@@ -770,13 +923,13 @@ def test_gameplay_collection_reuses_every_tenth_accepted_frame(
     tools.piece_set_id = 2
 
     for _index in range(10):
-        tools.capture_gameplay_position({(0, 0): "K"})
+        tools.capture_gameplay_position({(0, 0): "K", (0, 1): "k"})
 
     tools.board_dataset.save_board_capture.assert_called_once()
     call = tools.board_dataset.save_board_capture.call_args
     assert call.args[0] is canonical
     assert call.kwargs["capture_type"] == "gameplay"
     assert call.kwargs["metadata"]["move_number"] == 10
-    assert call.kwargs["training_mask"][0] is False
-    assert all(call.kwargs["training_mask"][1:])
+    assert call.kwargs["training_mask"][:2] == [colour_threshold == 0.5, False]
+    assert all(call.kwargs["training_mask"][2:])
     tools.board_dataset.save_prediction.assert_called_once()

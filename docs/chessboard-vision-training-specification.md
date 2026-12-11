@@ -324,8 +324,13 @@ capture blackout; closing collection does not resume a game or reconnect.
 
 ### 7.2 Initial generation strategy
 
-Each generated layout places 8–24 pieces sampled without exceeding the
-standard inventory. For **New position** and automatic advance after
+Generated layouts contain either 1–5 pieces (sparse) or 8–24 pieces, sampled
+without exceeding the standard inventory. The generator chooses a sparse
+layout one time in five when opening collection or when the previous layout
+allows a sparse layout to meet the 16-square difference rule. It never
+generates a completely empty board. Sparse layouts project the usual grid
+and piece labels and are saved with all 64 squares labeled.
+For **New position** and automatic advance after
 **Capture only**, at least 16 of the 64 squares must change between occupied
 and empty compared with the current layout. Same-square piece swaps do not
 count. The generator samples a fresh layout subject to this minimum rather
@@ -418,6 +423,10 @@ For board recognition it shows:
 For obstruction records it shows the complete image, label, probability,
 threshold, provenance, and revision history.
 
+The Right and Left arrow keys act as **Next** and **Previous** when not
+editing a field. They use the same end-of-list and unsaved-edit behavior
+as the buttons. Editing controls retain their normal arrow-key behavior.
+
 The Explorer shows editable board, piece set, projector illumination
 (0–100% or Unknown), and reviewer notes directly beside the capture details.
 **Save properties** updates only these fields and records revisions atomically,
@@ -429,12 +438,18 @@ original requested placement, verification, source, timestamps, session, or
 technical provenance. Verification changes only through explicit review
 actions:
 
-- The explorer opens on the saved labels. FEN changes are drafts until
-  **Save changes**; they do not change the saved training mask or eligibility.
-  The UI indicates when there are unsaved changes and warns before
-  navigation or closing would discard them. There are no individual square
-  checks, unchecked-square markers, or a bulk **Verify all** action.
-  Existing captures are not automatically promoted to training-ready.
+- The explorer opens on the saved labels. Right-click a board square to make
+  it empty, choose a specific White or Black piece, or exclude that square
+  from training without changing its label. An excluded square can be
+  included again explicitly on an eligible capture. Unknown pieces and
+  colours are not stored. Both recognition heads ignore excluded squares.
+- Board edits and training-mask edits are drafts until **Save changes**,
+  which saves them together. Editing a piece does not change its mask, and
+  editing a mask does not change the capture's verification status. Saving
+  properties does not commit either draft. Navigation and closing warn
+  before discarding drafts. There are no persistent square markers or bulk
+  **Verify all** action; captures are not automatically promoted to
+  training-ready.
 - For obstruction captures, **Save label** explicitly confirms a Clear or
   Obstructed label; Unknown remains unverified.
 - **Exclude from training** keeps the saved capture and labels but removes
@@ -446,7 +461,7 @@ actions:
   other capture or the shared equipment records.
 
 Missing or corrupt images show the exact error rather than a success-shaped
-placeholder. A visual piece editor is not part of this change.
+placeholder.
 
 ## 9. Board-recognition CNN
 
@@ -594,6 +609,11 @@ Every run records source revision, dataset identity and partitions, selected
 sample IDs, architecture, preprocessing, augmentation, loss, optimizer, seed,
 epochs, device, timing, metrics, thresholds, and artifact digest.
 
+The trainer may select a colour confidence threshold of exactly `0.5`.
+The runtime accepts thresholds in `[0.5, 1.0)`. At `0.5`, every occupied
+square receives a colour decision, with an exact tie classified as White,
+consistent with validation. Gameplay capture masks use the same tie rule.
+
 Training may use DirectML, CUDA, or another measured accelerator. Production
 artifacts are backend-neutral where practical, initially ONNX. Runtime remains
 capable of measured CPU inference. Missing acceleration fails explicitly when
@@ -737,9 +757,11 @@ validation and gameplay results.
 11. The first position is projected on entry without a button click, after
     leaving gameplay. No collection frames are interpreted as game moves.
 
-The collection controls, FEN preview, property persistence, and orientation
-check are implemented and covered by offscreen tests with synthetic images.
-Live camera and projector verification remains a hardware check.
+Offscreen tests cover sparse-position generation and capture, FEN preview,
+keyboard navigation, right-click square edits and saved training exclusions,
+property persistence, and the orientation check. A temporary ONNX artifact
+with a `0.5` colour threshold was loaded and published successfully. Live
+camera and projector verification remains a hardware check.
 
 ### 16.2 Board recognition
 

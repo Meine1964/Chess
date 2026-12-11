@@ -15,6 +15,7 @@ from .projector_calibration import (
     BoardLatticeHiddenError,
     BoardOutsideProjectorError,
     CalibrationError,
+    CodedMarkerSupportError,
     CodedPattern,
     GrayImage,
     InsufficientBoardSupportError,
@@ -494,6 +495,7 @@ class ProjectorCalibrationController(QObject):
             projector_width,
             projector_height,
             intensity=self._intensity,
+            staggered=self._adaptive_attempt % 2 == 0,
         )
         self._active = True
         self._run_token += 1
@@ -1162,18 +1164,31 @@ class ProjectorCalibrationController(QObject):
             self._fail("Coded discovery candidate is not available.")
             return
         try:
-            detection, mapping = fit_coded_pattern_mapping(
-                self._captures["black"],
-                candidate,
-                rough_detection,
-                pattern,
-                self._projector_size,
-                require_quadrant_coverage=False,
-                allowed_marker_mask=self._allowed_marker_mask(
-                    candidate.shape,
+            allowed = self._allowed_marker_mask(candidate.shape, rough_detection)
+
+            def fit(*, magnify_markers: bool = False) -> tuple[
+                BoardDetection, MappingResult
+            ]:
+                return fit_coded_pattern_mapping(
+                    self._captures["black"],
+                    candidate,
                     rough_detection,
-                ),
-            )
+                    pattern,
+                    self._projector_size,
+                    require_quadrant_coverage=False,
+                    allowed_marker_mask=allowed,
+                    magnify_markers=magnify_markers,
+                )
+
+            try:
+                detection, mapping = fit()
+            except CodedMarkerSupportError as native_error:
+                try:
+                    detection, mapping = fit(magnify_markers=True)
+                except CodedMarkerSupportError as magnified_error:
+                    raise CodedMarkerSupportError(
+                        f"{native_error} Magnified decoding: {magnified_error}"
+                    ) from magnified_error
         except (CalibrationError, ValueError, cv2.error) as error:
             self._adaptive_discovery_candidate = None
             self._captures["coded"] = candidate
