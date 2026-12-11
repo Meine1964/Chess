@@ -1141,6 +1141,50 @@ def test_explorer_square_menu_autosaves_piece_and_training_mask(
     assert confirmed.verified_squares == before.verified_squares | {2}
 
 
+@pytest.mark.parametrize("previously_accepted", [False, True])
+def test_acceptance_includes_automatically_masked_gameplay_squares(
+    tmp_path, previously_accepted: bool,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    position = {(0, 0): "K"}
+    capture_id = dataset.save_board_capture(
+        np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8),
+        position, requested_position=None, verification_status="partially_verified",
+        training_mask=[True, False] + [True] * 62, capture_type="gameplay",
+        frame_timestamp="2026-12-10T12:00:00+00:00", session_id="run",
+        board_id=1, piece_set_id=1,
+        metadata={"verified_squares": list(range(64))} if previously_accepted else None,
+    )
+    dataset.freeze_partition("board", "test", [capture_id])
+    masked = [False, False] + [True] * 62
+    dataset.review_board_capture(capture_id, position, masked, "partially_verified")
+    if previously_accepted:
+        # Reproduce a legacy acceptance that left the automatic mask unchanged.
+        with dataset._connect() as connection, connection:
+            connection.execute(
+                "UPDATE captures SET metadata=? WHERE id=?",
+                (json.dumps({"verified_squares": list(range(64))}), capture_id),
+            )
+        dataset = WholeBoardDataset(tmp_path)
+    else:
+        explorer = ImageExplorer(dataset, parent)
+        explorer._accept_image.click()
+        explorer.close()
+        app.processEvents()
+
+    [accepted] = dataset.captures("board")
+    assert accepted.verified_squares == set(range(64))
+    assert accepted.training_mask == (False,) + (True,) * 63
+    [record] = prepare_records(dataset, [accepted])
+    assert record[3][0, 0, :2].tolist() == [0.0, 1.0]
+    assert capture_id in dataset.partition_ids("board", "test")
+    assert WholeBoardDataset(tmp_path).captures("board") == [accepted]
+
+
 def test_explorer_preserves_board_colours_and_distinguishes_exclusion_from_deletion(
     tmp_path, monkeypatch,
 ) -> None:

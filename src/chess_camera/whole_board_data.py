@@ -290,6 +290,52 @@ class WholeBoardDataset:
         if row is None or row[0] != DATASET_VERSION:
             raise ValueError("Unsupported or incomplete whole-board dataset.")
         self.identity = UUID(str(row[1])).hex
+        self._restore_reviewed_gameplay_masks()
+
+    @staticmethod
+    def _accepted_gameplay_mask(
+        connection: sqlite3.Connection, capture_id: str, mask: Sequence[bool],
+    ) -> list[bool]:
+        if all(mask):
+            return list(mask)
+        excluded = set()
+        for previous, current in connection.execute(
+            "SELECT previous_value, new_value FROM capture_revisions "
+            "WHERE capture_id=? AND field='training_mask'",
+            (capture_id,),
+        ):
+            excluded.update(
+                index for index, (before, after) in enumerate(
+                    zip(json.loads(previous), json.loads(current), strict=True)
+                ) if before and not after
+            )
+        return [included or index not in excluded for index, included in enumerate(mask)]
+
+    def _restore_reviewed_gameplay_masks(self) -> None:
+        query = (
+            "SELECT id, training_mask FROM captures WHERE task='board' "
+            "AND capture_type='gameplay' AND verification='partially_verified' "
+            "AND instr(training_mask, 'false') > 0 "
+            "AND json_array_length(metadata, '$.verified_squares')=64 "
+            "AND json_extract(metadata, '$.review_pending_acceptance') IS NOT 1"
+        )
+        with self._connect() as connection, connection:
+            if connection.execute(query + " LIMIT 1").fetchone() is None:
+                return
+            connection.execute("BEGIN IMMEDIATE")
+            for capture_id, previous in connection.execute(query).fetchall():
+                mask = json.loads(previous)
+                accepted = self._accepted_gameplay_mask(connection, capture_id, mask)
+                if accepted == mask:
+                    continue
+                updated = json.dumps(accepted)
+                connection.execute(
+                    "UPDATE captures SET training_mask=? WHERE id=?", (updated, capture_id),
+                )
+                connection.execute(
+                    "INSERT INTO capture_revisions VALUES (?, ?, ?, ?, ?)",
+                    (capture_id, "training_mask", previous, updated, utc_now()),
+                )
 
     @classmethod
     def create(cls, root: Path) -> "WholeBoardDataset":
@@ -797,11 +843,11 @@ class WholeBoardDataset:
         ):
             raise ValueError("Invalid verification status.")
         fen = fen_piece_placement(position)
-        mask_json = json.dumps([bool(value) for value in training_mask])
+        mask = [bool(value) for value in training_mask]
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT task, fen, training_mask, verification, metadata "
+                "SELECT task, fen, training_mask, verification, metadata, capture_type "
                 "FROM captures WHERE id=?",
                 (capture_id,),
             ).fetchone()
@@ -812,6 +858,8 @@ class WholeBoardDataset:
             previous_verified = sorted(_verified_square_indices(metadata.get("verified_squares")))
             if accept_image:
                 verified_squares = range(64)
+                if row[5] == "gameplay" and status == "partially_verified":
+                    mask = self._accepted_gameplay_mask(connection, capture_id, mask)
             elif verified_squares is None:
                 previous_position = parse_fen_piece_placement(row[1])
                 verified_squares = {
@@ -823,6 +871,7 @@ class WholeBoardDataset:
                 metadata["verified_squares"] = verified
             else:
                 metadata.pop("verified_squares", None)
+            mask_json = json.dumps(mask)
             for field, previous, current in (
                 ("fen", row[1], fen),
                 ("training_mask", row[2], mask_json),

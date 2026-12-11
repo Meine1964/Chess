@@ -390,9 +390,13 @@ Additional blur, geometry, or obstruction checks may reject the complete
 capture but shall not invent a label.
 
 The 64-value training mask allows trusted squares to train while unresolved
-squares contribute no loss. This automatic gameplay mask is not edited in
-Image Explorer. A reviewer can correct the stored FEN or exclude the
-entire capture.
+squares contribute no loss. **Accept image** restores automatically masked
+gameplay squares after the operator confirms all 64 labels. It preserves
+explicit square exclusions and never re-enables a rejected image. Opening
+an existing dataset repairs the same mask on previously accepted gameplay
+images using recorded verification and mask revisions, without changing
+labels, partition assignments, or images. Record any repair in the mask
+revision history.
 
 ### 7.5 Error and representative capture
 
@@ -540,7 +544,8 @@ capture also attempts to save outstanding valid edits. There are no separate
 save buttons. Automatic saves do not jump to another image, even if the
 current image no longer matches the filter.
 Use **Accept image** after checking the whole board. It verifies all 64 labels
-even if nothing changed and does not change training eligibility. The button
+even if nothing changed. For gameplay images it includes automatically
+masked squares in training while retaining explicit exclusions. The button
 is amber after edits have been saved and stays amber until the image is
 accepted. The indicator persists when the Explorer is reopened.
 A later FEN edit invalidates verification on squares whose labels changed,
