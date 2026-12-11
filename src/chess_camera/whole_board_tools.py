@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import sys
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from random import randint
 from sqlite3 import Error as DatasetError
 from tempfile import TemporaryDirectory
 from time import monotonic, time_ns
@@ -13,8 +15,8 @@ from uuid import uuid4
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPoint, QProcess, QTimer, Qt
-from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut, QTextCursor
+from PySide6.QtCore import QByteArray, QPoint, QProcess, QSettings, QTimer, Qt
+from PySide6.QtGui import QImage, QKeySequence, QPixmap, QResizeEvent, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -64,6 +67,8 @@ _BOARD_DATA = _PROJECT_ROOT / "vision-data" / "board-recognition"
 _OBSTRUCTION_DATA = _PROJECT_ROOT / "vision-data" / "obstruction-detection"
 _TEST_MODELS = _PROJECT_ROOT / "models" / "board-recognition-test"
 _CANDIDATE_FILENAME = "board-recognition.onnx"
+_EXPLORER_GEOMETRY = "vision/image_explorer_geometry"
+_REVIEW_FILTERS = ("All images", "Unverified AI disagreements", "All AI disagreements")
 _REVIEW_PIECES: tuple[tuple[str, PieceCode, PieceCode], ...] = (
     ("King", "K", "k"),
     ("Queen", "Q", "q"),
@@ -127,6 +132,41 @@ def _pixmap(image: ImageArray) -> QPixmap:
     return QPixmap.fromImage(qimage)
 
 
+def _load_test_model() -> BoardRecognitionModel:
+    latest = max(
+        (path for path in _TEST_MODELS.glob("[0-9]*") if path.is_dir()),
+        default=None,
+    )
+    if latest is None:
+        raise ValueError("No test model is available. Run Train occupation AI first.")
+    return BoardRecognitionModel(latest / _CANDIDATE_FILENAME)
+
+
+class _CapturePhoto(QLabel):
+    def __init__(self) -> None:
+        super().__init__()
+        self._source = QPixmap()
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+
+    def set_photo(self, photo: QPixmap) -> None:
+        self._source = photo
+        self._scale_photo()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._scale_photo()
+
+    def _scale_photo(self) -> None:
+        if self._source.isNull() or self.contentsRect().isEmpty():
+            self.clear()
+        else:
+            self.setPixmap(self._source.scaled(
+                self.contentsRect().size(), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ))
+
+
 class ImageExplorer(QDialog):
     def __init__(
         self,
@@ -134,12 +174,16 @@ class ImageExplorer(QDialog):
         parent: "CameraWindow",
         *,
         capture_id: str | None = None,
+        settings: QSettings | None = None,
+        task: Literal["board", "obstruction"] = "board",
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Image Explorer")
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
         self.resize(1200, 700)
         self._dataset = dataset
-        self._captures = dataset.captures()
+        self._task = task
+        self._captures = dataset.captures(task)
         self._index = next(
             (
                 i for i, capture in enumerate(self._captures)
@@ -148,12 +192,30 @@ class ImageExplorer(QDialog):
             max(0, len(self._captures) - 1),
         )
         self._training_mask: tuple[bool, ...] = ()
+        self._verified_labels: dict[int, PieceCode | None] = {}
+        self._predictions: dict[str, tuple[int, ...]] = {}
+        self._review_model: BoardPredictor | None = None
+        self._scan_queue: deque[StoredCapture] = deque()
+        self._scan_timer = QTimer(self)
+        self._scan_timer.timeout.connect(self._scan_image)
+        self.finished.connect(self._scan_timer.stop)
+        self._scan_errors: list[str] = []
+        self._filter_index = 0
         self._board = ChessboardWidget()
         self._board.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._board.customContextMenuRequested.connect(self._show_square_menu)
-        self._board.setToolTip("Right-click a square to edit its piece or training inclusion.")
-        self._image = QLabel()
-        self._image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._board.setToolTip(
+            "Right-click a square to confirm or change its label, or edit training inclusion."
+        )
+        self._image = _CapturePhoto()
+        self._image.setMinimumWidth(self._board.minimumWidth())
+        self._filter = QComboBox()
+        self._filter.addItems(_REVIEW_FILTERS)
+        self._filter.currentIndexChanged.connect(self._change_filter)
+        self._scan_status = QLabel()
+        self._scan_status.setWordWrap(True)
+        self._disagreement_status = QLabel()
+        self._disagreement_status.setWordWrap(True)
         self._details = QLabel()
         self._details.setTextFormat(Qt.TextFormat.PlainText)
         self._details.setWordWrap(True)
@@ -163,25 +225,48 @@ class ImageExplorer(QDialog):
         self._fen = QLineEdit()
         self._fen.textEdited.connect(self._preview_position)
         self._fen.textEdited.connect(self._update_edit_state)
+        self._fen.editingFinished.connect(self._save_labels)
         self._board_selector = QComboBox()
         self._piece_set_selector = QComboBox()
         self._illumination = QSpinBox()
         self._illumination.setRange(-1, 100)
         self._illumination.setSpecialValueText("Unknown")
         self._illumination.setSuffix("%")
-        self._notes = QLineEdit()
+        for selector in (self._board_selector, self._piece_set_selector):
+            selector.setMinimumContentsLength(5)
+            selector.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+        entry_width = max(
+            self._board_selector.sizeHint().width(),
+            self._illumination.sizeHint().width(),
+        )
+        for field in (self._board_selector, self._piece_set_selector, self._illumination):
+            field.setFixedWidth(entry_width)
+        self._notes = QPlainTextEdit()
+        self._notes.setTabChangesFocus(True)
+        self._notes.setFixedHeight(
+            3 * self._notes.fontMetrics().lineSpacing()
+            + round(2 * self._notes.document().documentMargin())
+            + 2 * self._notes.frameWidth()
+        )
         self._equipment_error: str | None = None
+        self._label_error = ""
+        self._property_error = ""
         self._edit_state = QLabel()
+        self._edit_state.setWordWrap(True)
         self._edit_state.setWordWrap(True)
         previous = QPushButton("Previous")
         next_button = QPushButton("Next")
-        self._save = QPushButton("Save changes")
+        self._accept_image = QPushButton("Accept image")
+        self._accept_image.setToolTip("Verify every square and save any label changes.")
         self._exclude = QPushButton("Exclude from training")
         self._exclude.setToolTip("Keep this capture and its saved labels, but exclude it from training.")
         self._delete = QPushButton("Delete")
         self._delete.setToolTip("Permanently remove this capture and its image.")
-        self._save_properties_button = QPushButton("Save properties")
         close = QPushButton("Close")
+        for button in (previous, next_button, self._accept_image, self._exclude, self._delete, close):
+            button.setAutoDefault(False)
         previous.clicked.connect(lambda: self._navigate(-1))
         next_button.clicked.connect(lambda: self._navigate(1))
         self._previous_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Left), self)
@@ -191,10 +276,11 @@ class ImageExplorer(QDialog):
         app = QApplication.instance()
         if isinstance(app, QApplication):
             app.focusChanged.connect(self._update_navigation_shortcuts)
-        self._save.clicked.connect(self._save_labels)
+        self._accept_image.clicked.connect(
+            self._accept_review
+        )
         self._exclude.clicked.connect(self._exclude_capture)
         self._delete.clicked.connect(self._delete_capture)
-        self._save_properties_button.clicked.connect(self._save_properties)
         close.clicked.connect(self.reject)
         panels = QHBoxLayout()
         panels.addWidget(self._board, 1)
@@ -202,13 +288,23 @@ class ImageExplorer(QDialog):
         buttons = QHBoxLayout()
         buttons.addWidget(previous)
         buttons.addWidget(next_button)
-        buttons.addWidget(self._save)
+        if task == "board":
+            buttons.addWidget(self._accept_image)
+        else:
+            self._accept_image.hide()
         buttons.addWidget(self._exclude)
         buttons.addWidget(self._delete)
-        buttons.addWidget(self._save_properties_button)
         buttons.addStretch(1)
         buttons.addWidget(close)
         layout = QVBoxLayout(self)
+        if task == "board":
+            filters = QFormLayout()
+            filters.addRow("Show:", self._filter)
+            layout.addLayout(filters)
+            layout.addWidget(self._scan_status)
+            layout.addWidget(self._disagreement_status)
+        else:
+            self._board.hide()
         layout.addLayout(panels, 1)
         position_form = QFormLayout()
         self._label_caption = QLabel("Position (FEN):")
@@ -218,12 +314,16 @@ class ImageExplorer(QDialog):
         equipment = QFormLayout()
         equipment.addRow("Board:", self._board_selector)
         equipment.addRow("Piece set:", self._piece_set_selector)
-        properties = QFormLayout()
-        properties.addRow("Projector illumination:", self._illumination)
-        properties.addRow("Reviewer notes:", self._notes)
+        equipment.addRow("Projector illumination:", self._illumination)
+        notes = QVBoxLayout()
+        notes_label = QLabel("Reviewer notes:")
+        notes_label.setBuddy(self._notes)
+        notes.addWidget(notes_label)
+        notes.addWidget(self._notes)
+        notes.addStretch()
         property_row = QHBoxLayout()
-        property_row.addLayout(equipment, 1)
-        property_row.addLayout(properties, 1)
+        property_row.addLayout(equipment)
+        property_row.addLayout(notes, 1)
         layout.addLayout(property_row)
         layout.addWidget(self._edit_state)
         layout.addWidget(self._details)
@@ -231,21 +331,165 @@ class ImageExplorer(QDialog):
         self._load_equipment()
         self._board_selector.currentIndexChanged.connect(self._update_edit_state)
         self._piece_set_selector.currentIndexChanged.connect(self._update_edit_state)
+        self._board_selector.activated.connect(self._save_properties)
+        self._piece_set_selector.activated.connect(self._save_properties)
         self._illumination.valueChanged.connect(self._update_edit_state)
+        self._illumination.editingFinished.connect(self._save_properties)
         self._notes.textChanged.connect(self._update_edit_state)
         self._display()
         next_button.setFocus()
+        if settings is not None:
+            geometry = settings.value(_EXPLORER_GEOMETRY)
+            if isinstance(geometry, QByteArray):
+                self.restoreGeometry(geometry)
+
+            def save_geometry() -> None:
+                settings.setValue(_EXPLORER_GEOMETRY, self.saveGeometry())
+                settings.sync()
+
+            self.finished.connect(save_geometry)
 
     def _navigate(self, offset: int) -> None:
         index = self._index + offset
-        if 0 <= index < len(self._captures) and self._confirm_discard_changes():
-            self._index = index
+        if not self._captures:
+            return
+        current = self._captures[self._index]
+        if not 0 <= index < len(self._captures) and (
+            not self._filter_index
+            or self._disagreements(
+                current, parse_fen_piece_placement(current.fen_piece_placement or ""),
+                current.verified_squares,
+            )
+        ):
+            return
+        target = self._captures[index] if 0 <= index < len(self._captures) else current
+        if self._confirm_discard_changes():
+            self._reload_captures(target.capture_id)
             self._display()
 
+    def _change_filter(self, index: int) -> None:
+        if not self._confirm_discard_changes():
+            self._set_filter_choice(self._filter_index)
+            return
+        if index and self._review_model is None:
+            try:
+                self._review_model = _load_test_model()
+            except (OSError, ValueError) as error:
+                self._scan_status.setText(str(error))
+                self._set_filter_choice(self._filter_index)
+                return
+        self._scan_timer.stop()
+        self._filter_index = index
+        current = self._captures[self._index].capture_id if self._captures else None
+        self._reload_captures(current)
+        self._display()
+        self._scan_status.clear()
+        self._scan_status.setToolTip("")
+        if index:
+            self._scan_queue = deque(
+                capture for capture in self._dataset.captures("board")
+                if capture.capture_id not in self._predictions
+            )
+            self._scan_errors.clear()
+            if self._scan_queue:
+                self._scan_status.setText(f"Checking {len(self._scan_queue)} images...")
+                self._scan_timer.start(0)
+
+    def _set_filter_choice(self, index: int) -> None:
+        blocked = self._filter.blockSignals(True)
+        self._filter.setCurrentIndex(index)
+        self._filter.blockSignals(blocked)
+
+    def _scan_image(self) -> None:
+        model = self._review_model
+        assert model is not None
+        capture = self._scan_queue.popleft()
+        try:
+            scores = model.predict(self._dataset.image(capture))
+            if not (np.isfinite(scores.occupancy).all() and np.isfinite(scores.white).all()):
+                raise ValueError("The test model returned non-finite predictions.")
+            labels = np.where(
+                scores.occupancy >= model.occupancy_threshold,
+                np.where(scores.white >= 0.5, 1, 2),
+                0,
+            )
+            self._predictions[capture.capture_id] = tuple(labels.ravel().tolist())
+        except (ValueError, OSError, cv2.error) as error:
+            self._scan_errors.append(f"{capture.image_path}: {error}")
+        if self._scan_queue:
+            self._scan_status.setText(f"Checking images: {len(self._scan_queue)} remaining...")
+            return
+        self._scan_timer.stop()
+        self._scan_status.setText(
+            f"{len(self._scan_errors)} images could not be checked. {self._scan_errors[0]}"
+            if self._scan_errors else "AI check complete."
+        )
+        self._scan_status.setToolTip("\n".join(self._scan_errors))
+        current = self._captures[self._index].capture_id if self._captures else None
+        if self._has_label_draft() or self._has_property_draft():
+            return
+        self._reload_captures(current, pin_pending=True)
+        self._display()
+
+    @staticmethod
+    def _matching_verifications(
+        position: Position, labels: dict[int, PieceCode | None],
+    ) -> frozenset[int]:
+        return frozenset(
+            index for index, label in labels.items() if position.get(divmod(index, 8)) == label
+        )
+
+    def _disagreements(
+        self, capture: StoredCapture, position: Position, verified: frozenset[int],
+    ) -> tuple[Square, ...]:
+        if not self._filter_index:
+            return ()
+        mismatches = []
+        for index, predicted in enumerate(self._predictions.get(capture.capture_id, ())):
+            if self._filter_index == 1 and index in verified:
+                continue
+            square = divmod(index, 8)
+            piece = position.get(square)
+            stored = 0 if piece is None else 1 if piece.isupper() else 2
+            if stored != predicted:
+                mismatches.append(square)
+        return tuple(mismatches)
+
+    def _reload_captures(self, capture_id: str | None, *, pin_pending: bool = False) -> None:
+        captures = self._dataset.captures(self._task)
+        if self._filter_index:
+            captures = [
+                capture for capture in captures
+                if (
+                    pin_pending and capture.capture_id == capture_id
+                    and capture.metadata.get("review_pending_acceptance") is True
+                ) or self._disagreements(
+                    capture, parse_fen_piece_placement(capture.fen_piece_placement or ""),
+                    capture.verified_squares,
+                )
+            ]
+        self._captures = captures
+        self._index = next(
+            (i for i, capture in enumerate(captures) if capture.capture_id == capture_id),
+            min(self._index, max(0, len(captures) - 1)),
+        )
+
+    def _show_disagreements(self, position: Position) -> None:
+        squares = self._disagreements(
+            self._captures[self._index], position,
+            self._matching_verifications(position, self._verified_labels),
+        )
+        self._board.set_reconciliation_squares(squares)
+        self._disagreement_status.setText(
+            "AI disagrees on: " + ", ".join(map(square_name, squares)) if squares else ""
+        )
+
     def _update_navigation_shortcuts(
-        self, _previous: QWidget | None, focused: QWidget | None,
+        self, previous: QWidget | None, focused: QWidget | None,
     ) -> None:
-        enabled = not isinstance(focused, (QLineEdit, QComboBox, QSpinBox))
+        if previous is self._notes and self._notes.isEnabled():
+            self._save_properties()
+        enabled = not isinstance(focused, (QLineEdit, QComboBox, QSpinBox, QPlainTextEdit))
         self._previous_shortcut.setEnabled(enabled)
         self._next_shortcut.setEnabled(enabled)
 
@@ -258,9 +502,23 @@ class ImageExplorer(QDialog):
             return False
         capture = self._captures[self._index]
         saved = capture.fen_piece_placement or capture.obstruction_label
-        return self._fen.text() != saved or self._training_mask != capture.training_mask
+        return (
+            self._fen.text() != saved
+            or self._training_mask != capture.training_mask
+            or (
+                capture.fen_piece_placement is not None
+                and self._matching_verifications(
+                    parse_fen_piece_placement(capture.fen_piece_placement),
+                    self._verified_labels,
+                ) != capture.verified_squares
+            )
+        )
 
     def _confirm_discard_changes(self) -> bool:
+        if self._has_label_draft():
+            self._save_labels()
+        if self._has_property_draft():
+            self._save_properties()
         return not (self._has_label_draft() or self._has_property_draft()) or QMessageBox.question(
             self, "Discard unsaved changes?",
             "The saved capture will not change. Discard these edits?",
@@ -270,21 +528,21 @@ class ImageExplorer(QDialog):
 
     def _update_edit_state(self) -> None:
         if not self._captures:
-            self._save.setEnabled(False)
-            self._save_properties_button.setEnabled(False)
+            self._accept_image.setEnabled(False)
+            self._accept_image.setStyleSheet("")
             self._edit_state.clear()
             return
         capture = self._captures[self._index]
         draft = self._has_label_draft()
         property_draft = self._has_property_draft()
         board = capture.task == "board"
-        self._save.setText("Save changes" if board else "Save label")
-        self._save.setEnabled(draft or (
-            not board
-            and capture.verification_status == "unverified"
-            and capture.obstruction_label != "unknown"
-        ))
-        self._save_properties_button.setEnabled(property_draft)
+        pending = capture.metadata.get("review_pending_acceptance") is True
+        accepted = len(capture.verified_squares) == 64 and not pending
+        self._accept_image.setEnabled(board and (draft or property_draft or not accepted))
+        self._accept_image.setStyleSheet(
+            "QPushButton:enabled { background-color: #ffbf47; color: #201600; }"
+            if pending else ""
+        )
         status = (
             "Unsaved label changes." if draft else (
                 "Showing the saved position."
@@ -293,6 +551,12 @@ class ImageExplorer(QDialog):
         )
         if property_draft:
             status += " Unsaved capture properties."
+        if pending:
+            status += " Changes saved; image awaiting acceptance."
+        if self._label_error:
+            status += f" Label not saved: {self._label_error}"
+        if self._property_error:
+            status += f" Properties not saved: {self._property_error}"
         if board and capture.verification_status in ("verified", "partially_verified"):
             excluded_count = self._training_mask.count(False)
             if excluded_count:
@@ -302,7 +566,12 @@ class ImageExplorer(QDialog):
         self._edit_state.setText(status)
 
     def _display(self) -> None:
+        self._label_error = ""
+        self._property_error = ""
         self._training_mask = ()
+        self._verified_labels = {}
+        self._board.set_reconciliation_squares(())
+        self._disagreement_status.clear()
         self._delete.setEnabled(bool(self._captures))
         self._fen.setEnabled(bool(self._captures))
         properties_enabled = bool(self._captures) and self._equipment_error is None
@@ -311,10 +580,12 @@ class ImageExplorer(QDialog):
         if not self._captures:
             self._exclude.setText("Exclude from training")
             self._exclude.setEnabled(False)
-            self._details.setText("No whole-board captures.")
+            self._details.setText(
+                "No images match the filter." if self._filter_index else "No whole-board captures."
+            )
             self._board.set_pieces({})
             self._fen.clear()
-            self._image.clear()
+            self._image.set_photo(QPixmap())
             self._set_property_values(None, None, -1, "")
             self._update_edit_state()
             return
@@ -335,6 +606,10 @@ class ImageExplorer(QDialog):
             else parse_fen_piece_placement(capture.fen_piece_placement)
         )
         self._board.set_pieces(position)
+        self._verified_labels = {
+            index: position.get(divmod(index, 8)) for index in capture.verified_squares
+        }
+        self._show_disagreements(position)
         self._fen.setText(
             capture.fen_piece_placement
             or capture.obstruction_label
@@ -346,15 +621,10 @@ class ImageExplorer(QDialog):
         try:
             image = self._dataset.image(capture)
         except ValueError as error:
-            self._image.clear()
+            self._image.set_photo(QPixmap())
             image_status = str(error)
         else:
-            self._image.setPixmap(_pixmap(image).scaled(
-                560,
-                560,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            ))
+            self._image.set_photo(_pixmap(image))
             image_status = capture.image_path
         details = [
             f"Source: {_CAPTURE_SOURCES[capture.capture_type]}",
@@ -381,6 +651,10 @@ class ImageExplorer(QDialog):
             return
         menu = QMenu(self)
         menu.addSection(square_name(square))
+        menu.addAction("Verify current label").triggered.connect(
+            lambda: self._verify_square_label(square)
+        )
+        menu.addSeparator()
         menu.addAction("Empty").triggered.connect(
             lambda: self._set_square_piece(square, None)
         )
@@ -417,14 +691,25 @@ class ImageExplorer(QDialog):
             QMessageBox.warning(self, "Square not changed", str(error))
             return
         self._fen.setText(fen)
+        self._verified_labels[square[0] * 8 + square[1]] = piece
         self._preview_position(fen)
-        self._update_edit_state()
+        self._save_labels()
+
+    def _verify_square_label(self, square: Square) -> None:
+        try:
+            position = parse_fen_piece_placement(self._fen.text().strip())
+        except ValueError as error:
+            QMessageBox.warning(self, "Square not verified", str(error))
+            return
+        self._verified_labels[square[0] * 8 + square[1]] = position.get(square)
+        self._show_disagreements(position)
+        self._save_labels()
 
     def _set_square_inclusion(self, index: int, included: bool) -> None:
         mask = list(self._training_mask)
         mask[index] = included
         self._training_mask = tuple(mask)
-        self._update_edit_state()
+        self._save_labels()
 
     def _preview_position(self, value: str) -> None:
         if not self._captures or self._captures[self._index].task != "board":
@@ -436,6 +721,7 @@ class ImageExplorer(QDialog):
             return
         self._fen.setToolTip("")
         self._board.set_pieces(position)
+        self._show_disagreements(position)
 
     def _load_equipment(self) -> None:
         try:
@@ -464,7 +750,7 @@ class ImageExplorer(QDialog):
         return (
             board if isinstance(board, int) else None,
             piece_set if isinstance(piece_set, int) else None,
-            self._illumination.value(), self._notes.text(),
+            self._illumination.value(), self._notes.toPlainText(),
         )
 
     def _set_property_values(
@@ -477,7 +763,7 @@ class ImageExplorer(QDialog):
             -1 if piece_set is None else self._piece_set_selector.findData(piece_set)
         )
         self._illumination.setValue(level)
-        self._notes.setText(notes)
+        self._notes.setPlainText(notes)
 
     def _has_property_draft(self) -> bool:
         return (
@@ -489,6 +775,8 @@ class ImageExplorer(QDialog):
 
     def _save_properties(self) -> None:
         if not self._has_property_draft():
+            self._property_error = ""
+            self._update_edit_state()
             return
         capture = self._captures[self._index]
         board, piece_set, level, notes = self._property_values()
@@ -502,19 +790,37 @@ class ImageExplorer(QDialog):
                 illumination=None if level == -1 else level,
                 notes=notes,
             )
+            saved = self._reload_current_capture(capture)
         except (DatasetError, ValueError) as error:
-            QMessageBox.warning(self, "Capture properties not saved", str(error))
+            self._property_error = str(error)
+            self._update_edit_state()
             return
-        self._refresh_capture(capture, keep_label_draft=True)
+        self._property_error = ""
+        self._set_property_values(*self._saved_property_values(saved))
+        self._update_edit_state()
 
     def _save_labels(self) -> None:
-        self._save_review(exclude=False)
+        if self._has_label_draft() or (
+            self._task == "obstruction" and self._captures
+            and self._captures[self._index].verification_status == "unverified"
+            and self._fen.text().strip() in ("clear", "obstructed")
+        ):
+            self._save_review(exclude=False)
+        else:
+            self._label_error = ""
+            self._update_edit_state()
+
+    def _accept_review(self) -> None:
+        if self._has_property_draft():
+            self._save_properties()
+        if not self._has_property_draft():
+            self._save_review(exclude=False, accept_image=True)
 
     def _exclude_capture(self) -> None:
         if self._confirm_discard_changes():
             self._save_review(exclude=True)
 
-    def _save_review(self, *, exclude: bool) -> None:
+    def _save_review(self, *, exclude: bool, accept_image: bool = False) -> None:
         if not self._captures:
             return
         try:
@@ -527,11 +833,17 @@ class ImageExplorer(QDialog):
             if capture.task == "board":
                 position = parse_fen_piece_placement(value)
                 status = "rejected" if exclude else capture.verification_status
+                verified = (
+                    None if exclude else
+                    self._matching_verifications(position, self._verified_labels)
+                )
                 self._dataset.review_board_capture(
                     capture.capture_id,
                     position,
                     capture.training_mask if exclude else self._training_mask,
                     status,
+                    verified_squares=verified,
+                    accept_image=accept_image,
                 )
             else:
                 if value not in ("clear", "obstructed", "unknown"):
@@ -549,10 +861,28 @@ class ImageExplorer(QDialog):
                     label,
                     status,
                 )
+            if accept_image or exclude:
+                self._reload_captures(capture.capture_id)
+                saved = None
+            else:
+                saved = self._reload_current_capture(capture)
         except (DatasetError, ValueError) as error:
-            QMessageBox.warning(self, "Review not saved", str(error))
+            self._label_error = str(error)
+            self._update_edit_state()
             return
-        self._refresh_capture(capture, keep_property_draft=not exclude)
+        self._label_error = ""
+        if saved is None:
+            self._display()
+        else:
+            label = saved.fen_piece_placement or saved.obstruction_label or ""
+            self._fen.setText(label)
+            if saved.fen_piece_placement is not None:
+                position = parse_fen_piece_placement(label)
+                self._verified_labels = {
+                    index: position.get(divmod(index, 8)) for index in saved.verified_squares
+                }
+                self._preview_position(label)
+            self._update_edit_state()
 
     def _delete_capture(self) -> None:
         if not self._captures or QMessageBox.question(
@@ -567,32 +897,16 @@ class ImageExplorer(QDialog):
             self._dataset.delete_capture(capture.capture_id)
         except (DatasetError, OSError, ValueError) as error:
             QMessageBox.warning(self, "Capture deletion problem", str(error))
-        self._captures = self._dataset.captures()
-        self._index = min(self._index, max(0, len(self._captures) - 1))
+        self._reload_captures(capture.capture_id)
         self._display()
 
-    def _refresh_capture(
-        self, capture: StoredCapture, *,
-        keep_label_draft: bool = False,
-        keep_property_draft: bool = False,
-    ) -> None:
-        fen = self._fen.text() if keep_label_draft else None
-        training_mask = self._training_mask
-        properties = self._property_values() if keep_property_draft else None
-        self._captures = self._dataset.captures()
-        self._index = next(
-            i for i, item in enumerate(self._captures)
-            if item.capture_id == capture.capture_id
-        )
-        self._display()
-        if fen is not None:
-            self._fen.setText(fen)
-            self._training_mask = training_mask
-            self._preview_position(fen)
-            self._update_edit_state()
-        if properties is not None:
-            self._set_property_values(*properties)
-            self._update_edit_state()
+    def _reload_current_capture(self, capture: StoredCapture) -> StoredCapture:
+        matches = self._dataset.captures(capture_id=capture.capture_id)
+        if not matches:
+            raise ValueError("The capture is no longer in the dataset.")
+        saved = matches[0]
+        self._captures[self._index] = saved
+        return saved
 
 
 class GeneratedPositionCollector(QDialog):
@@ -614,6 +928,7 @@ class GeneratedPositionCollector(QDialog):
         self.finished.connect(self._capture_timer.stop)
         self.finished.connect(self._clear_projection)
         self._frame_before_blackout: ImageArray | None = None
+        self._capture_illumination: int | None = None
         self._open_review = False
         self._using_saved_grid = False
         new_position = QPushButton("New position")
@@ -685,6 +1000,7 @@ class GeneratedPositionCollector(QDialog):
 
     def _clear_projection(self) -> None:
         window = self._tools.window
+        self._restore_capture_illumination()
         if window._projector_window.output_mode == "training_position":
             window._black_projector()
         else:
@@ -701,24 +1017,52 @@ class GeneratedPositionCollector(QDialog):
             return
         self._frame_before_blackout = window._latest_frame
         window._black_projector()
-        if window._projector_window.output_mode != "black":
+        if (
+            window._projector_window.output_mode != "black"
+            or not window._projector_window.isVisible()
+        ):
             self._status.setText("Capture unavailable: could not clear the projector.")
             return
         window._alignment_monitor.set_paused("generated-position capture blackout")
+        self._capture_illumination = randint(10, 60)
+        window._projector_window.set_board_illumination_percent(self._capture_illumination)
+        if (
+            window._projector_window.effective_board_illumination_percent
+            != self._capture_illumination
+        ):
+            self._restore_capture_illumination()
+            self._status.setText("Capture unavailable: calibrated board illumination is off.")
+            return
         self._open_review = open_review
         for button in self._position_buttons:
             button.setEnabled(False)
-        self._status.setText("Waiting for projector blackout to settle...")
+        self._status.setText(f"Waiting for {self._capture_illumination}% illumination to settle...")
         self._capture_timer.start(1000)
+
+    def _restore_capture_illumination(self) -> None:
+        if self._capture_illumination is not None:
+            window = self._tools.window
+            window._projector_window.set_board_illumination_percent(
+                window._board_illumination_percent
+            )
+            self._capture_illumination = None
 
     def _capture(self) -> None:
         for button in self._position_buttons:
             button.setEnabled(True)
         window = self._tools.window
-        if window._projector_window.output_mode != "black":
-            self._status.setText("Capture unavailable: projector blackout was interrupted.")
-            return
+        illumination = self._capture_illumination
         frame = window._latest_frame
+        applied = window._projector_window.effective_board_illumination_percent
+        self._restore_capture_illumination()
+        if (
+            illumination is None
+            or illumination != applied
+            or window._projector_window.output_mode != "black"
+            or not window._projector_window.isVisible()
+        ):
+            self._status.setText("Capture unavailable: capture illumination was interrupted.")
+            return
         calibration = window._calibration_result
         if (
             frame is None
@@ -747,9 +1091,7 @@ class GeneratedPositionCollector(QDialog):
                 board_id=self._tools.board_id,
                 piece_set_id=self._tools.piece_set_id,
                 metadata={
-                    "illumination_level": (
-                        self._tools.window._board_illumination_percent
-                    ),
+                    "illumination_level": illumination,
                     "label_provenance": "displayed-generated-position",
                 },
             )
@@ -868,12 +1210,113 @@ class OccupationTest(QDialog):
             self._status.setText(f"Test stopped: {error}")
 
 
+class _OccupationTraining(QDialog):
+    def __init__(self, parent: QWidget, dataset_root: Path) -> None:
+        super().__init__(parent)
+        _TEST_MODELS.mkdir(parents=True, exist_ok=True)
+        self._staging = TemporaryDirectory(prefix=".training-", dir=_TEST_MODELS)
+        self._dataset_root = dataset_root
+        self._running = False
+        self._cancelled = False
+        self.setWindowTitle("Train occupation AI")
+        self.resize(640, 400)
+        self._status = QLabel("Training a separate DirectML test candidate...")
+        self._log = QPlainTextEdit()
+        self._log.setReadOnly(True)
+        self._log.setMaximumBlockCount(500)
+        self._button = QPushButton("Cancel training")
+        self._button.clicked.connect(self._cancel_or_close)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._status)
+        layout.addWidget(self._log)
+        layout.addWidget(self._button)
+        self._process = QProcess(self)
+        self._process.setWorkingDirectory(str(_PROJECT_ROOT))
+        self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._process.readyReadStandardOutput.connect(self._append_output)
+        self._process.finished.connect(self._process_finished)
+        self._process.errorOccurred.connect(self._process_error)
+
+    def start(self) -> None:
+        self._running = True
+        self._process.start(sys.executable, [
+            "-u", "-m", "scripts.train_board_recognition",
+            "--dataset", str(self._dataset_root),
+            "--output", str(Path(self._staging.name) / _CANDIDATE_FILENAME),
+            "--device", "directml",
+        ])
+
+    def reject(self) -> None:
+        if self._running:
+            self.hide()
+        else:
+            super().reject()
+
+    def _cancel_or_close(self) -> None:
+        if self._running:
+            self._cancelled = True
+            self._button.setEnabled(False)
+            self._status.setText("Cancelling training...")
+            self._process.kill()
+        else:
+            self.reject()
+
+    def shutdown(self) -> None:
+        self._cancelled = True
+        if self._process.state() != QProcess.ProcessState.NotRunning:
+            self._process.kill()
+            if not self._process.waitForFinished():
+                raise OSError(f"Could not stop training: {self._process.errorString()}")
+        self.reject()
+
+    def _append_output(self) -> None:
+        output = bytes(self._process.readAllStandardOutput().data()).decode("utf-8", "replace")
+        self._log.moveCursor(QTextCursor.MoveOperation.End)
+        self._log.insertPlainText(output)
+        self._log.ensureCursorVisible()
+
+    def _process_finished(self, code: int, exit_status: QProcess.ExitStatus) -> None:
+        self._append_output()
+        if self._cancelled:
+            message = "Training cancelled. Previous test model unchanged."
+        elif code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
+            message = f"Training failed (exit code {code}); see output below."
+        else:
+            try:
+                _publish_occupation_candidate(
+                    Path(self._staging.name), _TEST_MODELS / f"{time_ns()}-{uuid4().hex}",
+                )
+            except (OSError, ValueError, cv2.error) as error:
+                message = f"Candidate was not saved: {error}"
+            else:
+                message = "Test model saved. Gameplay model unchanged."
+        self._finish(message)
+
+    def _process_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.FailedToStart:
+            self._finish(
+                "Training cancelled. Previous test model unchanged."
+                if self._cancelled else f"Could not start training: {self._process.errorString()}"
+            )
+
+    def _finish(self, message: str) -> None:
+        self._running = False
+        try:
+            self._staging.cleanup()
+        except OSError as error:
+            message += f" Could not clean up training files: {error}"
+        self._status.setText(message)
+        self._button.setText("Close")
+        self._button.setEnabled(True)
+
+
 @dataclass
 class WholeBoardVisionTools:
     window: "CameraWindow"
 
     def __post_init__(self) -> None:
         self._diagnostic_dialog: QDialog | None = None
+        self._training_dialog: _OccupationTraining | None = None
         self.board_dataset = WholeBoardDataset.create(_BOARD_DATA)
         self.obstruction_dataset = WholeBoardDataset.create(_OBSTRUCTION_DATA)
         self.board_id = max(
@@ -912,89 +1355,37 @@ class WholeBoardVisionTools:
     def show_explorer(self, *, capture_id: str | None = None) -> None:
         ImageExplorer(
             self.board_dataset, self.window, capture_id=capture_id,
+            settings=self.window._settings,
         ).exec()
 
     def show_obstruction_explorer(self) -> None:
-        ImageExplorer(self.obstruction_dataset, self.window).exec()
+        ImageExplorer(
+            self.obstruction_dataset, self.window, settings=self.window._settings,
+            task="obstruction",
+        ).exec()
 
     def collect_generated_positions(self) -> None:
         GeneratedPositionCollector(self, self.window).exec()
 
     def train_occupation(self) -> None:
-        try:
-            _TEST_MODELS.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(prefix=".training-", dir=_TEST_MODELS) as staging:
-                self._run_occupation_trainer(Path(staging))
-        except OSError as error:
-            QMessageBox.warning(self.window, "Train occupation AI", str(error))
-
-    def _run_occupation_trainer(self, staging: Path) -> None:
-        dialog = QDialog(self.window)
-        dialog.setWindowTitle("Train occupation AI")
-        dialog.resize(640, 400)
-        status = QLabel("Training a separate DirectML test candidate...")
-        log = QPlainTextEdit()
-        log.setReadOnly(True)
-        log.setMaximumBlockCount(500)
-        close = QPushButton("Cancel training")
-        close.clicked.connect(dialog.reject)
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(status)
-        layout.addWidget(log)
-        layout.addWidget(close)
-        process = QProcess(dialog)
-        process.setWorkingDirectory(str(_PROJECT_ROOT))
-        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        cancelled = False
-
-        def append_output() -> None:
-            output = bytes(process.readAllStandardOutput().data()).decode("utf-8", "replace")
-            log.moveCursor(QTextCursor.MoveOperation.End)
-            log.insertPlainText(output)
-            log.ensureCursorVisible()
-
-        def finished(code: int, exit_status: QProcess.ExitStatus) -> None:
-            if cancelled:
-                return
-            append_output()
-            close.setText("Close")
-            if code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
-                status.setText(f"Training failed (exit code {code}); see output below.")
-                return
+        dialog = self._training_dialog
+        if dialog is None:
             try:
-                _publish_occupation_candidate(
-                    staging, _TEST_MODELS / f"{time_ns()}-{uuid4().hex}",
-                )
-            except (OSError, ValueError, cv2.error) as error:
-                status.setText(f"Candidate was not saved: {error}")
+                dialog = _OccupationTraining(self.window, self.board_dataset.root)
+            except OSError as error:
+                QMessageBox.warning(self.window, "Train occupation AI", str(error))
                 return
-            status.setText("Test model saved. Gameplay model unchanged.")
+            self._training_dialog = dialog
 
-        def failed_to_start(error: QProcess.ProcessError) -> None:
-            if error == QProcess.ProcessError.FailedToStart:
-                status.setText(f"Could not start training: {process.errorString()}")
-                close.setText("Close")
+            def release_dialog() -> None:
+                self._training_dialog = None
+                dialog.deleteLater()
 
-        process.readyReadStandardOutput.connect(append_output)
-        process.finished.connect(finished)
-        process.errorOccurred.connect(failed_to_start)
-        self._diagnostic_dialog = dialog
-        try:
-            process.start(sys.executable, [
-                "-u", "-m", "scripts.train_board_recognition",
-                "--dataset", str(self.board_dataset.root),
-                "--output", str(staging / _CANDIDATE_FILENAME),
-                "--device", "directml",
-            ])
-            dialog.exec()
-        finally:
-            cancelled = True
-            self._diagnostic_dialog = None
-            dialog.deleteLater()
-            if process.state() != QProcess.ProcessState.NotRunning:
-                process.kill()
-                if not process.waitForFinished():
-                    raise OSError(f"Could not stop training: {process.errorString()}")
+            dialog.finished.connect(release_dialog)
+            dialog.start()
+        dialog.showNormal()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def test_occupation(self) -> None:
         title = "Test occupation AI"
@@ -1003,13 +1394,7 @@ class WholeBoardVisionTools:
             QMessageBox.warning(window, title, "A live camera and active calibration are required.")
             return
         try:
-            latest = max(
-                (path for path in _TEST_MODELS.glob("[0-9]*") if path.is_dir()),
-                default=None,
-            )
-            if latest is None:
-                raise ValueError("No test model is available. Run Train occupation AI first.")
-            model = BoardRecognitionModel(latest / _CANDIDATE_FILENAME)
+            model = _load_test_model()
         except (OSError, ValueError) as error:
             QMessageBox.warning(window, title, str(error))
             return
@@ -1186,6 +1571,11 @@ class WholeBoardVisionTools:
     def close(self) -> None:
         if self._diagnostic_dialog is not None:
             self._diagnostic_dialog.reject()
+        if self._training_dialog is not None:
+            try:
+                self._training_dialog.shutdown()
+            except OSError as error:
+                QMessageBox.warning(self.window, "Train occupation AI", str(error))
 
 
 def install_vision_tools(

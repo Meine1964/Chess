@@ -8,9 +8,9 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QContextMenuEvent
-from PySide6.QtTest import QTest
+from PySide6.QtCore import QPoint, QProcess, QSettings, Qt
+from PySide6.QtGui import QContextMenuEvent, QTextCursor
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -135,6 +135,51 @@ def test_occupation_test_uses_post_settle_frames_and_projects_mapped_squares() -
     finally:
         dialog.clear()
         projector.close()
+
+
+def test_training_window_is_nonmodal_and_can_reopen_or_cancel(tmp_path, monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "train_board_recognition.py").write_text(
+        "import time\ntime.sleep(30)\n", encoding="utf-8",
+    )
+    models = tmp_path / "models"
+    monkeypatch.setattr(whole_board_tools, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(whole_board_tools, "_TEST_MODELS", models)
+    parent = QWidget()
+    parent.show()
+    tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
+    tools.window = parent
+    tools.board_dataset = SimpleNamespace(root=tmp_path)
+    tools._training_dialog = None
+    tools._diagnostic_dialog = None
+    tools.train_occupation()
+    dialog = tools._training_dialog
+    assert dialog is not None
+    try:
+        assert dialog._process.waitForStarted(5000)
+        assert not dialog.isModal()
+        assert app.activeModalWidget() is None
+        pid = dialog._process.processId()
+        dialog.close()
+        assert not dialog.isVisible()
+        assert dialog._process.state() == QProcess.ProcessState.Running
+        tools.train_occupation()
+        assert tools._training_dialog is dialog
+        assert dialog.isVisible()
+        assert dialog._process.processId() == pid
+
+        finished = QSignalSpy(dialog._process.finished)
+        dialog._button.click()
+        assert finished.count() or finished.wait(5000)
+        assert "Training cancelled" in dialog._status.text()
+        assert not list(models.iterdir())
+        dialog._button.click()
+        assert tools._training_dialog is None
+    finally:
+        tools.close()
+        parent.close()
 
 
 def test_occupation_candidate_is_published_only_after_inference(tmp_path, monkeypatch) -> None:
@@ -280,12 +325,20 @@ def test_generated_capture_saves_for_training_and_capture_only_advances(
     monkeypatch.setattr(
         "src.chess_camera.whole_board_tools.generated_training_position", generate,
     )
+    random_illumination = MagicMock(side_effect=[10, 60, 35, 40])
+    monkeypatch.setattr(whole_board_tools, "randint", random_illumination)
     dataset = WholeBoardDataset.create(tmp_path)
     dataset.register_board(1)
     dataset.register_piece_set(2, STANDARD_EQUIPMENT_INVENTORY)
     frame, grid = checkerboard_frame_and_grid()
     projector = SimpleNamespace(
         output_mode="black", set_projector_grid=MagicMock(), clear_projector_grid=MagicMock(),
+        isVisible=lambda: True,
+    )
+    projector.set_board_illumination_percent = MagicMock(
+        side_effect=lambda percent: setattr(
+            projector, "effective_board_illumination_percent", percent,
+        )
     )
     projector.show_training_position = MagicMock(
         side_effect=lambda _pieces: setattr(projector, "output_mode", "training_position")
@@ -325,9 +378,11 @@ def test_generated_capture_saves_for_training_and_capture_only_advances(
     capture = buttons["Capture only"]
     capture.click()
     assert projector.output_mode == "black"
+    projector.set_board_illumination_percent.assert_called_with(10)
     collector._capture_timer.stop()
     collector._capture()
     assert dataset.captures() == []
+    projector.set_board_illumination_percent.assert_called_with(20)
     assert collector._position == arranged
     assert projector.show_training_position.call_count == 2
     generate.assert_called_with(initial)
@@ -336,6 +391,8 @@ def test_generated_capture_saves_for_training_and_capture_only_advances(
     collector._capture_timer.stop()
     collector._capture()
     [record] = dataset.captures("board")
+    assert record.metadata["illumination_level"] == 60
+    projector.set_board_illumination_percent.assert_called_with(20)
     assert record.fen_piece_placement == fen_piece_placement(arranged)
     assert record.requested_fen_piece_placement == record.fen_piece_placement
     assert record.verification_status == "verified"
@@ -358,6 +415,8 @@ def test_generated_capture_saves_for_training_and_capture_only_advances(
     collector._capture()
     reviewed = next(item for item in dataset.captures() if item.capture_id != record.capture_id)
     assert reviewed.verification_status == "verified"
+    assert reviewed.metadata["illumination_level"] == 35
+    assert random_illumination.call_args_list == [((10, 60), {})] * 3
     assert all(reviewed.training_mask)
     tools.show_explorer.assert_called_once_with(capture_id=reviewed.capture_id)
     assert collector._position == following
@@ -375,7 +434,14 @@ def test_generated_capture_saves_for_training_and_capture_only_advances(
     assert projector.output_mode == "training_position"
     assert not collector._capture_timer.isActive()
     assert len(dataset.captures()) == 2
+    window._calibration_result = SimpleNamespace(mapping=SimpleNamespace(camera_grid=grid))
+    capture.click()
+    projector.set_board_illumination_percent.assert_called_with(40)
+    window._calibration_result = None
     collector.close()
+    assert not collector._capture_timer.isActive()
+    assert len(dataset.captures()) == 2
+    projector.set_board_illumination_percent.assert_called_with(20)
     assert projector.output_mode == "black"
     projector.clear_projector_grid.assert_called_once_with()
     app.processEvents()
@@ -418,21 +484,33 @@ def test_capture_property_corrections_preserve_review_and_provenance(
     assert explorer._board.pieces == {(7, 0): "k"}
 
     assert not explorer.findChildren(QDialog)
-    assert not explorer._save_properties_button.isEnabled()
     board = explorer._board_selector
     piece_set = explorer._piece_set_selector
     assert board.itemText(board.findData(2)) == "2 — Corrected"
     board.setCurrentIndex(board.findData(2))
     piece_set.setCurrentIndex(piece_set.findData(2))
     explorer._illumination.setValue(0)
-    explorer._notes.setText("Corrected")
+    explorer._notes.setPlainText("Corrected\nSecond line\nThird line")
     assert "Unsaved capture properties" in explorer._edit_state.text()
     assert dataset.captures() == [original]
-    explorer._save_properties_button.click()
-    assert not explorer._save_properties_button.isEnabled()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            dataset, "edit_capture_properties",
+            MagicMock(side_effect=sqlite3.OperationalError("database is locked")),
+        )
+        explorer._illumination.editingFinished.emit()
+        assert "Properties not saved: database is locked" in explorer._edit_state.text()
+        assert not explorer._accept_image.styleSheet()
+        assert dataset.captures() == [original]
+    explorer._illumination.editingFinished.emit()
+    assert "Unsaved capture properties" not in explorer._edit_state.text()
     assert explorer._fen.text() == draft
     assert explorer._board.pieces == {(7, 0): "k"}
     assert explorer._illumination.value() == 0
+    explorer._fen.setText("invalid")
+    explorer._fen.editingFinished.emit()
+    assert "Label not saved" in explorer._edit_state.text()
+    assert dataset.captures()[0].fen_piece_placement == original.fen_piece_placement
     monkeypatch.setattr(
         QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Discard,
     )
@@ -441,7 +519,9 @@ def test_capture_property_corrections_preserve_review_and_provenance(
     [edited] = dataset.captures()
     assert (edited.board_id, edited.piece_set_id) == (2, 2)
     assert edited.metadata == {
-        "illumination_level": 0, "notes": "Corrected", "label_provenance": "proposal",
+        "illumination_level": 0, "notes": "Corrected\nSecond line\nThird line",
+        "label_provenance": "proposal",
+        "review_pending_acceptance": True,
     }
     assert edited.verification_status == original.verification_status
     assert edited.training_mask == original.training_mask
@@ -456,6 +536,52 @@ def test_capture_property_corrections_preserve_review_and_provenance(
         ).fetchall() == [
             ("board_id",), ("illumination_level",), ("notes",), ("piece_set_id",),
         ]
+
+
+def test_explorer_layout_and_window_placement(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path / "data")
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    explorer = ImageExplorer(dataset, parent, settings=settings)
+    explorer.resize(750, 650)
+    explorer.move(45, 50)
+    explorer.show()
+    app.processEvents()
+
+    fields = (explorer._board_selector, explorer._piece_set_selector, explorer._illumination)
+    assert len({field.x() for field in fields}) == 1
+    assert fields[0].y() < fields[1].y() < fields[2].y()
+    assert all(field.width() >= field.fontMetrics().horizontalAdvance("00000") for field in fields)
+    notes = explorer._notes
+    assert notes.x() > fields[-1].geometry().right()
+    right_margin = explorer.layout().contentsMargins().right()
+    assert notes.geometry().right() + 1 == explorer.width() - right_margin
+    notes.setPlainText("First\nSecond\nThird")
+    app.processEvents()
+    last_line = notes.textCursor()
+    last_line.movePosition(QTextCursor.MoveOperation.End)
+    assert notes.viewport().rect().contains(notes.cursorRect(last_line))
+
+    assert explorer.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint
+    normal_geometry = explorer.geometry()
+    explorer.showMaximized()
+    app.processEvents()
+    assert abs(explorer._board.width() - explorer._image.width()) <= 1
+    explorer.close()
+    reopened = ImageExplorer(dataset, parent, settings=settings)
+    reopened.show()
+    app.processEvents()
+    assert reopened.isMaximized()
+    reopened.showNormal()
+    app.processEvents()
+    available = reopened.screen().availableGeometry()
+    if available.contains(normal_geometry):
+        assert reopened.geometry() == normal_geometry
+    else:
+        assert reopened.geometry().y() == normal_geometry.y()
+        assert reopened.height() == normal_geometry.height()
+    reopened.close()
 
 
 def test_explorer_arrow_keys_navigate_without_interfering_with_edits(
@@ -492,7 +618,7 @@ def test_explorer_arrow_keys_navigate_without_interfering_with_edits(
     explorer._notes.setFocus()
     QTest.keyClicks(explorer._notes, "draft")
     QTest.keyClick(explorer._notes, Qt.Key.Key_Left)
-    assert explorer._notes.cursorPosition() == 4
+    assert explorer._notes.textCursor().position() == 4
     QTest.keyClick(explorer._notes, Qt.Key.Key_Right)
     QTest.keyClick(explorer._notes, Qt.Key.Key_Right)
     assert first.capture_id in explorer._details.text()
@@ -501,12 +627,78 @@ def test_explorer_arrow_keys_navigate_without_interfering_with_edits(
     monkeypatch.setattr(QMessageBox, "question", confirm)
     next_button.setFocus()
     QTest.keyClick(next_button, Qt.Key.Key_Right)
-    confirm.assert_called_once()
-    assert first.capture_id in explorer._details.text()
-    assert explorer._notes.text() == "draft"
+    confirm.assert_not_called()
+    assert second.capture_id in explorer._details.text()
+    assert dataset.captures()[0].metadata["notes"] == "draft"
 
 
-def test_explorer_square_menu_saves_piece_and_training_mask_together(
+def test_explorer_filters_disagreements_and_remembers_confirmed_labels(
+    tmp_path, monkeypatch,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    image = np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8)
+    capture_id = dataset.save_board_capture(
+        image, {(0, 0): "K"}, requested_position=None,
+        verification_status="verified", training_mask=[True] * 64,
+        capture_type="generated", frame_timestamp="2026-12-10T12:00:00+00:00",
+        session_id="run", board_id=1, piece_set_id=1,
+    )
+    occupancy = np.zeros((8, 8), np.float32)
+    occupancy[0, :2] = 0.9
+    white = np.zeros_like(occupancy)
+    model = MagicMock(occupancy_threshold=0.5)
+    model.predict.return_value = BoardProbabilities(occupancy, white)
+    monkeypatch.setattr(whole_board_tools, "_load_test_model", lambda: model)
+
+    explorer = ImageExplorer(dataset, parent, capture_id=capture_id)
+    explorer._filter.setCurrentIndex(1)
+    explorer._scan_image()
+    assert explorer._board.reconciliation_squares == {(0, 0), (0, 1)}
+    assert "a8, b8" in explorer._disagreement_status.text()
+
+    explorer._set_square_piece((0, 0), "K")
+    explorer._set_square_piece((0, 1), "n")
+    assert not explorer._board.reconciliation_squares
+    assert explorer._captures[0].capture_id == capture_id
+    assert explorer._accept_image.styleSheet()
+    [saved] = dataset.captures("board")
+    assert saved.verified_squares == {0, 1}
+    assert all(saved.training_mask)
+
+    reopened = ImageExplorer(dataset, parent, capture_id=capture_id)
+    reopened._filter.setCurrentIndex(1)
+    reopened._scan_image()
+    assert not reopened._captures
+    reopened._filter.setCurrentIndex(2)
+    assert reopened._board.reconciliation_squares == {(0, 0)}
+    reopened._fen.setText("Qn6/8/8/8/8/8/8/8")
+    reopened._fen.textEdited.emit(reopened._fen.text())
+    reopened._fen.editingFinished.emit()
+    assert dataset.captures("board")[0].verified_squares == {1}
+    reopened._filter.setCurrentIndex(1)
+    assert reopened._board.reconciliation_squares == {(0, 0)}
+    before_accept = dataset.captures("board")[0]
+    assert reopened._accept_image.isEnabled()
+    assert reopened._accept_image.styleSheet()
+    reopened._accept_image.click()
+    assert not reopened._captures
+    [accepted] = dataset.captures("board")
+    assert accepted.verified_squares == set(range(64))
+    assert accepted.fen_piece_placement == before_accept.fen_piece_placement
+    assert accepted.training_mask == before_accept.training_mask
+    assert accepted.verification_status == before_accept.verification_status
+    assert "review_pending_acceptance" not in accepted.metadata
+    reopened._filter.setCurrentIndex(0)
+    assert not reopened._accept_image.styleSheet()
+    assert not reopened._accept_image.isEnabled()
+    app.processEvents()
+
+
+def test_explorer_square_menu_autosaves_piece_and_training_mask(
     tmp_path, monkeypatch,
 ) -> None:
     def unexpected_warning(_parent: QWidget, title: str, message: str) -> None:
@@ -561,24 +753,21 @@ def test_explorer_square_menu_saves_piece_and_training_mask_together(
     assert board.pieces == {(0, 0): "n"}
     assert "Squares excluded from training: 1." in explorer._edit_state.text()
 
-    explorer._notes.setText("Reviewed")
-    explorer._update_edit_state()
-    explorer._save_properties_button.click()
-    [original] = dataset.captures()
-    assert original.fen_piece_placement == "KP6/8/8/8/8/8/8/8"
-    assert all(original.training_mask)
-    assert original.metadata["notes"] == "Reviewed"
-
-    explorer._save.click()
     [saved] = dataset.captures()
     assert saved.fen_piece_placement == "n7/8/8/8/8/8/8/8"
     assert saved.training_mask == (False,) + (True,) * 63
     assert saved.verification_status == "verified"
 
     choose(0, "Include this square in training")
-    assert explorer._save.isEnabled()
-    explorer._save.click()
     assert all(dataset.captures()[0].training_mask)
+
+    before = dataset.captures()[0]
+    choose(2, "Verify current label")
+    assert explorer._fen.text() == before.fen_piece_placement
+    [confirmed] = dataset.captures()
+    assert confirmed.fen_piece_placement == before.fen_piece_placement
+    assert confirmed.training_mask == before.training_mask
+    assert confirmed.verified_squares == before.verified_squares | {2}
 
 
 def test_explorer_preserves_board_colours_and_distinguishes_exclusion_from_deletion(
@@ -616,23 +805,24 @@ def test_explorer_preserves_board_colours_and_distinguishes_exclusion_from_delet
         int(left + size * 0.1 / 8),
         int((image.height() - size) / 2 + size * 7.1 / 8),
     ) == LICHESS_DARK
-    assert not buttons["Save changes"].isEnabled()
+    assert "Save changes" not in buttons and "Save properties" not in buttons
+    assert buttons["Accept image"].isEnabled()
 
     explorer._board.square_clicked.emit(0, 0)
-    assert not buttons["Save changes"].isEnabled()
+    assert not buttons["Accept image"].styleSheet()
     draft = "8/8/8/8/8/8/8/k7"
     explorer._fen.setText(draft)
     explorer._fen.textEdited.emit(draft)
-    explorer._notes.setText("Unsaved note")
+    explorer._notes.setPlainText("Unsaved note")
     assert "Unsaved" in explorer._edit_state.text()
     assert dataset.captures() == [original]
-    buttons["Save changes"].click()
+    explorer._fen.editingFinished.emit()
     [saved] = dataset.captures()
     assert saved.verification_status == "partially_verified"
     assert saved.fen_piece_placement == draft
     assert saved.training_mask == original.training_mask
     assert "notes" not in saved.metadata
-    assert explorer._notes.text() == "Unsaved note"
+    assert explorer._notes.toPlainText() == "Unsaved note"
 
     monkeypatch.setattr(
         QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Discard,
@@ -686,7 +876,9 @@ def test_generated_positions_change_at_least_sixteen_occupied_squares() -> None:
     assert started_sparse and advanced_to_sparse
 
 
-def test_obstruction_review_updates_label_and_status(tmp_path) -> None:
+def test_explorer_autosaves_obstruction_label_on_enter(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
     dataset = WholeBoardDataset.create(tmp_path)
     dataset.register_board(1)
     dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
@@ -705,11 +897,21 @@ def test_obstruction_review_updates_label_and_status(tmp_path) -> None:
         piece_set_id=1,
     )
 
-    dataset.review_obstruction_capture(capture_id, "clear", "verified")
+    explorer = ImageExplorer(dataset, parent, task="obstruction", capture_id=capture_id)
+    explorer.show()
+    app.processEvents()
+    assert "Save label" not in {button.text() for button in explorer.findChildren(QPushButton)}
+    explorer._fen.setFocus()
+    explorer._fen.selectAll()
+    QTest.keyClicks(explorer._fen, "clear")
+    assert dataset.captures("obstruction")[0].obstruction_label == "unknown"
+    QTest.keyClick(explorer._fen, Qt.Key.Key_Return)
 
     capture = dataset.captures("obstruction")[0]
     assert capture.obstruction_label == "clear"
     assert capture.verification_status == "verified"
+    assert explorer.isVisible()
+    explorer.close()
 
 
 @pytest.mark.parametrize("colour_threshold", [0.49, 0.5, 0.8])

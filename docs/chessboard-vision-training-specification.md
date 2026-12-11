@@ -301,9 +301,13 @@ The workflow is:
    only** or **Capture and review**. Either action accepts the entire displayed
    position as the training label; it does not independently recognize the
    physical pieces.
-5. Remove both the grid and the piece labels, keep automatic alignment paused
-   so it cannot project during blackout settling, and require a fresh camera frame with valid
-   checkerboard parity and complete canonical coverage.
+5. Remove the grid and piece labels and randomly select an integer board
+   illumination between 10% and 60% for each capture attempt. Keep automatic
+   alignment paused during settling and require a fresh camera frame with valid
+   checkerboard parity and complete canonical coverage. Record the applied
+   percentage with the image. If the projector cannot apply the selected
+   illumination, do not save an image. Restore the normal illumination after
+   capture, failure, or closing; do not change the saved projector setting.
 6. Atomically save the image with the displayed FEN as training-ready and all
    64 squares eligible for training. Record that the label came from the
    displayed generated position. After a successful **Capture only**, immediately
@@ -427,13 +431,41 @@ The Right and Left arrow keys act as **Next** and **Previous** when not
 editing a field. They use the same end-of-list and unsaved-edit behavior
 as the buttons. Editing controls retain their normal arrow-key behavior.
 
-The Explorer shows editable board, piece set, projector illumination
-(0–100% or Unknown), and reviewer notes directly beside the capture details.
-**Save properties** updates only these fields and records revisions atomically,
-without committing any draft label changes. **Save changes** or **Save label**
-likewise does not commit draft properties. The UI identifies unsaved property
-edits and warns before navigation, exclusion, or closing would discard them.
-Invalid input changes nothing. Property edits do not modify the image,
+The Explorer stacks Board, Piece set, and Projector illumination (0–100% or
+Unknown) on the left with compact entries wide enough for five characters.
+Reviewer notes is a three-line text area that fills the remaining width.
+The window supports normal maximizing and restores its saved geometry and
+maximized state when reopened.
+The board and captured image get equal-width panes, including when maximized.
+The photo retains its aspect ratio and scales to fit its pane.
+
+The board Explorer offers **All images**, **Unverified AI disagreements**,
+and **All AI disagreements**. Selecting a disagreement filter checks saved
+images using the latest published occupation test candidate, without a live
+camera. It flags occupancy disagreements and White/Black disagreements on
+squares predicted and labeled occupied. It uses the test candidate's occupancy
+threshold and the diagnostic's 0.5 colour decision; it cannot compare piece
+types. Report scan progress and any unreadable images or model errors.
+Highlight the disagreeing squares on the UI board and list their coordinates.
+The unverified filter hides manually verified squares, not entire captures;
+the all-disagreements filter ignores verification and training eligibility.
+
+Choose **Verify current label** in the square menu to confirm the square
+without changing it. Choosing a piece or **Empty** also verifies that square.
+Square-menu actions save immediately, including verification and training
+inclusion changes. Typed fields save when editing finishes; leaving the
+capture also attempts to save outstanding valid edits. There are no separate
+save buttons. Automatic saves do not jump to another image, even if the
+current image no longer matches the filter.
+Use **Accept image** after checking the whole board. It verifies all 64 labels
+even if nothing changed and does not change training eligibility. The button
+is amber after edits have been saved and stays amber until the image is
+accepted. The indicator persists when the Explorer is reopened.
+A later FEN edit invalidates verification on squares whose labels changed,
+unless those new labels are explicitly verified through the square menu.
+Properties and labels are saved independently and record revisions atomically.
+The UI reports invalid input or save errors, leaves that edit unsaved, and warns
+before navigation or closing would discard it. Property edits do not modify the image,
 original requested placement, verification, source, timestamps, session, or
 technical provenance. Verification changes only through explicit review
 actions:
@@ -443,17 +475,12 @@ actions:
   from training without changing its label. An excluded square can be
   included again explicitly on an eligible capture. Unknown pieces and
   colours are not stored. Both recognition heads ignore excluded squares.
-- Board edits and training-mask edits are drafts until **Save changes**,
-  which saves them together. Editing a piece does not change its mask, and
-  editing a mask does not change the capture's verification status. Saving
-  properties does not commit either draft. Navigation and closing warn
-  before discarding drafts. There are no persistent square markers or bulk
-  **Verify all** action; captures are not automatically promoted to
-  training-ready.
-- For obstruction captures, **Save label** explicitly confirms a Clear or
-  Obstructed label; Unknown remains unverified.
+- Editing a piece does not change its mask, and editing a mask does not
+  change the capture's training eligibility.
+- For obstruction captures, completing an edit confirms a Clear or Obstructed
+  label; Unknown remains unverified.
 - **Exclude from training** keeps the saved capture and labels but removes
-  it from training eligibility. It does not save any pending draft. For an
+  it from training eligibility. For an
   excluded capture, the disabled button reads **Excluded from training**;
   internal verification status is not shown as a capture property.
 - **Delete** requires confirmation and removes the capture, its image,
@@ -623,7 +650,13 @@ Candidate artifacts are written atomically and never replace production files
 until validation, metadata compatibility, and ONNX inference checks pass.
 
 **Tools > Train occupation AI** runs the existing whole-board trainer on the
-board-recognition dataset using DirectML, with progress and cancellation.
+board-recognition dataset using DirectML, with a non-modal progress window
+and explicit cancellation. Gameplay, capture, and review remain available.
+Only one trainer can run at a time. Closing progress hides it without
+stopping the process; the menu reopens it. Closing the app cancels training.
+The trainer uses the labels read at startup; later edits and additions
+apply to future runs. If a selected image is removed before it is read,
+training fails explicitly rather than publishing an incomplete run.
 It uses the shared backbone and two 8x8, spatially shared heads; it does not
 train a separate classifier for each square. A successful run must load and
 perform ONNX inference before the candidate directory is published under
@@ -708,20 +741,28 @@ Implemented:
 
 1. Common 12x12 rectification, coverage validation, image integrity, separate
    equipment registries, and transactional board/obstruction datasets.
-2. Image Explorer review, per-square training masks, generated-position
-   projection/capture, and accepted-frame gameplay capture.
+2. Image Explorer review with automatic saving, persistent acceptance
+   indication, and per-square training masks; generated-position
+   projection/capture with randomized illumination; and accepted-frame
+   gameplay capture.
 3. Spatial shared-backbone Board Recognition and current-image Obstruction AI
    trainers, frozen session-grouped validation, data-driven thresholds,
    independent metrics, and atomic ONNX/metadata export.
 4. Runtime adapters for occupancy, colour, and obstruction decisions.
 5. Removal of the crop-based collectors, models, trainers, tests, local legacy
    datasets, dedicated starting-position model, and deterministic hand gate.
-6. Separate occupation training candidates and live two-colour square testing.
+6. Background occupation training with separate test candidates and live
+   two-colour square testing.
    The test leaves gameplay paused in Board setup when closed. Automated tests
    cover candidate publication, frozen validation sessions, both projected
    colours, and fresh-frame selection. Synthetic CPU training was validated
    through ONNX inference; DirectML training and live projection still need
    target-hardware validation.
+
+The local quality gate passed all 643 tests for this batch. Offscreen Explorer
+tests cover automatic persistence, failed writes, and acceptance across
+reopening. The randomized capture illumination still needs a check on the
+physical projector.
 
 Remaining operational work is data and hardware validation rather than another
 software architecture: collect and review the new datasets, train production

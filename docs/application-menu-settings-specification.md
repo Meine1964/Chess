@@ -175,8 +175,11 @@ Acceptance criteria:
 
 These are the last two items in the Tools menu, below a separator.
 
-- **Train occupation AI** runs the whole-board trainer in a cancellable
-  progress dialog. A successful export becomes a test candidate only.
+- **Train occupation AI** runs the whole-board trainer in the background.
+  Its progress window does not block other app actions. Closing it hides
+  progress; choosing the menu item again reopens the current run.
+  **Cancel training** stops the run. A successful export becomes a test
+  candidate only.
 - **Test occupation AI** opens a stoppable live projector diagnostic using
   the newest successful test candidate. Predicted White pieces are green,
   predicted Black pieces are red, and empty squares are not highlighted.

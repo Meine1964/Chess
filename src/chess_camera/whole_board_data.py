@@ -10,7 +10,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Generator, Literal, Sequence
+from typing import Collection, Generator, Literal, Sequence
 from uuid import UUID, uuid4
 
 import cv2
@@ -267,6 +267,16 @@ class StoredCapture:
     board_id: int
     piece_set_id: int
     metadata: dict[str, object]
+
+    @property
+    def verified_squares(self) -> frozenset[int]:
+        return _verified_square_indices(self.metadata.get("verified_squares"))
+
+
+def _verified_square_indices(values: object) -> frozenset[int]:
+    if not isinstance(values, list):
+        return frozenset()
+    return frozenset(index for index in values if type(index) is int and 0 <= index < 64)
 
 
 class WholeBoardDataset:
@@ -588,17 +598,25 @@ class WholeBoardDataset:
             raise
         return capture_id
 
-    def captures(self, task: CaptureTask | None = None) -> list[StoredCapture]:
+    def captures(
+        self, task: CaptureTask | None = None, *, capture_id: str | None = None,
+    ) -> list[StoredCapture]:
         query = (
             "SELECT id, task, image_path, image_sha256, fen, requested_fen, "
             "verification, training_mask, obstruction_label, capture_type, "
             "captured_at, frame_timestamp, session, board_id, piece_set_id, metadata "
             "FROM captures"
         )
-        parameters: tuple[object, ...] = ()
+        conditions = []
+        parameters = []
         if task is not None:
-            query += " WHERE task=?"
-            parameters = (task,)
+            conditions.append("task=?")
+            parameters.append(task)
+        if capture_id is not None:
+            conditions.append("id=?")
+            parameters.append(capture_id)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY captured_at, id"
         with self._connect() as connection:
             rows = connection.execute(query, parameters).fetchall()
@@ -708,7 +726,7 @@ class WholeBoardDataset:
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT board_id, piece_set_id, metadata FROM captures WHERE id=?",
+                "SELECT board_id, piece_set_id, metadata, task FROM captures WHERE id=?",
                 (capture_id,),
             ).fetchone()
             if row is None:
@@ -733,6 +751,8 @@ class WholeBoardDataset:
                 ("notes", metadata.get("notes") or None, notes or None),
             ):
                 if previous != current:
+                    if row[3] == "board":
+                        metadata["review_pending_acceptance"] = True
                     connection.execute(
                         "INSERT INTO capture_revisions VALUES (?, ?, ?, ?, ?)",
                         (
@@ -762,9 +782,16 @@ class WholeBoardDataset:
         position: Position,
         training_mask: Sequence[bool],
         status: VerificationStatus,
+        *,
+        verified_squares: Collection[int] | None = None,
+        accept_image: bool = False,
     ) -> None:
         if len(training_mask) != 64:
             raise ValueError("Board review requires a 64-square training mask.")
+        if verified_squares is not None and any(
+            type(index) is not int or not 0 <= index < 64 for index in verified_squares
+        ):
+            raise ValueError("Verified squares must be inside the board.")
         if status not in (
             "unverified", "partially_verified", "verified", "rejected"
         ):
@@ -772,28 +799,49 @@ class WholeBoardDataset:
         fen = fen_piece_placement(position)
         mask_json = json.dumps([bool(value) for value in training_mask])
         with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT task, fen, training_mask, verification "
+                "SELECT task, fen, training_mask, verification, metadata "
                 "FROM captures WHERE id=?",
                 (capture_id,),
             ).fetchone()
             if row is None or row[0] != "board":
                 raise ValueError("Board capture does not exist.")
             changed_at = utc_now()
+            metadata = json.loads(row[4])
+            previous_verified = sorted(_verified_square_indices(metadata.get("verified_squares")))
+            if accept_image:
+                verified_squares = range(64)
+            elif verified_squares is None:
+                previous_position = parse_fen_piece_placement(row[1])
+                verified_squares = {
+                    index for index in previous_verified
+                    if previous_position.get(divmod(index, 8)) == position.get(divmod(index, 8))
+                }
+            verified = sorted(set(verified_squares))
+            if verified:
+                metadata["verified_squares"] = verified
+            else:
+                metadata.pop("verified_squares", None)
             for field, previous, current in (
                 ("fen", row[1], fen),
                 ("training_mask", row[2], mask_json),
                 ("verification", row[3], status),
+                ("verified_squares", json.dumps(previous_verified), json.dumps(verified)),
             ):
                 if previous != current:
+                    if field != "verification":
+                        metadata["review_pending_acceptance"] = True
                     connection.execute(
                         "INSERT INTO capture_revisions VALUES (?, ?, ?, ?, ?)",
                         (capture_id, field, previous, current, changed_at),
                     )
+            if accept_image:
+                metadata.pop("review_pending_acceptance", None)
             connection.execute(
-                "UPDATE captures SET fen=?, training_mask=?, verification=? "
+                "UPDATE captures SET fen=?, training_mask=?, verification=?, metadata=? "
                 "WHERE id=?",
-                (fen, mask_json, status, capture_id),
+                (fen, mask_json, status, json.dumps(metadata, sort_keys=True), capture_id),
             )
 
     def review_obstruction_capture(

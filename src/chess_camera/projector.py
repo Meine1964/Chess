@@ -256,6 +256,16 @@ class ProjectorWindow(QWidget):
         self._calibration_overlays_suppressed = suppressed
         self.update()
 
+    @property
+    def effective_board_illumination_percent(self) -> int:
+        if (
+            self._calibration_overlays_suppressed
+            or self._display_mode == "pattern"
+            or self._projector_grid is None
+        ):
+            return 0
+        return self._board_illumination_percent
+
     def set_board_illumination_percent(self, percent: int) -> None:
         if not 0 <= percent <= 100:
             raise ValueError(
@@ -524,15 +534,9 @@ class ProjectorWindow(QWidget):
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(0, 0, 0))
-        if (
-            not self._calibration_overlays_suppressed
-            and self._display_mode != "pattern"
-            and self._projector_grid is not None
-            and self._board_illumination_percent > 0
-        ):
-            intensity = round(
-                255 * self._board_illumination_percent / 100
-            )
+        illumination = self.effective_board_illumination_percent
+        if illumination > 0 and self._projector_grid is not None:
+            intensity = round(255 * illumination / 100)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(intensity, intensity, intensity))
