@@ -328,6 +328,15 @@ capture blackout; closing collection does not resume a game or reconnect.
 
 ### 7.2 Initial generation strategy
 
+**Standard starting position** switches the collector to the normal 32-piece
+starting layout and immediately projects its grid and piece labels. It does
+not capture anything until the operator arranges the pieces and uses a
+capture action. Both capture actions save the standard starting FEN with
+the usual random illumination, verification, and failure handling.
+The button is disabled while a capture is pending. **Capture only** still
+advances to a generated layout; selecting the standard layout on demand
+does not change the random generator's rules.
+
 Generated layouts contain either 1–5 pieces (sparse) or 8–24 pieces, sampled
 without exceeding the standard inventory. The generator chooses a sparse
 layout one time in five when opening collection or when the previous layout
@@ -392,6 +401,26 @@ corrected FEN piece placement, model artifact, all probabilities, and error
 squares. Periodic ordinary gameplay and generated records remain necessary so
 the dataset does not become composed only of failures.
 
+**Tools > Capture occupation error** (`Ctrl+Shift+O`) is a manual gameplay
+capture. It saves the latest calibrated, correctly oriented camera frame as
+a complete canonical 12x12 image, without waiting for another move or opening
+a modal review window. It records the last accepted physical game's full FEN
+(Offline or Lichess), uses its piece placement as the editable draft, and
+preserves the original FEN and currently displayed occupied squares for review.
+The displayed squares are evidence of the indication, not ground truth or
+necessarily an inference made on the exact saved frame. Projection state is
+recorded so projected markings can be identified in review. Captures without
+a usable gameplay reference, frame, or verified camera geometry are refused
+with a reason.
+
+The Occupation Image Explorer highlights draft occupancy disagreements with
+the recorded display. These manually captured drafts are unverified and
+excluded from training until explicitly accepted via **Accept image** after
+checking the photograph and correcting any labels. This action makes only
+this new kind of draft training-eligible; accepting other existing capture
+types retains their current eligibility. A capture can be excluded instead.
+Saving a draft does not change move tracking or the live game's FEN.
+
 ### 7.6 Obstruction collection
 
 Obstruction collection stores the complete unmasked canonical image. Masks,
@@ -407,9 +436,48 @@ make labels training-eligible. Collection shall include:
 - varied boards, piece sets, positions, people, lighting, and projector states;
 - clear boards with ordinary pieces and shadows.
 
+**Tools > Collect obstruction images...** opens an exclusive Board setup
+collector. Move registration and automatic alignment are suspended while it
+is open. It requires a live, verified camera calibration, not an installed AI
+model or a projector. Keep the board aligned and configure the White-side
+orientation before collecting. If a projector is active, only its normal
+board lighting may appear in captures; overlays and patterns are not allowed.
+
+- **Capture clear** saves one fresh frame after a short settle. Keep normal
+  chess pieces on the board, but keep the board view unobstructed. The visible
+  square parity is checked before saving.
+- **Capture obstructed** waits three seconds, then captures three fresh
+  frames one second apart. Use the countdown to position the obstruction,
+  then reposition it after each beep.
+  Use the calibrated geometry and configured orientation without checking
+  visible square parity, since the obstruction can hide the squares.
+- With a visible calibrated projector, each frame uses a new random
+  10-60% illumination setting, different from the previous capture, with
+  one second to settle. The applied percentage is stored with the image.
+  Restore the normal setting after the capture sequence, on failure, or
+  on close without changing the saved preference. Camera-only collection
+  remains available and records 0%. The app plays a short tone through the
+  default audio output once per successfully saved image, including a single
+  clear capture. It does not use Windows system alert sounds. Failed
+  captures do not play a tone, and audio failures are shown in the collector
+  without affecting the saved image or burst timing.
+- The selected label is stored as verified with operator provenance and the
+  active board and piece set. Each opening gets its own session ID. Collect
+  both labels in each of at least two separate sessions for training and
+  validation.
+- The dialog shows the latest saved image and counts by label for this
+  session. **Undo last capture** deletes only the most recent saved image
+  from this session, not the entire burst. Labels remain editable in
+  **Obstruction Image Explorer**.
+- Missing, stale, or incompletely covered frames, interrupted lighting, and
+  storage errors stop the current capture sequence and report why. Previously
+  saved images remain available. Closing the dialog cancels pending captures
+  and returns to Board setup.
+
 ## 8. Image Explorer
 
-**Tools > Image Explorer...** opens board-recognition or obstruction records
+**Tools > Occupation Image Explorer...** and **Tools > Obstruction Image
+Explorer...** open the respective records
 without requiring live camera or projector access.
 
 For board recognition it shows:
@@ -477,8 +545,20 @@ actions:
   colours are not stored. Both recognition heads ignore excluded squares.
 - Editing a piece does not change its mask, and editing a mask does not
   change the capture's training eligibility.
-- For obstruction captures, completing an edit confirms a Clear or Obstructed
-  label; Unknown remains unverified.
+- For obstruction captures, the dropdown offers **Obstructed** and **Not
+  obstructed**. Selecting either saves and confirms the label immediately,
+  even when confirming an unchanged unverified label. Existing captures
+  labelled `unknown` show **Unlabelled** until a selection is made; merely
+  opening or browsing the Explorer does not change those captures.
+  The dropdown background is red for **Obstructed**, green for **Not
+  obstructed**, and neutral for **Unlabelled**.
+  **O** selects Obstructed and **N** selects Not obstructed. Label selection
+  advances to the next image only after successful review; the last image
+  stays selected. **Left** and **Right** navigate even when the closed label
+  dropdown has focus, and **First image** returns to the start. Metadata
+  editors keep their usual keyboard behaviour. **Del** immediately deletes
+  the displayed obstruction image without confirmation and does not act
+  while editing metadata. The **Delete** button still asks for confirmation.
 - **Exclude from training** keeps the saved capture and labels but removes
   it from training eligibility. For an
   excluded capture, the disabled button reads **Excluded from training**;
@@ -660,12 +740,74 @@ training fails explicitly rather than publishing an incomplete run.
 It uses the shared backbone and two 8x8, spatially shared heads; it does not
 train a separate classifier for each square. A successful run must load and
 perform ONNX inference before the candidate directory is published under
-`models/board-recognition-test/`. The latest published candidate is used only
-by the diagnostic. Failure or cancellation preserves previous candidates
-and never replaces the gameplay model.
+`models/board-recognition-test/`. The diagnostic uses the latest published
+candidate regardless of its gameplay eligibility.
 Retraining keeps the existing validation capture IDs and excludes their
 entire sessions from training, including later additions to those sessions.
 New eligible captures in other sessions can enter training.
+
+**Tools > Train obstruction AI** uses the same non-modal DirectML progress
+and cancellation workflow. Only one occupation or obstruction trainer can
+run at a time; requesting the other while training displays the active
+trainer instead. The obstruction trainer requires verified examples of both
+classes in the training and validation sets. It reuses frozen validation
+captures and excludes their entire sessions from training. After validation
+and a successful ONNX inference check, it publishes a separate candidate
+under `models/obstruction-detection-test/`.
+
+When a test partition is assigned, both trainers exclude every capture
+from its sessions from training and threshold selection. A session must
+not overlap the frozen validation partition.
+
+For training started from Tools, use the existing frozen test partition, or
+reserve one before fitting from sessions otherwise eligible for training,
+after setting aside validation. Prefer recent suitable sessions. Reserve
+complete verified boards for occupation and verified examples of both classes
+for obstruction, without exhausting the remaining training data (both classes
+must remain for obstruction). Freeze the selected capture IDs; later captures
+in those sessions remain excluded from fitting. If no suitable holdout can be
+reserved, training may still publish a diagnostic candidate, but cannot install
+it for gameplay. Previously trained candidates are not retroactively accepted.
+
+For the local physical-play rollout, check exported ONNX models on reserved
+sessions before installation. Require no obstruction classified `clear`,
+at least 75% of clear observations classified `clear`, and at least 75% of
+obstructed observations classified `obstructed`. For board recognition,
+require at least 95% balanced occupancy accuracy, 80% of fully labelled test
+boards with all 64 occupancies correct, and at least 95% colour accuracy
+with at least 95% colour coverage on labelled occupied squares. These
+are local trial gates, not production release certification. Apply the runtime
+confidence cutoffs; uncertain occupancy counts as incorrect, and uncertain
+colour reduces coverage. Use only verified labels included by the review mask
+and count exact boards only when all 64 labels are trusted. Both obstruction
+classes and both occupancy classes must be represented.
+
+Each successful Tools training run reports the holdout results and promotes
+only its own passing model. After candidate publication, atomically replace
+that model's active selection under `models/` to reference the published
+ONNX/JSON pair together. Without an active selection, the original manually
+installed `models/*.onnx` and sibling JSON files remain supported. An invalid
+active selection is reported, not bypassed. Both occupancy recognition and
+the reference move tracker's colour checks resolve the same active Board
+Recognition pair; neither requires a second copy in the top-level model
+directory. Generated candidate directories and active selections are local
+artifacts, not committed; another checkout must train or install its own
+gameplay models. A failed gate, unavailable
+holdout, evaluation or activation error, or cancellation must not replace the
+previous active gameplay model. A candidate that passes the inference smoke
+check remains available for diagnostics even if holdout evaluation or
+activation fails. The dialog reports whether gameplay changed and requires an
+app restart after promotion; a model already loaded by gameplay is not
+replaced in memory. After restarting, confirm the physical starting position and verify a
+legal move with the live camera.
+
+The first local rollout attempt did not pass. Inverse-frequency class
+weighting was tried but not retained: the exported obstruction model rejected
+all nine clear test views. The board model got no fully labelled test board
+exactly right, and the dataset contained no labelled standard starting
+position. No gameplay model was installed. Collect representative clear and
+obstructed views at the same lighting levels, and labelled standard starting
+positions in separate sessions, before trying deployment again.
 
 ## 12. Runtime integration
 
@@ -680,6 +822,12 @@ The replacement changes recognition implementation, not gameplay policy:
   specifications require it;
 - one board-recognition inference supplies occupancy and colour probabilities
   from the same frame;
+- Board Recognition occupancy squares and scores are already in canonical
+  White-player coordinates. Use them directly for overlays, starting-position
+  checks, and move confirmation at all four camera orientations. Convert to
+  camera-grid coordinates only when measuring the physical starting sides.
+  If that check changes the orientation, discard the previous occupancy
+  observations before processing the next one.
 - projector feedback and blackout settling remain owned by their current
   specifications;
 - automatic gameplay collection reuses the retained accepted-move frame;
@@ -688,8 +836,37 @@ The replacement changes recognition implementation, not gameplay policy:
 
 Errors are explicit. Missing, invalid, slow, or incompatible models do not
 produce empty boards, clear-obstruction decisions, or success-shaped defaults.
+Outside the explicit Offline obstruction trial, if Obstruction AI cannot run,
+the move-detection status reports the error and states that physical recognition
+is paused. Selecting Offline game from an
+already-matching tracked position enables the logical game but does not confirm
+a fresh physical observation. The runtime must not substitute a test candidate
+for a missing gameplay model.
 
-### 12.1 Live occupation test
+### 12.1 Offline obstruction collection trial
+
+**Tools > Offline obstruction trial (collect images)** is an opt-in, non-persisted
+switch, effective only in Offline legal game without a connected Lichess game.
+Restarting leaves it off. Normal gameplay still requires the installed Obstruction
+AI to report clear. The trial uses the latest diagnostic candidate for advisory
+predictions only, including when those predictions are unavailable or erroneous.
+The trial must wait for the board-edge detector to arm, block during crossings and
+until three fresh no-crossing observations have elapsed, and otherwise retain the
+existing camera, orientation, projector, reference-settling and legal-move checks.
+Motion-detector failure pauses the trial rather than allowing recognition.
+
+On the calibrated black-output gameplay path, collect the first frame of an
+edge crossing, the distinct frame during that reach with the most changed pixels inside
+the board (a handling proxy, not a hand label), and the post-crossing quiet frame.
+Short reaches need no fixed one-second delay. Skip repetitive handling frames
+that are visually similar to entry; save at most three per reach. Write complete
+canonical 12x12 captures in a bounded background job with one session per game
+segment, `unknown` and unverified until reviewed in the Obstruction Image
+Explorer. Record the capture phase and advisory decision as metadata, never as
+the training label. Cancel an incomplete reach on trial toggle or vision
+discontinuity. Report capture failures or backlog without rejecting a legal move.
+
+### 12.2 Live occupation test
 
 **Tools > Test occupation AI** requires a published candidate, active
 calibration, a camera frame, and the selected projector. It uses the same
@@ -703,6 +880,23 @@ board illumination remains unchanged. This test shows the model's best
 colour guess without applying gameplay colour-confidence or obstruction gates.
 The test does not save frames or apply moves. Missing frames, projector loss, and
 inference failures stop the test with an explanation and clear its overlay.
+Closing an exclusive board diagnostic clears its pause message if that message
+is still displayed. The app remains in Board setup and subsequent camera ticks
+report the actual recognition state.
+
+### 12.3 Live obstruction test
+
+**Tools > Test obstruction AI** uses the latest published obstruction
+candidate, a calibrated live camera, and the selected calibrated projector.
+It pauses gameplay and alignment in Board setup, runs inference on fresh
+full-view frames without the projected marker, and displays the model's
+decision and probability in the dialog. Only `obstructed` shows a white dot:
+its centre is half a square outside the h-file edge, between h4 and h5,
+using the configured White-side orientation. `clear` and `unknown` show no
+dot. The dot is briefly cleared before each new inference so it cannot
+affect the model's input. Normal board lighting is unchanged. Stopping,
+losing the camera/projector, or encountering an inference error clears the
+marker. The test does not save captures, register moves, or install a model.
 
 ## 13. Removal of the replaced implementation
 
@@ -758,11 +952,15 @@ Implemented:
    colours, and fresh-frame selection. Synthetic CPU training was validated
    through ONNX inference; DirectML training and live projection still need
    target-hardware validation.
+7. Independent-session gameplay promotion, an opt-in Offline obstruction
+   collection trial, manual occupation-error review, and starting-position
+   reset that rechecks the physical White side.
 
-The local quality gate passed all 643 tests for this batch. Offscreen Explorer
-tests cover automatic persistence, failed writes, and acceptance across
-reopening. The randomized capture illumination still needs a check on the
-physical projector.
+The local quality gate (`.venv\Scripts\python.exe scripts/run_quality.py`)
+passed all 666 tests. Offscreen tests cover capture and review, failed
+writes, candidate promotion and activation, trial capture, and rotated
+starting positions. The tests do not establish model accuracy on a new
+camera, board, or piece set.
 
 Remaining operational work is data and hardware validation rather than another
 software architecture: collect and review the new datasets, train production

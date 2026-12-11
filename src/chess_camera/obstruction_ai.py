@@ -13,6 +13,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .board_detector import FloatArray, ImageArray
+from .model_installation import gameplay_model_path
 from .whole_board_data import canonical_board_image
 
 MODEL_SCHEMA_VERSION = 1
@@ -56,11 +57,12 @@ class ObstructionAiModel:
         except OSError as error:
             raise ValueError(f"Obstruction AI model is unavailable: {error}") from error
         digest = hashlib.sha256(model_bytes).hexdigest()
+        if not isinstance(metadata, dict):
+            raise ValueError("Obstruction AI metadata is invalid.")
         threshold = metadata.get("threshold")
         uncertainty = metadata.get("uncertainty")
         if (
-            not isinstance(metadata, dict)
-            or metadata.get("schema_version") != MODEL_SCHEMA_VERSION
+            metadata.get("schema_version") != MODEL_SCHEMA_VERSION
             or metadata.get("input_size") != MODEL_INPUT_SIZE
             or metadata.get("input_channels") != MODEL_CHANNELS
             or metadata.get("onnx_sha256") != digest
@@ -109,7 +111,7 @@ class ObstructionDetector:
     @property
     def model(self) -> ObstructionAiModel:
         if self._model is None:
-            self._model = ObstructionAiModel()
+            self._model = ObstructionAiModel(gameplay_model_path(DEFAULT_MODEL_PATH))
         return self._model
 
     def observe(

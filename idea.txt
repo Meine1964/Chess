@@ -1,0 +1,81 @@
+If an illegal move is made:
+- Light up the origin of the move in white.
+- Light up the destination of the move in red.
+- Light up all legal moves of that piece in white.
+- If the piece cannot be moved, light up the origin in red.
+
+Implement reverse board function.
+When Lichess active, show UI board in the same orientation.
+
+Implement zooming with the camera.
+
+Option: Show the live camera in the same orientation as the other boards. 
+Fit to screen size and rotate.
+
+Fallback:
+If a move is not detected, it should be possible to play it on the UI board.
+It should be accepted if it does not conflict with the detected occupation.
+
+Implement takeback in LiChess.
+
+Reinstate alignment monitor.
+
+Improve speed of move detection.
+
+The connect to lichess function can be a button in the lichess window, instead of a menu item.
+
+Connect to human opponent.
+
+File>Save game.
+
+Smooth seconds.
+
+Clock should be on the side with no shadows from the pieces.
+
+The width of the 1 in 0-1 should be reduced, so that it touches the dash.
+
+Possibility to enter manually on the board when a move is not registered.
+
+Revert!
+
+Possibility to reset the time, for an expired game, or for an ongoing game. Add x min.
+
+Faster move detection (Stage 4, postponed; current latency about 0.45-0.65 s is acceptable):
+- Run the move tracker in a background thread with a 50 ms observation period
+  (one observation costs about 40 ms, too much for the GUI thread at 50 ms).
+- Detect motion against the image about 100 ms earlier, not the previous frame,
+  so a slowly moving hand is still seen.
+- Require a stable time instead of a number of observations:
+  about 300 ms keeps today's safety (latency about 0.40 s);
+  about 200 ms gives about 0.27 s with less margin for a retreating hand.
+- See docs/move-detection-performance-specification.md, section 3.
+
+Change the dot for occlusion to a hand symbol, oriented towards the centre of the board.
+
+Question the position of the dot, because it was supposed to be at h4, but it wanders around in strange ways.
+
+Make sure that the only ones who can change the calibration is the calibration routine, nothing else.
+
+Is it allowed to put pieces on the edge of the board? Should we put a red circle around them?
+
+Add pause symbol between the two clocks. When a piece is placed on top of it, the game pauses.
+
+Show a browser window for Lichess instead of reconstructing it.
+
+Shortly illuminate a square or a little bit more when there is uncertainty about its occupancy.
+
+Illegal move: 
+- square that should have been empty: red.
+- square that should have been occupied: red with white or black icon of the piece that should have been there.
+- square occupied by piece of the wrong colour. red with white or black icon of the piece that should have been there.
+- Unidentified pieces are a black dot on the UI board.
+Orientation is towards the player. This is the orientation shown on Lichess or the in the app.
+
+Red rectangle around grid when game play is not possible anymore?
+
+Show clocks at the side with the longest length (that is the one closest to the monitor and has undisturbed view).
+
+Get the time from the lichess app as displayed to the user, and use that.
+
+When the player loses on time when he does not move the opponent's piece, the losing is not shown.
+

@@ -15,6 +15,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .board_detector import FloatArray, ImageArray
+from .model_installation import gameplay_model_path
 from .chess_position import Square
 from .occupancy import OccupancyResult, OccupancyUpdate
 from .whole_board_data import board_region, canonical_board_image
@@ -70,7 +71,9 @@ def _sigmoid(values: NDArray[np.float32]) -> NDArray[np.float32]:
 
 
 class BoardRecognitionModel:
-    def __init__(self, path: Path = DEFAULT_MODEL_PATH) -> None:
+    def __init__(self, path: Path | None = None) -> None:
+        if path is None:
+            path = gameplay_model_path(DEFAULT_MODEL_PATH)
         metadata_path = path.with_suffix(".json")
         try:
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))

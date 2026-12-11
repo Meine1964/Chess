@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,7 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from scripts.directml_training import DirectmlAdam, ObstructionVisionNet
+from scripts.gameplay_holdout import report_holdout, reserve_holdout
 from src.chess_camera.obstruction_ai import (
     DEFAULT_MODEL_PATH,
     MODEL_CHANNELS,
@@ -19,7 +21,7 @@ from src.chess_camera.obstruction_ai import (
     MODEL_SCHEMA_VERSION,
     prepare_obstruction_input,
 )
-from src.chess_camera.whole_board_data import WholeBoardDataset
+from src.chess_camera.whole_board_data import StoredCapture, WholeBoardDataset
 
 
 def select_safe_threshold(
@@ -55,6 +57,42 @@ def select_safe_threshold(
     }
 
 
+def _partition_captures(
+    dataset: WholeBoardDataset,
+) -> tuple[list[StoredCapture], list[StoredCapture]]:
+    captures = dataset.non_test_captures("obstruction")
+    eligible = [
+        capture for capture in captures
+        if capture.verification_status == "verified"
+        and capture.obstruction_label in ("clear", "obstructed")
+    ]
+    frozen_ids = dataset.partition_ids("obstruction", "validation")
+    if frozen_ids:
+        validation_sessions = {
+            capture.session_id for capture in captures if capture.capture_id in frozen_ids
+        }
+        validation = [capture for capture in eligible if capture.capture_id in frozen_ids]
+    else:
+        sessions = sorted({capture.session_id for capture in eligible})
+        if len(sessions) < 2:
+            raise ValueError("Training requires at least two obstruction sessions.")
+        validation_sessions = set(sessions[:max(1, round(len(sessions) * 0.2))])
+        validation = [
+            capture for capture in eligible if capture.session_id in validation_sessions
+        ]
+    training = [
+        capture for capture in eligible if capture.session_id not in validation_sessions
+    ]
+    for name, split in (("Training", training), ("Validation", validation)):
+        if {capture.obstruction_label for capture in split} != {"clear", "obstructed"}:
+            raise ValueError(f"{name} requires verified clear and obstructed captures.")
+    if not frozen_ids:
+        dataset.freeze_partition("obstruction", "validation", [
+            capture.capture_id for capture in validation
+        ])
+    return training, validation
+
+
 def train(
     dataset_root: Path,
     output: Path = DEFAULT_MODEL_PATH,
@@ -63,32 +101,13 @@ def train(
     batch_size: int = 8,
     learning_rate: float = 0.001,
     device_name: str = "directml",
+    gameplay_holdout: bool = False,
 ) -> dict[str, object]:
     dataset = WholeBoardDataset(dataset_root)
-    captures = [
-        capture for capture in dataset.captures("obstruction")
-        if capture.verification_status == "verified"
-        and capture.obstruction_label in ("clear", "obstructed")
-    ]
-    sessions = sorted({capture.session_id for capture in captures})
-    if len(sessions) < 2:
-        raise ValueError("Training requires at least two obstruction sessions.")
-    validation_sessions = frozenset(sessions[:max(1, round(len(sessions) * 0.2))])
-    validation_ids = [
-        capture.capture_id for capture in captures
-        if capture.session_id in validation_sessions
-    ]
-    dataset.freeze_partition("obstruction", "validation", validation_ids)
-    training = [
-        capture for capture in captures
-        if capture.session_id not in validation_sessions
-    ]
-    if not training or not validation_ids:
-        raise ValueError("Training and validation both require captures.")
-    validation = [
-        capture for capture in captures
-        if capture.session_id in validation_sessions
-    ]
+    training, validation = _partition_captures(dataset)
+    if gameplay_holdout and reserve_holdout(dataset, "obstruction", training):
+        training, validation = _partition_captures(dataset)
+    test_ids = dataset.partition_ids("obstruction", "test") if gameplay_holdout else frozenset()
     images = torch.from_numpy(np.stack([
         prepare_obstruction_input(dataset.image(capture))
         for capture in training
@@ -119,7 +138,7 @@ def train(
         shuffle=True,
     )
     model.train()
-    for _ in range(epochs):
+    for epoch in range(epochs):
         for batch_images, batch_labels in loader:
             batch_images = batch_images.to(device)
             batch_labels = batch_labels.to(device)
@@ -131,7 +150,9 @@ def train(
             )
             loss.backward()
             optimizer.step()
+        print(f"Epoch {epoch + 1}/{epochs} complete.", file=sys.stderr, flush=True)
 
+    print("Validating and exporting the model...", file=sys.stderr, flush=True)
     model = model.to("cpu").eval()
     with torch.no_grad():
         validation_images = torch.from_numpy(np.stack([
@@ -171,7 +192,7 @@ def train(
         "uncertainty": uncertainty,
         "epochs": epochs,
         "training_count": len(training),
-        "validation_capture_ids": validation_ids,
+        "validation_capture_ids": [capture.capture_id for capture in validation],
         "validation_metrics": validation_metrics,
         "device": device_name,
         "onnx_sha256": hashlib.sha256(model_bytes).hexdigest(),
@@ -183,6 +204,8 @@ def train(
     )
     temporary.replace(output)
     temporary_metadata.replace(output.with_suffix(".json"))
+    if gameplay_holdout:
+        report_holdout(dataset, "obstruction", output, test_ids)
     return metadata
 
 
@@ -196,12 +219,14 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_MODEL_PATH)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--device", choices=("directml", "cpu"), default="directml")
+    parser.add_argument("--gameplay-holdout", action="store_true")
     arguments = parser.parse_args()
     print(json.dumps(train(
         arguments.dataset,
         arguments.output,
         epochs=arguments.epochs,
         device_name=arguments.device,
+        gameplay_holdout=arguments.gameplay_holdout,
     ), indent=2))
     return 0
 

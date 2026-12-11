@@ -13,13 +13,30 @@ main window.
 
 ### Tools: Vision data foundation
 
-- **Image Explorer...** opens the whole-board review window. It shows the
+- **Occupation Image Explorer...** opens the whole-board review window. It shows the
   canonical camera image beside the FEN-rendered board, permits FEN correction,
   and lets the reviewer include or exclude individual squares from training.
+- **Capture occupation error** (`Ctrl+Shift+O`) saves the current gameplay
+  camera image and accepted physical FEN as a draft for occupation review.
+- **Obstruction Image Explorer...** reviews and corrects stored obstruction
+  labels. **Collect obstruction images...** captures operator-labelled clear
+  or obstructed views without requiring a trained model.
 - **Select board and piece set...** stores independent positive numeric
   identities for the active physical board and piece set.
 - **Automatic capture interval...** configures the number of accepted player
   moves between automatic gameplay captures; the default is ten.
+- Separators divide Tools into occupation (collect, review, train, test),
+  obstruction (collect, review, train, test), and shared capture settings.
+- **Train occupation AI** and **Train obstruction AI** train in the
+  background and automatically install their respective model for gameplay
+  if it passes the independent-session rollout checks. Restart the app to
+  use a newly installed model. Failed checks leave gameplay unchanged.
+- **Test obstruction AI** runs the latest obstruction candidate against the
+  live camera and projects a white dot outside the midpoint of the h-file
+  edge when the model reports an obstruction.
+- **Offline obstruction trial (collect images)** uses board-edge motion
+  instead of the AI veto in Offline legal game and saves unlabelled reach
+  images for review. The switch is off on startup and has no effect in Lichess.
 - Board-recognition data is stored in
   `vision-data/board-recognition`; obstruction data is stored in
   `vision-data/obstruction-detection`.
@@ -154,7 +171,7 @@ menu actions.
   dot on every currently detected occupied square. The toggle changes only
   rendering: all hidden state remains current and is restored immediately when
   disabled.
-- The menu shall contain **Image Explorer...**, opening the same whole-board
+- The menu shall contain **Occupation Image Explorer...**, opening the same whole-board
   review surface as the Tools menu.
 - Board Recognition and Obstruction AI runtime failures shall be reported
   explicitly in the visible status area. An unavailable or uncertain
@@ -173,13 +190,14 @@ Acceptance criteria:
 
 ### 2.7 Tools: occupation AI
 
-These are the last two items in the Tools menu, below a separator.
+These commands are in the occupation section of the Tools menu.
 
 - **Train occupation AI** runs the whole-board trainer in the background.
   Its progress window does not block other app actions. Closing it hides
   progress; choosing the menu item again reopens the current run.
-  **Cancel training** stops the run. A successful export becomes a test
-  candidate only.
+  **Cancel training** stops the run. A successfully published candidate also
+  becomes the gameplay model for the next launch if it passes the
+  independent-session rollout checks.
 - **Test occupation AI** opens a stoppable live projector diagnostic using
   the newest successful test candidate. Predicted White pieces are green,
   predicted Black pieces are red, and empty squares are not highlighted.

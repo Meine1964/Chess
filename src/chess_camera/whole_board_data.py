@@ -954,3 +954,19 @@ class WholeBoardDataset:
                     (task, partition),
                 )
             )
+
+    def non_test_captures(self, task: CaptureTask) -> list[StoredCapture]:
+        captures = self.captures(task)
+        test_ids = self.partition_ids(task, "test")
+        if not test_ids:
+                return captures
+        test_sessions = {
+            capture.session_id for capture in captures if capture.capture_id in test_ids
+        }
+        validation_ids = self.partition_ids(task, "validation")
+        if any(
+            capture.capture_id in validation_ids and capture.session_id in test_sessions
+            for capture in captures
+        ):
+            raise ValueError("A capture session cannot be in both validation and test.")
+        return [capture for capture in captures if capture.session_id not in test_sessions]

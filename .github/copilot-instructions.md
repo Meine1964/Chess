@@ -18,12 +18,12 @@
 
 ## Git Push Workflow
 
-- When the user says `push`, treat it as permission to commit and push the current task's already-validated changes.
+- When the user says `push` without specifying a narrower scope, commit and push all pending repository changes, including staged, unstaged, and non-ignored untracked files, even if they span multiple tasks. Do not select a subset or ask which task to include.
 - Run the commit-and-push workflow directly in the terminal, not through an execution subagent, so Git paths, output, and exit codes remain exact.
-- Run one concise Git status check, then stage only files changed for the current task using individually quoted, full repository-relative paths. Include known new untracked task files; do not use PowerShell arrays or bare filenames.
+- Run one concise Git status check, then stage the full approved scope from the repository root.
 - Commit and run `git push` directly. Do not assign Git output to a PowerShell variable or merge stderr with `2>&1`, because normal remote progress can be misreported as `NativeCommandError`.
 - Do not rerun tests, reread diffs, or repeat validations unless files changed since validation, file ownership is ambiguous, or Git reports an error.
-- Exclude unrelated modified, generated, and untracked files without investigating them further.
+- Apply the specification, validation, and security requirements to the whole batch. Never force-add ignored files or commit secrets. If any pending change blocks the batch, report the blocker instead of silently pushing a subset.
 - If a Git command returns an uncertain result, check the commit and upstream state once with `git rev-list --left-right --count <upstream>...HEAD` before retrying. Do not repeat a commit or push that already succeeded.
 
 ## Repository Boundaries
@@ -45,7 +45,7 @@
 ## CI And Pre-Push Validation
 
 - Before pushing changes to Python source, tests, runtime configuration, dependencies, quality scripts, or workflows, run the exact local CI entry point: `.venv\Scripts\python.exe scripts/run_quality.py`. Focused tests remain the first check during implementation, but they do not replace this pre-push gate.
-- Run the full quality gate after the final task-owned code change. Do not rerun it during the push workflow when it already passed and no staged file changed afterward.
+- Run the full quality gate after the final code change in the batch. Do not rerun it during the push workflow when it already passed and no staged file changed afterward.
 - Do not push when the quality runner reports any mypy, Ruff, test, coverage, resource-warning, or compatibility failure. Fix task-caused failures and rerun the exact entry point before staging.
 - When a GitHub Actions run fails, inspect the exact logs for every failed job and matrix version before editing. Group repeated matrix failures by root cause; do not infer the cause from the notification summary or annotations alone.
 - Reproduce the failing workflow command as closely as the available environment permits. If the failure is platform-specific and cannot be reproduced locally, use the remote traceback as evidence and validate the workflow syntax plus the smallest relevant local command.

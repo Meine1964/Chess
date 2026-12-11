@@ -47,6 +47,7 @@ DisplayMode = Literal[
     "occupancy_collection_instruction",
     "training_position",
     "occupation_test",
+    "obstruction_test",
 ]
 TurnIndicatorCorner = Literal[
     "top-left",
@@ -171,6 +172,8 @@ class ProjectorWindow(QWidget):
         self._reconciliation_squares: tuple[tuple[int, int], ...] = ()
         self._move_squares: tuple[tuple[int, int, bool], ...] = ()
         self._test_occupation_squares: tuple[tuple[int, int, bool], ...] = ()
+        self._test_obstruction_dot = False
+        self._test_obstruction_turns = 0
         self._promotion_edge: PromotionEdge | None = None
         self._promotion_viewer_edge: PromotionEdge | None = None
         self._promotion_piece: PromotionPiece | None = None
@@ -366,6 +369,13 @@ class ProjectorWindow(QWidget):
             raise ValueError("Projected square must be inside the 8x8 board.")
         self._test_occupation_squares = squares
         self._show_mode("occupation_test")
+
+    def show_test_obstruction(self, obstructed: bool, board_quarter_turns: int) -> None:
+        if self._projector_grid is None:
+            raise RuntimeError("No calibrated projector grid is available.")
+        self._test_obstruction_dot = obstructed
+        self._test_obstruction_turns = board_quarter_turns
+        self._show_mode("obstruction_test")
 
     def show_all_squares(self) -> None:
         if self._projector_grid is None:
@@ -846,6 +856,7 @@ class ProjectorWindow(QWidget):
         if (
             not self._calibration_overlays_suppressed
             and not self._guided_collection_active
+            and self._display_mode != "obstruction_test"
             and self._edge_activity_indicator_active
             and self._projector_grid is not None
         ):
@@ -859,6 +870,19 @@ class ProjectorWindow(QWidget):
                     )
                 )
             )
+        if (
+            not self._calibration_overlays_suppressed
+            and self._display_mode == "obstruction_test"
+            and self._test_obstruction_dot
+            and self._projector_grid is not None
+        ):
+            x, y = 8.5, 4.0
+            for _ in range(self._test_obstruction_turns % 4):
+                x, y = 8.0 - y, x
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(PROJECTED_FOREGROUND)
+            painter.drawPolygon(self._polygon(board_circle_polygon(self._projector_grid, x, y, 0.14)))
         if (
             self._display_mode == "training_position"
             and self._projector_grid is not None

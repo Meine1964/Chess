@@ -4591,6 +4591,21 @@ class CameraWindow(QMainWindow):
     def _obstruction_blocks(self) -> bool:
         if self._latest_frame is None or self._calibration_result is None:
             return True
+        tools = getattr(self, "_vision_tools", None)
+        trial = getattr(tools, "offline_trial", None)
+        if (
+            tools is not None
+            and trial is not None
+            and self._game_mode == "offline-game"
+            and self._lichess_game_controller is None
+        ):
+            blocking = tools.observe_offline_trial(trial)
+            self._obstruction_blocking = blocking
+            if blocking:
+                self._occupancy_detector.reset_observations()
+                self._reference_move_tracker.reset_activity()
+                self._gameplay_confirmation_occupied_ui = None
+            return blocking
         was_blocking = self._obstruction_blocking
         try:
             result = self._obstruction_detector.observe(
@@ -4602,6 +4617,9 @@ class CameraWindow(QMainWindow):
             self._obstruction_blocking = True
             self._projector_status.setText(
                 f"Obstruction detection unavailable: {error}"
+            )
+            self._occupancy_status.setText(
+                f"Physical recognition paused: {error}"
             )
             return True
         blocking = result.decision != "clear"
@@ -4741,24 +4759,10 @@ class CameraWindow(QMainWindow):
         return True
 
     def _automatic_start_probe_required(self) -> bool:
-        if (
-            not CameraWindow._automatic_start_detection_required(self)
-            or self._game_mode != "offline-game"
-        ):
-            return False
-        return True
-
-    def _automatic_start_detection_required(self) -> bool:
-        if (
-            not self._automatic_start_reset
-            or self._lichess_game_controller is not None
-        ):
-            return False
-        starting_game = LegalGame()
         return (
-            self._legal_game.fen != starting_game.fen
-            or self._piece_synchronizer.position != starting_game.position
-            or self._piece_side_orientation_needs_detection
+            self._game_mode == "offline-game"
+            and self._automatic_start_reset
+            and self._lichess_game_controller is None
         )
 
     def _update_occupancy(self) -> None:
@@ -4864,44 +4868,26 @@ class CameraWindow(QMainWindow):
             )
         if self._detect_automatic_starting_position(update):
             return
-        occupied_ui = {
-            rotate_square(row, column, -self._board_quarter_turns)
-            for row, column in update.result.occupied_squares
-        }
+        occupied_ui = update.result.occupied_squares
         if (
             update.state == "stable"
             and self._piece_side_orientation_needs_detection
         ):
             try:
-                self._board_quarter_turns = (
-                    detect_starting_position_orientation(
-                        self._latest_frame,
-                        self._calibration_result.mapping.camera_grid,
-                        update.result.occupied_squares,
-                        self._board_quarter_turns,
-                    )
-                )
+                orientation_changed = CameraWindow._resolve_starting_piece_side(self, occupied_ui)
             except ValueError:
                 pass
             else:
-                self._piece_side_orientation_needs_detection = False
-                self._settings.setValue(
-                    _BOARD_ORIENTATION_SETTING,
-                    self._board_quarter_turns,
-                )
-                self._settings.sync()
-                self._refresh_pending_lichess_guidance()
-                occupied_ui = {
-                    rotate_square(
-                        row,
-                        column,
-                        -self._board_quarter_turns,
+                if orientation_changed:
+                    self._gameplay_occupancy_refresh_pending = True
+                    self._board_widget.set_occupied_squares(())
+                    self._occupancy_status.setText(
+                        "White side corrected; waiting for fresh occupancy."
                     )
-                    for row, column in update.result.occupied_squares
-                }
+                    return
         self._board_widget.set_occupied_squares(occupied_ui)
         if update.state == "stable":
-            stable_occupied = frozenset(occupied_ui)
+            stable_occupied = occupied_ui
             previous_ai_occupied = self._latest_stable_occupied_ui
             self._latest_stable_occupied_ui = stable_occupied
             if (
@@ -4959,12 +4945,8 @@ class CameraWindow(QMainWindow):
             and not self._offline_restore_requested
         ):
             if gameplay_refresh_completed:
-                self._gameplay_confirmation_occupied_ui = frozenset(
-                    occupied_ui
-                )
-            self._update_reference_move_tracking(
-                frozenset(occupied_ui)
-            )
+                self._gameplay_confirmation_occupied_ui = occupied_ui
+            self._update_reference_move_tracking(occupied_ui)
 
     def _ensure_offline_move_reference(
         self,
@@ -5025,19 +5007,15 @@ class CameraWindow(QMainWindow):
         ):
             return False
         starting_game = LegalGame()
-        if (
+        already_at_start = (
             self._game_mode == "offline-game"
             and self._legal_game.fen == starting_game.fen
             and self._piece_synchronizer.position == starting_game.position
             and not self._piece_side_orientation_needs_detection
-        ):
-            return False
-        if (
-            observed_occupied := frozenset(
-                rotate_square(row, column, -self._board_quarter_turns)
-                for row, column in update.result.occupied_squares
-            )
-        ) != (starting_occupied := starting_occupied_squares()):
+        )
+        observed_occupied = update.result.occupied_squares
+        starting_occupied = starting_occupied_squares()
+        if observed_occupied != starting_occupied:
             missing = starting_occupied - observed_occupied
             unexpected = observed_occupied - starting_occupied
             if (
@@ -5046,11 +5024,7 @@ class CameraWindow(QMainWindow):
                 or unexpected
             ):
                 return False
-            missing_ui = next(iter(missing))
-            missing_camera = rotate_square(
-                *missing_ui,
-                self._board_quarter_turns,
-            )
+            missing_square = next(iter(missing))
             weak_threshold = (
                 (
                     self._occupancy_detector.model.occupancy_threshold
@@ -5059,49 +5033,63 @@ class CameraWindow(QMainWindow):
                 )
                 * _AUTOMATIC_START_WEAK_OCCUPANCY_RATIO
             )
-            if (
-                float(update.result.scores[missing_camera])
-                < weak_threshold
-            ):
+            if float(update.result.scores[missing_square]) < weak_threshold:
                 return False
         if update.state != "stable":
+            if already_at_start:
+                return False
             self._piece_status.setText(
                 "Starting position detected; confirming stability "
                 f"({update.observation_count}/"
                 f"{update.required_observations})."
             )
             return True
-        if self._piece_side_orientation_needs_detection:
-            try:
-                self._board_quarter_turns = (
-                    detect_starting_position_orientation(
-                        self._latest_frame,
-                        self._calibration_result.mapping.camera_grid,
-                        update.result.occupied_squares,
-                        self._board_quarter_turns,
-                    )
-                )
-            except ValueError as error:
-                self._piece_status.setText(
-                    "Standard starting occupancy detected, but the White "
-                    f"side is unresolved: {error}"
-                )
-                return True
-            self._piece_side_orientation_needs_detection = False
-            self._settings.setValue(
-                _BOARD_ORIENTATION_SETTING,
-                self._board_quarter_turns,
+        try:
+            orientation_changed = CameraWindow._resolve_starting_piece_side(self, observed_occupied)
+        except ValueError as error:
+            self._gameplay_occupancy_refresh_pending = True
+            self._piece_status.setText(
+                "Standard starting occupancy detected, but the White "
+                f"side is unresolved: {error}"
             )
-            self._settings.sync()
-            self._refresh_pending_lichess_guidance()
+            return True
+        if already_at_start and not orientation_changed:
+            return False
         self._activate_offline_after_reset = True
         self._automatic_start_reset_recovery = False
-        self._complete_starting_position_reset(starting_occupied_squares())
+        self._complete_starting_position_reset(starting_occupied)
         self._piece_status.setText(
             "Starting position detected automatically; Offline game ready. "
             "White to move."
         )
         return True
+
+    def _resolve_starting_piece_side(
+        self, occupied_ui: frozenset[tuple[int, int]],
+    ) -> bool:
+        frame = self._latest_frame
+        calibration = self._calibration_result
+        if frame is None or calibration is None:
+            raise ValueError("White-side detection requires a calibrated frame.")
+        previous_turns = self._board_quarter_turns
+        was_unresolved = self._piece_side_orientation_needs_detection
+        camera_squares = frozenset(
+            rotate_square(row, column, previous_turns) for row, column in occupied_ui
+        )
+        turns = detect_starting_position_orientation(
+            frame, calibration.mapping.camera_grid, camera_squares, previous_turns,
+        )
+        self._board_quarter_turns = turns
+        self._piece_side_orientation_needs_detection = False
+        if turns != previous_turns:
+            self._occupancy_detector.reset_observations()
+            self._latest_stable_occupied_ui = None
+            self._gameplay_confirmation_occupied_ui = None
+        if was_unresolved or turns != previous_turns:
+            self._settings.setValue(_BOARD_ORIENTATION_SETTING, turns)
+            self._settings.sync()
+            self._refresh_pending_lichess_guidance()
+        return turns != previous_turns
 
     def _update_reference_move_tracking(
         self,
@@ -7868,6 +7856,7 @@ class CameraWindow(QMainWindow):
             return
 
         self._exclusive_board_diagnostic_active = True
+        paused_status = f"Gameplay detection paused during {title.lower()}."
         try:
             if self._calibrator.active:
                 self._cancel_projector_calibration()
@@ -7891,10 +7880,14 @@ class CameraWindow(QMainWindow):
             self._reset_to_start_requested = False
             self._board_widget.set_guidance_move(None)
             self._activate_board_setup_mode()
-            self._reset_occupancy(f"Gameplay detection paused during {title.lower()}.")
+            self._reset_occupancy(paused_status)
             run()
         finally:
             self._exclusive_board_diagnostic_active = False
+            if self._occupancy_status.text() == paused_status:
+                self._occupancy_status.setText(
+                    "Diagnostic closed; waiting for physical board detection."
+                )
 
     def _saved_collection_projection_grid(self) -> tuple[Path, FloatArray] | None:
         index = self._projector_selector.currentIndex()

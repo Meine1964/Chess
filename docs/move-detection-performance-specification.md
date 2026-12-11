@@ -263,6 +263,9 @@ reference are initialized. In normal Offline and Lichess gameplay, after the
 Obstruction AI result is clear, the reference tracker shall receive the
 current frame directly. Ordinary move acceptance, activity, settling, and
 unchanged board observations therefore avoid Board Recognition inference.
+The opt-in [Offline obstruction trial](./chessboard-vision-training-specification.md#121-offline-obstruction-collection-trial)
+uses its board-edge motion gate instead of the AI veto, without changing
+reference-first or legal-move verification.
 
 The Board Recognition occupancy head remains authoritative and shall still run:
 
@@ -288,18 +291,19 @@ label is `empty` only when its latest occupancy score is at least 75% of the
 model threshold and no square outside the 32 starting squares is labelled
 occupied.
 
-When automatic starting-position reset is enabled and the logical Offline game
-is not already at its initial state, ten consecutive reference-first
+When automatic starting-position reset is enabled in Offline play, ten
+consecutive reference-first
 `watching` ticks shall request one full-board stabilization cycle. Activity or
 another on-demand occupancy request resets this countdown. A non-starting
-stable result restarts the ten-tick interval instead of continuing inference;
-an exact starting result performs the existing automatic new-game reset. This
-bounded probe ensures a board that was already present when a clean reference
-was captured is still recognized without restoring continuous inference.
-Starting-position recognition compares this fresh stable occupancy result
-with starting occupancy after orientation mapping. The accepted physical
-position is used only to avoid a redundant reset when the application is
-already authoritatively at the starting position.
+stable result restarts the ten-tick interval instead of continuing inference.
+For a stable starting result, use fresh physical White/Black side evidence
+before accepting or updating the starting reference, even if an orientation
+is saved: a half-turn leaves starting occupancy unchanged. If the side is
+unresolved, report that and keep checking without replacing the game or allowing
+reference-first move processing to skip the check. If confirmed, use the
+verified orientation for the new reference. If the game and board are already
+at the starting position and the confirmed orientation did not change, retain
+the game, reference, and clock rather than resetting them repeatedly.
 
 Obstruction AI, projector safety states, accepted-reference commits, illegal
 correction, move legality, and existing full-board occupancy consumers remain

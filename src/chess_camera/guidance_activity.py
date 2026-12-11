@@ -227,6 +227,10 @@ class BoardEdgeActivityDetector:
         return self._active
 
     @property
+    def armed(self) -> bool:
+        return self._arming_count >= self._arming_observations
+
+    @property
     def observation_count(self) -> int:
         return self._observation_count
 

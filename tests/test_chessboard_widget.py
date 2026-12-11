@@ -973,7 +973,7 @@ def test_main_commands_are_available_from_menus(
         "",
         "Capture raw camera frame",
         "Show physical occupancy only",
-        "Image Explorer...",
+        "Occupation Image Explorer...",
     ]
     game_menu = window.menuBar().actions()[2].menu()
     assert game_menu is not None
@@ -992,15 +992,23 @@ def test_main_commands_are_available_from_menus(
     tools_menu = window.menuBar().actions()[6].menu()
     assert tools_menu is not None
     assert [None if action.isSeparator() else action.text() for action in tools_menu.actions()] == [
-        "Image Explorer...",
-        "Obstruction Image Explorer...",
         "Collect generated positions...",
-        "Select board and piece set...",
-        "Automatic capture interval...",
-        None,
+        "Occupation Image Explorer...",
+        "Capture occupation error",
         "Train occupation AI",
         "Test occupation AI",
+        None,
+        "Collect obstruction images...",
+        "Obstruction Image Explorer...",
+        "Train obstruction AI",
+        "Test obstruction AI",
+        "Offline obstruction trial (collect images)",
+        None,
+        "Select board and piece set...",
+        "Automatic capture interval...",
     ]
+    capture_error = next(action for action in tools_menu.actions() if action.text() == "Capture occupation error")
+    assert capture_error.shortcut().toString() == "Ctrl+Shift+O"
     assert window._settings_action.text() == "Settings..."
     camera_actions = {
         action.text()

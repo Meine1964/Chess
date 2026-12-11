@@ -918,7 +918,7 @@ def test_explicit_offline_selection_opens_pending_recovery_dialog() -> None:
     window._begin_automatic_offline_start_reset.assert_not_called()
 
 
-def test_stable_starting_occupancy_triggers_automatic_reset() -> None:
+def test_stable_starting_occupancy_triggers_automatic_reset(monkeypatch) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -949,6 +949,7 @@ def test_stable_starting_occupancy_triggers_automatic_reset() -> None:
         _complete_starting_position_reset=MagicMock(),
     )
 
+    monkeypatch.setattr(CameraWindow, "_resolve_starting_piece_side", MagicMock(return_value=False))
     detected = CameraWindow._detect_automatic_starting_position(
         window,
         update,
@@ -966,7 +967,7 @@ def test_stable_starting_occupancy_triggers_automatic_reset() -> None:
     )
 
 
-def test_strong_single_false_empty_starting_square_triggers_reset() -> None:
+def test_strong_single_false_empty_starting_square_triggers_reset(monkeypatch) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -1008,6 +1009,7 @@ def test_strong_single_false_empty_starting_square_triggers_reset() -> None:
         _complete_starting_position_reset=MagicMock(),
     )
 
+    monkeypatch.setattr(CameraWindow, "_resolve_starting_piece_side", MagicMock(return_value=False))
     detected = CameraWindow._detect_automatic_starting_position(
         window,
         update,
@@ -1019,7 +1021,7 @@ def test_strong_single_false_empty_starting_square_triggers_reset() -> None:
     )
 
 
-def test_dedicated_start_model_uses_its_own_threshold() -> None:
+def test_dedicated_start_model_uses_its_own_threshold(monkeypatch) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -1049,7 +1051,7 @@ def test_dedicated_start_model_uses_its_own_threshold() -> None:
         _game_mode="offline-game",
         _legal_game=LegalGame(),
         _piece_synchronizer=SimpleNamespace(position={}),
-        _board_quarter_turns=0,
+        _board_quarter_turns=3,
         _piece_side_orientation_needs_detection=False,
         _occupancy_detector=SimpleNamespace(
             model=SimpleNamespace(occupancy_threshold=0.9)
@@ -1061,6 +1063,7 @@ def test_dedicated_start_model_uses_its_own_threshold() -> None:
         _complete_starting_position_reset=MagicMock(),
     )
 
+    monkeypatch.setattr(CameraWindow, "_resolve_starting_piece_side", MagicMock(return_value=False))
     detected = CameraWindow._detect_automatic_starting_position(
         window,
         update,
@@ -1111,13 +1114,28 @@ def test_weak_single_empty_starting_square_does_not_trigger_reset() -> None:
     window._complete_starting_position_reset.assert_not_called()
 
 
-def test_automatic_starting_position_corrects_saved_opposite_side() -> None:
+@pytest.mark.parametrize("physical_turns, already_at_start", [
+    (3, False), (3, True), (1, True), (None, False),
+])
+def test_automatic_starting_position_verifies_saved_white_side(
+    physical_turns: int | None, already_at_start: bool,
+) -> None:
     from types import SimpleNamespace
-    from unittest.mock import MagicMock, patch
+    from unittest.mock import MagicMock
 
-    from src.chess_camera.camera_app import CameraWindow
+    import numpy as np
+
     from src.chess_camera.chess_position import starting_occupied_squares
 
+    frame = np.full((800, 800, 3), 120, dtype=np.uint8)
+    if physical_turns is not None:
+        frame[:, :200] = 230 if physical_turns == 1 else 20
+        frame[:, -200:] = 20 if physical_turns == 1 else 230
+    coordinates = np.linspace(0, 799, 9, dtype=np.float32)
+    grid = np.stack(np.meshgrid(coordinates, coordinates), axis=2)
+    game = LegalGame()
+    if not already_at_start:
+        game.apply_move((6, 4), (4, 4))
     occupied = starting_occupied_squares()
     update = SimpleNamespace(
         state="stable",
@@ -1126,17 +1144,17 @@ def test_automatic_starting_position_corrects_saved_opposite_side() -> None:
     window = SimpleNamespace(
         _automatic_start_reset=True,
         _lichess_game_controller=None,
-        _latest_frame=object(),
+        _latest_frame=frame,
         _calibration_result=SimpleNamespace(
-            mapping=SimpleNamespace(camera_grid=object())
+            mapping=SimpleNamespace(camera_grid=grid)
         ),
         _game_mode="offline-game",
-        _legal_game=LegalGame(),
-        _piece_synchronizer=SimpleNamespace(
-            position=LegalGame().position
-        ),
-        _piece_side_orientation_needs_detection=True,
-        _board_quarter_turns=0,
+        _legal_game=game,
+        _piece_synchronizer=SimpleNamespace(position=game.position),
+        _piece_side_orientation_needs_detection=False,
+        _board_quarter_turns=1,
+        _occupancy_detector=MagicMock(),
+        _gameplay_occupancy_refresh_pending=False,
         _settings=MagicMock(),
         _refresh_pending_lichess_guidance=MagicMock(),
         _activate_offline_after_reset=False,
@@ -1146,17 +1164,23 @@ def test_automatic_starting_position_corrects_saved_opposite_side() -> None:
         _complete_starting_position_reset=MagicMock(),
     )
 
-    with patch(
-        "src.chess_camera.camera_app.detect_starting_position_orientation",
-        return_value=2,
-    ):
-        detected = CameraWindow._detect_automatic_starting_position(
-            window,
-            update,
-        )
-
+    detected = CameraWindow._detect_automatic_starting_position(window, update)
+    if physical_turns is None:
+        assert detected is True
+        assert window._gameplay_occupancy_refresh_pending is True
+        assert "side is unresolved" in window._piece_status.setText.call_args.args[0]
+        assert window._board_quarter_turns == 1
+        window._complete_starting_position_reset.assert_not_called()
+        window._settings.setValue.assert_not_called()
+        return
+    if physical_turns == 1:
+        assert detected is False
+        window._complete_starting_position_reset.assert_not_called()
+        window._settings.setValue.assert_not_called()
+        return
     assert detected is True
-    assert window._board_quarter_turns == 2
+    assert window._board_quarter_turns == 3
+    window._occupancy_detector.reset_observations.assert_called_once_with()
     assert window._piece_side_orientation_needs_detection is False
     window._settings.setValue.assert_called_once()
     window._settings.sync.assert_called_once_with()
@@ -1563,12 +1587,14 @@ def test_reference_first_gameplay_retains_occupancy_through_confirmation() -> No
     ]
 
 
-def test_reference_first_gameplay_periodically_probes_automatic_start() -> None:
+@pytest.mark.parametrize("already_at_start", [False, True])
+def test_reference_first_gameplay_periodically_probes_automatic_start(already_at_start: bool) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     game = LegalGame()
-    game.apply_move((6, 4), (4, 4))
+    if not already_at_start:
+        game.apply_move((6, 4), (4, 4))
     tracker = SimpleNamespace(
         initialized=True,
         last_state="watching",
@@ -1610,7 +1636,8 @@ def test_reference_first_gameplay_periodically_probes_automatic_start() -> None:
     window._occupancy_detector.reset_observations.assert_called_once_with()
 
 
-def test_stable_gameplay_occupancy_updates_reference_tracker() -> None:
+@pytest.mark.parametrize("turns", range(4))
+def test_stable_gameplay_occupancy_updates_reference_tracker(turns: int) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -1666,7 +1693,7 @@ def test_stable_gameplay_occupancy_updates_reference_tracker() -> None:
         _obstruction_blocks=MagicMock(return_value=False),
         _run_reference_first_gameplay_tick=MagicMock(return_value=False),
         _occupancy_detector=detector,
-        _board_quarter_turns=0,
+        _board_quarter_turns=turns,
         _board_illumination_percent=20,
         _piece_side_orientation_needs_detection=False,
         _board_widget=MagicMock(),
@@ -1690,6 +1717,8 @@ def test_stable_gameplay_occupancy_updates_reference_tracker() -> None:
     CameraWindow._update_occupancy(window)
 
     assert not window._gameplay_occupancy_refresh_pending
+    detector.observe.assert_called_once_with(frame, grid, turns)
+    window._board_widget.set_occupied_squares.assert_called_once_with(frozenset({(2, 0)}))
     assert window._gameplay_confirmation_occupied_ui == frozenset({(2, 0)})
     window._update_reference_move_tracking.assert_called_once_with(
         frozenset({(2, 0)})
@@ -1879,6 +1908,9 @@ def test_generated_collection_disconnects_and_pauses_play_before_opening() -> No
     window._activate_board_setup_mode.side_effect = (
         lambda: CameraWindow._activate_board_setup_mode(window)
     )
+    window._occupancy_status.text.return_value = (
+        "Gameplay detection paused during generated-position collection."
+    )
 
     def collect() -> None:
         assert window._game_mode == "diagnostic"
@@ -1901,6 +1933,43 @@ def test_generated_collection_disconnects_and_pauses_play_before_opening() -> No
     assert not window._exclusive_board_diagnostic_active
     assert window._game_mode == "diagnostic"
     assert window._legal_game.fen == saved_fen
+    window._occupancy_status.setText.assert_called_with(
+        "Diagnostic closed; waiting for physical board detection."
+    )
+
+
+def test_missing_obstruction_model_reports_why_recognition_is_paused() -> None:
+    from unittest.mock import MagicMock
+
+    window = MagicMock()
+    error = "Obstruction AI model is unavailable"
+    window._obstruction_detector.observe.side_effect = ValueError(error)
+
+    assert CameraWindow._obstruction_blocks(window)
+    assert window._obstruction_blocking is True
+    window._occupancy_status.setText.assert_called_once_with(
+        f"Physical recognition paused: {error}"
+    )
+
+
+def test_offline_obstruction_trial_uses_motion_without_changing_normal_gate() -> None:
+    from unittest.mock import MagicMock
+
+    window = MagicMock()
+    window._game_mode = "offline-game"
+    window._lichess_game_controller = None
+    observation = window._vision_tools.observe_offline_trial
+    observation.side_effect = [True, False]
+    window._obstruction_detector.observe.side_effect = ValueError("No gameplay model installed.")
+
+    assert CameraWindow._obstruction_blocks(window)
+    window._reference_move_tracker.reset_activity.assert_called_once()
+    assert not CameraWindow._obstruction_blocks(window)
+    window._obstruction_detector.observe.assert_not_called()
+    window._lichess_game_controller = MagicMock()
+    assert CameraWindow._obstruction_blocks(window)
+    window._obstruction_detector.observe.assert_called_once()
+    assert observation.call_count == 2  # A connected game never uses the trial.
 
 
 def test_start_offline_from_current_position_waits_for_first_move() -> None:

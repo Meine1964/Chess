@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QPoint, QProcess, QSettings, Qt
 from PySide6.QtGui import QContextMenuEvent, QTextCursor
-from PySide6.QtTest import QSignalSpy, QTest
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -27,15 +27,19 @@ from src.chess_camera.board_recognition import (
     prepare_board_input,
 )
 from src.chess_camera.chessboard_widget import LICHESS_DARK, LICHESS_LIGHT, rotate_square
+from src.chess_camera.legal_game import LegalGame
+from src.chess_camera.model_installation import activate_gameplay_model, gameplay_model_path
 from src.chess_camera.obstruction_ai import (
     ObstructionAiModel,
     prepare_obstruction_input,
 )
 from src.chess_camera.projector import (
+    PROJECTED_FOREGROUND,
     PROJECTED_ILLEGAL_MOVE,
     PROJECTED_LEGAL_MOVE,
     ProjectorWindow,
 )
+from src.chess_camera.reference_move_tracker import ReferenceMoveTracker
 from src.chess_camera import whole_board_tools
 from src.chess_camera.whole_board_data import (
     CANONICAL_IMAGE_SIZE,
@@ -51,18 +55,24 @@ from src.chess_camera.whole_board_data import (
 from src.chess_camera.whole_board_tools import (
     GeneratedPositionCollector,
     ImageExplorer,
+    ObstructionCollector,
+    ObstructionTest,
     OccupationTest,
     WholeBoardVisionTools,
     _training_image,
 )
 from scripts.directml_training import ObstructionVisionNet, WholeBoardVisionNet
+from scripts.gameplay_holdout import reserve_holdout, score_board, score_obstruction
 from scripts.train_board_recognition import (
     _partition_captures,
     board_loss,
     prepare_records,
     select_binary_threshold,
 )
-from scripts.train_obstruction_detector import select_safe_threshold
+from scripts.train_obstruction_detector import (
+    _partition_captures as partition_obstruction_captures,
+    select_safe_threshold,
+)
 
 
 def camera_frame_and_grid():
@@ -137,24 +147,86 @@ def test_occupation_test_uses_post_settle_frames_and_projects_mapped_squares() -
         projector.close()
 
 
-def test_training_window_is_nonmodal_and_can_reopen_or_cancel(tmp_path, monkeypatch) -> None:
+def test_obstruction_test_projects_dot_at_the_oriented_h_file_midpoint() -> None:
+    app = QApplication.instance() or QApplication([])
+    frame, grid = camera_frame_and_grid()
+    projector = ProjectorWindow()
+    projector.resize(640, 640)
+    projector.set_projector_grid(grid)
+    projector.set_edge_activity_indicator(True)
+    projector.show()
+    app.processEvents()
+    parent = QWidget()
+    parent._projector_window = projector
+    parent._latest_frame = frame
+    parent._calibration_result = SimpleNamespace(mapping=SimpleNamespace(camera_grid=grid))
+    parent._board_quarter_turns = 0
+    model = MagicMock()
+    model.predict.return_value = 0.94
+    model.classify.return_value = "obstructed"
+    dialog = ObstructionTest(parent, model)
+    try:
+        dialog.start()
+        baseline = projector.grab().toImage()
+        assert baseline.pixelColor(500, 340) != PROJECTED_FOREGROUND
+        dialog._step()
+        model.predict.assert_not_called()
+        centres = ((500, 320), (320, 500), (140, 320), (320, 140))
+        for turns, centre in enumerate(centres):
+            parent._board_quarter_turns = turns
+            parent._latest_frame = frame.copy()
+            dialog._step()
+            painted = projector.grab().toImage()
+            assert [
+                point for point in centres if painted.pixelColor(*point) == PROJECTED_FOREGROUND
+            ] == [centre]
+            assert "obstructed (94%)" in dialog._status.text()
+            dialog._step()
+            assert projector.grab().toImage() == baseline
+            dialog._step()
+        for decision in ("clear", "unknown"):
+            model.classify.return_value = decision
+            parent._latest_frame = frame.copy()
+            dialog._step()
+            assert projector.grab().toImage() == baseline
+            dialog._step()
+            dialog._step()
+        model.classify.return_value = "obstructed"
+        parent._latest_frame = frame.copy()
+        dialog._step()
+        assert projector.grab().toImage().pixelColor(*centres[-1]) == PROJECTED_FOREGROUND
+        dialog.clear()
+        assert projector.grab().toImage().pixelColor(*centres[-1]) != PROJECTED_FOREGROUND
+        assert not dialog._timer.isActive()
+    finally:
+        dialog.clear()
+        projector.close()
+
+
+@pytest.mark.parametrize("task", ["occupation", "obstruction"])
+def test_training_window_is_nonmodal_and_can_reopen_or_cancel(tmp_path, monkeypatch, task) -> None:
     app = QApplication.instance() or QApplication([])
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    (scripts / "train_board_recognition.py").write_text(
+    script = "train_board_recognition" if task == "occupation" else "train_obstruction_detector"
+    (scripts / f"{script}.py").write_text(
         "import time\ntime.sleep(30)\n", encoding="utf-8",
     )
     models = tmp_path / "models"
     monkeypatch.setattr(whole_board_tools, "_PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(whole_board_tools, "_TEST_MODELS", models)
+    monkeypatch.setattr(whole_board_tools, "_OBSTRUCTION_TEST_MODELS", models)
     parent = QWidget()
     parent.show()
     tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
     tools.window = parent
     tools.board_dataset = SimpleNamespace(root=tmp_path)
+    tools.obstruction_dataset = SimpleNamespace(root=tmp_path)
     tools._training_dialog = None
     tools._diagnostic_dialog = None
-    tools.train_occupation()
+    start = tools.train_occupation if task == "occupation" else tools.train_obstruction
+    other = tools.train_obstruction if task == "occupation" else tools.train_occupation
+    start()
     dialog = tools._training_dialog
     assert dialog is not None
     try:
@@ -165,14 +237,14 @@ def test_training_window_is_nonmodal_and_can_reopen_or_cancel(tmp_path, monkeypa
         dialog.close()
         assert not dialog.isVisible()
         assert dialog._process.state() == QProcess.ProcessState.Running
-        tools.train_occupation()
+        other()
         assert tools._training_dialog is dialog
         assert dialog.isVisible()
         assert dialog._process.processId() == pid
 
-        finished = QSignalSpy(dialog._process.finished)
         dialog._button.click()
-        assert finished.count() or finished.wait(5000)
+        if dialog._process.state() != QProcess.ProcessState.NotRunning:
+            assert dialog._process.waitForFinished(5000)
         assert "Training cancelled" in dialog._status.text()
         assert not list(models.iterdir())
         dialog._button.click()
@@ -208,6 +280,284 @@ def test_occupation_candidate_is_published_only_after_inference(tmp_path, monkey
     assert (new / "board-recognition.onnx").read_bytes() == b"candidate"
     assert (new / "board-recognition.json").is_file()
     assert (previous / "board-recognition.onnx").read_bytes() == b"prior model"
+
+
+def test_obstruction_candidate_is_published_only_after_inference(tmp_path, monkeypatch) -> None:
+    staging = tmp_path / ".training"
+    staging.mkdir()
+    candidate = staging / "obstruction-detection.onnx"
+    candidate.write_bytes(b"candidate")
+    destination = tmp_path / "published"
+    model = MagicMock()
+    factory = MagicMock(return_value=model)
+    monkeypatch.setattr(whole_board_tools, "ObstructionAiModel", factory)
+    model.predict.side_effect = ValueError("invalid graph")
+    with pytest.raises(ValueError, match="invalid graph"):
+        whole_board_tools._publish_obstruction_candidate(staging, destination)
+    assert not destination.exists()
+
+    model.predict.side_effect = None
+    model.predict.return_value = 0.75
+    whole_board_tools._publish_obstruction_candidate(staging, destination)
+    factory.assert_called_with(candidate)
+    model.classify.assert_called_once_with(0.75)
+    assert (destination / candidate.name).read_bytes() == b"candidate"
+
+
+def test_obstruction_training_keeps_frozen_sessions_out_of_training(tmp_path) -> None:
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    image = np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8)
+
+    def save(session, label):
+        return dataset.save_obstruction_capture(
+            image, label, verification_status="verified", capture_type="diagnostic",
+            frame_timestamp="2026-12-10T12:00:00+00:00",
+            session_id=session, board_id=1, piece_set_id=1,
+        )
+
+    save("b", "clear")
+    save("c", "obstructed")
+    save("c", "clear")
+    with pytest.raises(ValueError, match="Validation requires verified clear and obstructed"):
+        partition_obstruction_captures(dataset)
+    assert not dataset.partition_ids("obstruction", "validation")
+    save("b", "obstructed")
+    _, first_validation = partition_obstruction_captures(dataset)
+    added_training = save("a", "clear")
+    added_same_session = save("b", "obstructed")
+    test_capture = save("d", "clear")
+    added_same_test_session = save("d", "obstructed")
+    dataset.freeze_partition("obstruction", "test", [test_capture])
+    training, validation = partition_obstruction_captures(dataset)
+    assert validation == first_validation
+    assert added_training in {capture.capture_id for capture in training}
+    assert not {added_same_session, test_capture, added_same_test_session} & {
+        capture.capture_id for capture in training + validation
+    }
+
+
+@pytest.mark.parametrize("task, stem", [
+    ("occupation", "board-recognition"), ("obstruction", "obstruction-detection"),
+])
+def test_training_only_activates_passing_published_model(tmp_path, monkeypatch, task, stem) -> None:
+    app = QApplication.instance() or QApplication([])
+    root = tmp_path / f"{stem}-test"
+    monkeypatch.setattr(whole_board_tools, "_TEST_MODELS", root)
+    monkeypatch.setattr(whole_board_tools, "_OBSTRUCTION_TEST_MODELS", root)
+    default = tmp_path / f"{stem}.onnx"
+    assert gameplay_model_path(default) == default
+    parent = QWidget()
+    model = MagicMock()
+    grid = np.zeros((8, 8), np.float32)
+    model.predict.return_value = BoardProbabilities(grid, grid)
+    monkeypatch.setattr(whole_board_tools, "BoardRecognitionModel", lambda _path: model)
+    monkeypatch.setattr(whole_board_tools, "ObstructionAiModel", lambda _path: model)
+    original = default
+    for passed in (False, True, False):
+        dialog = whole_board_tools._VisionTraining(parent, tmp_path, task)
+        staging = root / next(path.name for path in root.glob(".training-*"))
+        candidate = staging / default.name
+        candidate.write_bytes(b"onnx")
+        candidate.with_suffix(".json").write_text("{}", encoding="utf-8")
+        candidate.with_suffix(".evaluation.json").write_text(
+            json.dumps({"passed": passed, "message": "Holdout result."}), encoding="utf-8",
+        )
+        dialog._process_finished(0, QProcess.ExitStatus.NormalExit)
+        published = whole_board_tools._latest_candidate(root, "training") / default.name
+        assert published.is_file()
+        if passed:
+            original = published
+            assert "Restart" in dialog._status.text()
+        else:
+            assert "Gameplay model unchanged" in dialog._status.text()
+        assert gameplay_model_path(default) == original
+    parent.close()
+    app.processEvents()
+
+
+def test_holdout_reserves_only_independent_sessions_and_scores_false_clears(tmp_path) -> None:
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    image = np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8)
+    for session in ("a", "b", "c"):
+        for label in ("clear", "obstructed"):
+            dataset.save_obstruction_capture(
+                image, label, verification_status="verified", capture_type="diagnostic",
+                frame_timestamp="2026-12-10T12:00:00+00:00",
+                session_id=session, board_id=1, piece_set_id=1,
+            )
+    training, validation = partition_obstruction_captures(dataset)
+    assert reserve_holdout(dataset, "obstruction", training)
+    ids = dataset.partition_ids("obstruction", "test")
+    heldout = sorted(
+        (capture for capture in training if capture.capture_id in ids),
+        key=lambda capture: str(capture.obstruction_label),
+    )
+    assert {capture.session_id for capture in heldout} == {"c"}
+    remaining, still_validation = partition_obstruction_captures(dataset)
+    assert {capture.session_id for capture in remaining} == {"b"}
+    assert still_validation == validation
+    model = MagicMock()
+    model.classify.side_effect = ["clear", "clear"]
+    passed, message = score_obstruction(model, dataset, heldout)
+    assert not passed
+    assert "false clears 1" in message
+    model.classify.side_effect = ["clear", "obstructed"]
+    assert score_obstruction(model, dataset, heldout)[0]
+
+
+def test_board_holdout_requires_confident_occupancy_and_colour(tmp_path) -> None:
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    dataset.save_board_capture(
+        np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8),
+        {(0, 0): "K"}, requested_position=None,
+        verification_status="verified", training_mask=[True] * 64,
+        capture_type="generated", frame_timestamp="2026-12-10T12:00:00+00:00",
+        session_id="holdout", board_id=1, piece_set_id=1,
+    )
+    captures = dataset.captures("board")
+    occupancy = np.zeros((8, 8), np.float32)
+    white = occupancy.copy()
+    occupancy[0, 0] = 1.0
+    white[0, 0] = 1.0
+    model = MagicMock(
+        occupancy_threshold=0.5, occupancy_uncertainty=0.05, colour_confidence_threshold=0.9,
+    )
+    model.predict.return_value = BoardProbabilities(occupancy, white)
+    assert score_board(model, dataset, captures)[0]
+    occupancy[0, 1] = 0.49
+    passed, message = score_board(model, dataset, captures)
+    assert not passed
+    assert "exact boards 0/1" in message
+    occupancy[0, 1] = 0.0
+    white[0, 0] = 0.85
+    passed, message = score_board(model, dataset, captures)
+    assert not passed
+    assert "colour coverage 0.0%" in message
+
+
+def test_offline_trial_captures_short_reach_without_trusting_obstruction_ai(tmp_path) -> None:
+    _, grid = camera_frame_and_grid()
+    quiet = np.full((640, 640, 3), 110, np.uint8)
+    entry, handling = quiet.copy(), quiet.copy()
+    entry[115:205, 230:340] = 20
+    handling[115:310, 230:340] = 20
+    trial = whole_board_tools._OfflineObstructionTrial()
+    trial.model = MagicMock()
+    trial.model.classify.return_value = "obstructed"
+    first = quiet.copy()
+    assert trial.observe(first, grid, 0)[0]
+    for _ in range(10):
+        assert trial.observe(first, grid, 0)[0]
+    for _ in range(9):
+        blocking, advisory, _ = trial.observe(quiet.copy(), grid, 0)
+    assert not blocking
+    assert advisory == "AI says obstructed"
+    assert trial.observe(entry, grid, 0)[0]
+    assert trial.observe(handling, grid, 0)[0]
+    for _ in range(2):
+        assert trial.observe(quiet.copy(), grid, 0)[0]
+    blocking, _, samples = trial.observe(quiet.copy(), grid, 0)
+    assert not blocking
+    assert [phase for phase, _ in samples] == ["entry", "handling", "quiet"]
+    assert samples[1][1].image is handling
+
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    whole_board_tools._save_trial_frames(dataset, samples, grid, 0, "offline-game", 1, 1, 20)
+    captures = dataset.captures("obstruction")
+    assert {capture.metadata["reach_phase"] for capture in captures} == {"entry", "handling", "quiet"}
+    assert len({capture.metadata["reach_id"] for capture in captures}) == 1
+    assert {(c.obstruction_label, c.verification_status, c.session_id) for c in captures} == {
+        ("unknown", "unverified", "offline-game"),
+    }
+
+
+@pytest.mark.parametrize("lichess", [False, True])
+def test_capture_occupation_error_saves_physical_fen_and_requires_review(
+    tmp_path, monkeypatch, lichess: bool,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    warning = MagicMock()
+    monkeypatch.setattr(QMessageBox, "warning", warning)
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(2, STANDARD_EQUIPMENT_INVENTORY)
+    frame, grid = camera_frame_and_grid()
+    game = LegalGame()
+    game.apply_move((6, 4), (4, 4))
+    fen = game.fen
+    displayed = (set(game.position) - {(4, 4)}) | {(3, 5)}
+    status = MagicMock()
+    window = SimpleNamespace(
+        _lichess_game_controller=(
+            SimpleNamespace(physical_position=game.position, physical_fen=fen, server_fen=LegalGame().fen)
+            if lichess else None
+        ),
+        _exclusive_board_diagnostic_active=False,
+        _game_mode="diagnostic" if lichess else "offline-game",
+        _reference_move_tracker=SimpleNamespace(initialized=True),
+        _camera_geometry_ready=True,
+        _latest_frame=frame,
+        _calibration_result=SimpleNamespace(mapping=SimpleNamespace(camera_grid=grid)),
+        _calibrator=SimpleNamespace(active=False),
+        _board_orientation_needs_detection=False,
+        _piece_side_orientation_needs_detection=False,
+        _board_quarter_turns=1,
+        _legal_game=LegalGame() if lichess else game,
+        _board_widget=SimpleNamespace(occupied_squares=displayed),
+        _projector_window=SimpleNamespace(output_mode="black"),
+        _board_illumination_percent=20,
+        statusBar=lambda: status,
+    )
+    tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
+    tools.window = window
+    tools.board_dataset = dataset
+    tools.session_id = "game-session"
+    tools.board_id = 1
+    tools.piece_set_id = 2
+    tools.capture_occupation_error()
+    warning.assert_not_called()
+    status.showMessage.assert_called_once()
+    [capture] = dataset.captures("board")
+    assert capture.fen_piece_placement == fen.split()[0]
+    assert capture.metadata["accepted_game_fen"] == fen
+    assert capture.session_id == "game-session"
+    assert capture.verification_status == "unverified"
+    assert not prepare_records(dataset, [capture])
+    expected_image = canonical_board_image(frame, grid, 1)
+    saved_image = dataset.image(capture)
+    assert saved_image.shape == expected_image.shape
+    assert np.mean(np.abs(saved_image.astype(np.int16) - expected_image)) < 2
+
+    explorer = ImageExplorer(dataset, parent, capture_id=capture.capture_id)
+    assert explorer._board.reconciliation_squares == {(4, 4), (3, 5)}
+    explorer._set_square_piece((4, 4), None)
+    explorer._set_square_piece((3, 5), "P")
+    [edited] = dataset.captures("board")
+    assert edited.verification_status == "unverified"
+    explorer._accept_image.click()
+    [accepted] = dataset.captures("board")
+    assert accepted.verification_status == "verified"
+    assert accepted.fen_piece_placement != capture.fen_piece_placement
+    assert accepted.metadata["accepted_game_fen"] == fen
+    assert game.fen == fen
+    assert len(prepare_records(dataset, [accepted])) == 1
+    explorer.close()
+    parent.close()
+    app.processEvents()
+
+    window._camera_geometry_ready = False
+    tools.capture_occupation_error()
+    warning.assert_called_once()
+    assert dataset.captures("board") == [accepted]
 
 
 def test_retraining_preserves_validation_sessions_when_captures_are_added(tmp_path) -> None:
@@ -409,17 +759,26 @@ def test_generated_capture_saves_for_training_and_capture_only_advances(
     assert projector.output_mode == "training_position"
     projector.show_training_position.assert_called_with(((3, 4, "BQ"),))
 
+    start = buttons["Standard starting position"]
+    start.click()
+    assert dataset.captures("board") == [record]
+    [projected] = projector.show_training_position.call_args.args
+    assert len(projected) == 32
+    assert {(0, 4, "BK"), (7, 4, "WK"), (1, 0, "BP"), (6, 0, "WP")} <= set(projected)
     buttons["Capture and review"].click()
+    assert not start.isEnabled()
     window._latest_frame = frame.copy()
     collector._capture_timer.stop()
     collector._capture()
     reviewed = next(item for item in dataset.captures() if item.capture_id != record.capture_id)
     assert reviewed.verification_status == "verified"
     assert reviewed.metadata["illumination_level"] == 35
+    assert reviewed.requested_fen_piece_placement == reviewed.fen_piece_placement
+    assert reviewed.fen_piece_placement == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
     assert random_illumination.call_args_list == [((10, 60), {})] * 3
     assert all(reviewed.training_mask)
     tools.show_explorer.assert_called_once_with(capture_id=reviewed.capture_id)
-    assert collector._position == following
+    assert start.isEnabled()
     assert projector.output_mode == "black"
 
     window._calibration_result = None
@@ -876,7 +1235,113 @@ def test_generated_positions_change_at_least_sixteen_occupied_squares() -> None:
     assert started_sparse and advanced_to_sparse
 
 
-def test_explorer_autosaves_obstruction_label_on_enter(tmp_path) -> None:
+@pytest.mark.parametrize("projected", [False, True])
+def test_obstruction_collector_saves_labelled_burst_and_undoes_one_image(
+    tmp_path, monkeypatch, projected: bool,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(2, STANDARD_EQUIPMENT_INVENTORY)
+    frame, grid = checkerboard_frame_and_grid()
+    projector = SimpleNamespace(
+        isVisible=lambda: projected,
+        output_mode="black",
+        effective_board_illumination_percent=24,
+    )
+    projector.set_board_illumination_percent = lambda value: setattr(
+        projector, "effective_board_illumination_percent", value,
+    )
+    monkeypatch.setattr(whole_board_tools, "randint", lambda minimum, maximum: 30)
+    tone = MagicMock()
+    monkeypatch.setattr(ObstructionCollector, "_play_capture_tone", tone)
+    window = SimpleNamespace(
+        _latest_frame=frame,
+        _calibration_result=SimpleNamespace(mapping=SimpleNamespace(camera_grid=grid)),
+        _camera_geometry_ready=True,
+        _board_quarter_turns=0,
+        _projector_window=projector,
+        _board_illumination_percent=24,
+    )
+    tools = SimpleNamespace(
+        window=window, obstruction_dataset=dataset, board_id=1, piece_set_id=2,
+    )
+    collector = ObstructionCollector(tools, parent)
+
+    def tick() -> None:
+        assert collector._timer.isActive()
+        collector._timer.stop()
+        collector._timer.timeout.emit()
+
+    collector._clear.click()
+    window._latest_frame = frame.copy()
+    tick()
+    [clear] = dataset.captures("obstruction")
+    assert clear.obstruction_label == "clear"
+
+    collector._obstructed.click()
+    assert collector._timer.interval() == 1000
+    for remaining in (2, 1):
+        tick()
+        assert f"in {remaining}" in collector._status.text()
+        assert dataset.captures("obstruction") == [clear]
+    for value in (80, 120, 160):
+        assert collector._timer.interval() == 1000
+        window._latest_frame = np.full_like(frame, value)
+        tick()
+
+    captures = dataset.captures("obstruction")
+    assert len(captures) == 4
+    assert tone.call_count == len(captures)
+    assert {capture.session_id for capture in captures} == {clear.session_id}
+    assert all(capture.verification_status == "verified" for capture in captures)
+    assert all((capture.board_id, capture.piece_set_id) == (1, 2) for capture in captures)
+    assert [item.metadata["illumination_level"] for item in captures] == (
+        [30, 31, 30, 31] if projected else [0] * 4
+    )
+    assert projector.effective_board_illumination_percent == 24
+    obstructed = [item for item in captures if item.obstruction_label == "obstructed"]
+    assert [int(dataset.image(item)[0, 0, 0]) for item in obstructed] == [80, 120, 160]
+    assert "1 clear, 3 obstructed" in collector._counts.text()
+    collector._undo.click()
+    assert "1 clear, 2 obstructed" in collector._counts.text()
+    assert dataset.captures("obstruction") == captures[:-1]
+
+    collector._clear.click()
+    tick()
+    assert "No fresh frame" in collector._status.text()
+    assert dataset.captures("obstruction") == captures[:-1]
+    assert projector.effective_board_illumination_percent == 24
+    if projected:
+        collector._clear.click()
+        projector.effective_board_illumination_percent = 0
+        window._latest_frame = frame.copy()
+        tick()
+        assert "illumination was interrupted" in collector._status.text()
+        assert dataset.captures("obstruction") == captures[:-1]
+        assert projector.effective_board_illumination_percent == 24
+    collector._obstructed.click()
+    tick()
+    tick()
+    if projected:
+        assert projector.effective_board_illumination_percent != 24
+    collector.reject()
+    assert not collector._timer.isActive()
+    assert tone.call_count == len(captures)
+    assert projector.effective_board_illumination_percent == 24
+
+    reopened = ObstructionCollector(tools, parent)
+    reopened._clear.click()
+    window._latest_frame = frame.copy()
+    reopened._timer.stop()
+    reopened._timer.timeout.emit()
+    assert len({item.session_id for item in dataset.captures("obstruction")}) == 2
+    reopened.reject()
+    app.processEvents()
+
+
+def test_explorer_autosaves_obstruction_dropdown_selection(tmp_path) -> None:
     app = QApplication.instance() or QApplication([])
     parent = QWidget()
     dataset = WholeBoardDataset.create(tmp_path)
@@ -901,16 +1366,96 @@ def test_explorer_autosaves_obstruction_label_on_enter(tmp_path) -> None:
     explorer.show()
     app.processEvents()
     assert "Save label" not in {button.text() for button in explorer.findChildren(QPushButton)}
-    explorer._fen.setFocus()
-    explorer._fen.selectAll()
-    QTest.keyClicks(explorer._fen, "clear")
+    choice = explorer._obstruction_choice
+    assert not choice.isEditable()
+    assert [choice.itemText(i) for i in range(choice.count())] == [
+        "Obstructed", "Not obstructed",
+    ]
+    assert choice.currentIndex() == -1
+    assert choice.placeholderText() == "Unlabelled"
+    assert not choice.styleSheet()
     assert dataset.captures("obstruction")[0].obstruction_label == "unknown"
-    QTest.keyClick(explorer._fen, Qt.Key.Key_Return)
 
-    capture = dataset.captures("obstruction")[0]
-    assert capture.obstruction_label == "clear"
-    assert capture.verification_status == "verified"
-    assert explorer.isVisible()
+    for label in ("clear", "obstructed"):
+        index = choice.findData(label)
+        choice.setCurrentIndex(index)
+        choice.activated.emit(index)
+        painted = choice.grab().toImage()
+        background = painted.pixelColor(painted.width() // 2, painted.height() // 2)
+        if label == "clear":
+            assert background.green() > max(background.red(), background.blue()) + 25
+        else:
+            assert background.red() > max(background.green(), background.blue()) + 25
+        [capture] = dataset.captures("obstruction")
+        assert capture.obstruction_label == label
+        assert capture.verification_status == "verified"
+    explorer.close()
+    reopened = ImageExplorer(dataset, parent, task="obstruction", capture_id=capture_id)
+    assert reopened._obstruction_choice.currentText() == "Obstructed"
+    reopened.close()
+
+
+def test_obstruction_explorer_keyboard_review_advances_only_after_save(tmp_path, monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    image = np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8)
+    for _ in range(3):
+        dataset.save_obstruction_capture(
+            image, "unknown", verification_status="unverified",
+            capture_type="diagnostic", frame_timestamp="2026-12-10T12:00:00+00:00",
+            session_id="run", board_id=1, piece_set_id=1,
+        )
+    explorer = ImageExplorer(dataset, parent, task="obstruction")
+    explorer.show()
+    app.processEvents()
+    first = next(
+        button for button in explorer.findChildren(QPushButton) if button.text() == "First image"
+    )
+    first.click()
+    assert explorer._index == 0
+    choice = explorer._obstruction_choice
+    choice.setFocus()
+    QTest.keyClick(choice, Qt.Key.Key_Right)
+    assert explorer._index == 1
+    QTest.keyClick(choice, Qt.Key.Key_Left)
+    assert explorer._index == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            dataset, "review_obstruction_capture",
+            MagicMock(side_effect=sqlite3.OperationalError("database is locked")),
+        )
+        QTest.keyClick(choice, Qt.Key.Key_N)
+        assert explorer._index == 0
+        assert "database is locked" in explorer._edit_state.text()
+    QTest.keyClick(choice, Qt.Key.Key_N)
+    assert explorer._index == 1
+    QTest.keyClick(choice, Qt.Key.Key_O)
+    assert explorer._index == 2
+    QTest.keyClick(choice, Qt.Key.Key_N)
+    assert explorer._index == 2
+    assert [item.obstruction_label for item in dataset.captures("obstruction")] == [
+        "clear", "obstructed", "clear",
+    ]
+    first.click()
+    assert explorer._index == 0
+    captures = dataset.captures("obstruction")
+    confirm_delete = MagicMock(return_value=QMessageBox.StandardButton.Cancel)
+    monkeypatch.setattr(QMessageBox, "question", confirm_delete)
+    explorer._notes.setFocus()
+    QTest.keyClick(explorer._notes, Qt.Key.Key_Delete)
+    confirm_delete.assert_not_called()
+    assert dataset.captures("obstruction") == captures
+    choice.setFocus()
+    explorer._delete.click()
+    confirm_delete.assert_called_once()
+    assert dataset.captures("obstruction") == captures
+    confirm_delete.reset_mock()
+    QTest.keyClick(choice, Qt.Key.Key_Delete)
+    confirm_delete.assert_not_called()
+    assert dataset.captures("obstruction") == captures[1:]
     explorer.close()
 
 
@@ -945,7 +1490,7 @@ def test_board_model_returns_spatial_heads_and_detector_stabilizes(
         def forward(self, _names):
             occupancy = np.full((1, 1, 8, 8), -3.0, np.float32)
             occupancy[0, 0, 0, 0] = 3.0
-            return occupancy, np.zeros((1, 1, 8, 8), np.float32)
+            return occupancy, np.full((1, 1, 8, 8), 3.0, np.float32)
 
     monkeypatch.setattr(
         "src.chess_camera.board_recognition.cv2.dnn.readNetFromONNX",
@@ -978,6 +1523,16 @@ def test_board_model_returns_spatial_heads_and_detector_stabilizes(
     result = detector.observe(frame, grid).result
     assert result is not None
     assert result.occupied_squares == frozenset({(0, 0)})
+
+    published = tmp_path / "board-test" / ("1-" + "a" * 32) / model_path.name
+    published.parent.mkdir(parents=True)
+    model_path.rename(published)
+    model_path.with_suffix(".json").rename(published.with_suffix(".json"))
+    activate_gameplay_model(published)
+    monkeypatch.setattr("src.chess_camera.board_recognition.DEFAULT_MODEL_PATH", model_path)
+    colours = ReferenceMoveTracker().classify_piece_colors(frame, grid, 0, {(0, 0)})
+    assert colours[(0, 0)].label == "white"
+    assert BoardRecognitionDetector().model.model_digest == model.model_digest
 
 
 def test_obstruction_model_uses_unmasked_rgb_current_image(

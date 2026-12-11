@@ -16,6 +16,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from scripts.directml_training import DirectmlAdam, WholeBoardVisionNet
+from scripts.gameplay_holdout import report_holdout, reserve_holdout
 from src.chess_camera.board_recognition import (
     DEFAULT_MODEL_PATH,
     MODEL_CHANNELS,
@@ -123,7 +124,7 @@ def _validation_sessions(captures: Sequence[StoredCapture]) -> frozenset[str]:
 def _partition_captures(
     dataset: WholeBoardDataset,
 ) -> tuple[list[StoredCapture], list[StoredCapture]]:
-    captures = dataset.captures("board")
+    captures = dataset.non_test_captures("board")
     eligible = [
         capture for capture in captures
         if capture.verification_status in ("partially_verified", "verified")
@@ -257,12 +258,16 @@ def train(
     colour_weight: float = 1.0,
     seed: int = 17,
     device_name: str = "directml",
+    gameplay_holdout: bool = False,
 ) -> dict[str, object]:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     dataset = WholeBoardDataset(dataset_root)
     training_captures, validation_captures = _partition_captures(dataset)
+    if gameplay_holdout and reserve_holdout(dataset, "board", training_captures):
+        training_captures, validation_captures = _partition_captures(dataset)
+    test_ids = dataset.partition_ids("board", "test") if gameplay_holdout else frozenset()
     training = prepare_records(
         dataset,
         training_captures,
@@ -356,6 +361,8 @@ def train(
     )
     temporary.replace(output)
     temporary_metadata.replace(output.with_suffix(".json"))
+    if gameplay_holdout:
+        report_holdout(dataset, "board", output, test_ids)
     return metadata
 
 
@@ -369,12 +376,14 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_MODEL_PATH)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--device", choices=("directml", "cpu"), default="directml")
+    parser.add_argument("--gameplay-holdout", action="store_true")
     arguments = parser.parse_args()
     print(json.dumps(train(
         arguments.dataset,
         arguments.output,
         epochs=arguments.epochs,
         device_name=arguments.device,
+        gameplay_holdout=arguments.gameplay_holdout,
     ), indent=2))
     return 0
 
