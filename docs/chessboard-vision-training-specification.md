@@ -401,17 +401,21 @@ corrected FEN piece placement, model artifact, all probabilities, and error
 squares. Periodic ordinary gameplay and generated records remain necessary so
 the dataset does not become composed only of failures.
 
-**Tools > Capture occupation error** (`Ctrl+Shift+O`) is a manual gameplay
-capture. It saves the latest calibrated, correctly oriented camera frame as
-a complete canonical 12x12 image, without waiting for another move or opening
-a modal review window. It records the last accepted physical game's full FEN
-(Offline or Lichess), uses its piece placement as the editable draft, and
-preserves the original FEN and currently displayed occupied squares for review.
+**Tools > Capture occupation error** (`Ctrl+Shift+O`) immediately saves the
+latest camera frame using the current camera grid and board orientation as a
+complete canonical 12x12 image. It does not wait for a move, validate the
+visible position against the camera, require a move reference or active
+gameplay, or open a modal review window. It saves the current Offline UI
+position, the physical position for a selected Lichess game, or the displayed
+piece placement in Board setup. The current placement becomes the editable
+draft and the original placement is preserved. When a game supplies a full
+FEN, preserve it as metadata along with the currently displayed occupied
+squares for review.
 The displayed squares are evidence of the indication, not ground truth or
 necessarily an inference made on the exact saved frame. Projection state is
-recorded so projected markings can be identified in review. Captures without
-a usable gameplay reference, frame, or verified camera geometry are refused
-with a reason.
+recorded so projected markings can be identified in review. If the frame or
+camera grid is missing, a complete image cannot be produced, or saving fails,
+report the reason. A capture is not confirmation of alignment or piece labels.
 
 The Occupation Image Explorer highlights draft occupancy disagreements with
 the recorded display. These manually captured drafts are unverified and
@@ -518,6 +522,16 @@ Highlight the disagreeing squares on the UI board and list their coordinates.
 The unverified filter hides manually verified squares, not entire captures;
 the all-disagreements filter ignores verification and training eligibility.
 
+The Obstruction Explorer offers **All images** and **AI disagreements**.
+The filter checks saved images with the latest published obstruction test
+candidate, without using the live camera. It shows only saved **Obstructed**
+or **Not obstructed** labels that disagree with a confident opposite model
+decision, including verified labels. Unlabelled images and uncertain
+predictions are not disagreements. Show the saved label, the model's decision
+and probability, scan progress, and any model or image errors. Checking
+images never changes their labels; only the reviewer can correct them.
+Switch to **All images** to jump to the first unlabelled image.
+
 Choose **Verify current label** in the square menu to confirm the square
 without changing it. Choosing a piece or **Empty** also verifies that square.
 Square-menu actions save immediately, including verification and training
@@ -555,7 +569,10 @@ actions:
   **O** selects Obstructed and **N** selects Not obstructed. Label selection
   advances to the next image only after successful review; the last image
   stays selected. **Left** and **Right** navigate even when the closed label
-  dropdown has focus, and **First image** returns to the start. Metadata
+  dropdown has focus, and **First image** returns to the start.
+  **First unlabelled image** jumps to the first image shown as **Unlabelled**
+  in the existing browse order and is disabled when none remain. It uses
+  the same unsaved-edit protection as other navigation. Metadata
   editors keep their usual keyboard behaviour. **Del** immediately deletes
   the displayed obstruction image without confirmation and does not act
   while editing metadata. The **Delete** button still asks for confirmation.
@@ -845,7 +862,7 @@ for a missing gameplay model.
 
 ### 12.1 Offline obstruction collection trial
 
-**Tools > Offline obstruction trial (collect images)** is an opt-in, non-persisted
+**Tools > Offline obstruction trial** is an opt-in, non-persisted
 switch, effective only in Offline legal game without a connected Lichess game.
 Restarting leaves it off. Normal gameplay still requires the installed Obstruction
 AI to report clear. The trial uses the latest diagnostic candidate for advisory
@@ -855,7 +872,16 @@ until three fresh no-crossing observations have elapsed, and otherwise retain th
 existing camera, orientation, projector, reference-settling and legal-move checks.
 Motion-detector failure pauses the trial rather than allowing recognition.
 
-On the calibrated black-output gameplay path, collect the first frame of an
+**Tools > Collect gameplay occupation images** and **Tools > Collect gameplay
+obstruction images** persist independently and default to on. The occupation
+switch only controls interval-based saving after accepted moves. The obstruction
+switch controls both trial reach captures and normal Obstruction AI decision
+change captures. Turning it off drops an unfinished reach without resetting
+the motion detector. A write already submitted can finish. Neither switch
+changes recognition, move acceptance, or manual capture.
+
+When gameplay obstruction collection is on, on the calibrated black-output
+gameplay path collect the first frame of an
 edge crossing, the distinct frame during that reach with the most changed pixels inside
 the board (a handling proxy, not a hand label), and the post-crossing quiet frame.
 Short reaches need no fixed one-second delay. Skip repetitive handling frames

@@ -768,7 +768,8 @@ def test_offline_mode_mismatch_is_preserved_for_explicit_recovery() -> None:
     settings.sync.assert_not_called()
 
 
-def test_starting_board_automatically_resets_saved_offline_game() -> None:
+@pytest.mark.parametrize("camera_paused", [False, True])
+def test_startup_preserves_ui_game_instead_of_automatically_resetting(camera_paused: bool) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -793,14 +794,24 @@ def test_starting_board_automatically_resets_saved_offline_game() -> None:
         _automatic_start_reset_recovery=False,
         _activate_offline_after_reset=False,
         _automatic_start_reset=True,
+        _offline_camera_paused=camera_paused,
+        _board_widget=MagicMock(),
     )
 
     CameraWindow._restore_game_mode(window)
 
-    assert window._pending_offline_restore_game is not None
-    assert window._automatic_start_reset_recovery is True
-    assert window._activate_offline_after_reset is True
-    assert window._game_mode == "diagnostic"
+    if camera_paused:
+        assert window._pending_offline_restore_game is None
+        assert not window._startup_offline_reference_refresh_pending
+        assert not window._activate_offline_after_reset
+        assert window._game_mode == "offline-game"
+        assert window._legal_game.fen == saved.fen
+        window._board_widget.set_pieces.assert_called_once_with(saved.position)
+    else:
+        assert window._pending_offline_restore_game is not None
+        assert window._automatic_start_reset_recovery
+        assert window._activate_offline_after_reset
+        assert window._game_mode == "diagnostic"
 
 
 def test_disabled_automatic_start_reset_preserves_pending_recovery() -> None:
@@ -1588,7 +1599,10 @@ def test_reference_first_gameplay_retains_occupancy_through_confirmation() -> No
 
 
 @pytest.mark.parametrize("already_at_start", [False, True])
-def test_reference_first_gameplay_periodically_probes_automatic_start(already_at_start: bool) -> None:
+@pytest.mark.parametrize("clock_expired", [False, True])
+def test_reference_first_gameplay_periodically_probes_automatic_start(
+    already_at_start: bool, clock_expired: bool,
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -1605,6 +1619,13 @@ def test_reference_first_gameplay_periodically_probes_automatic_start(already_at
         tracker.observation_count += 1
 
     window = SimpleNamespace(
+        _latest_frame=object(),
+        _calibration_result=object(),
+        _pending_lichess_local_move=None,
+        _offline_clock_enabled=clock_expired,
+        _offline_clock=SimpleNamespace(
+            snapshot=lambda: SimpleNamespace(expired_player="white"),
+        ),
         _reset_to_start_requested=False,
         _reconciliation_requested=False,
         _offline_restore_requested=False,
@@ -1615,7 +1636,7 @@ def test_reference_first_gameplay_periodically_probes_automatic_start(already_at
         _reference_move_tracker=tracker,
         _gameplay_occupancy_refresh_pending=False,
         _gameplay_confirmation_occupied_ui=None,
-        _automatic_start_probe_ticks_remaining=1,
+        _automatic_start_probe_ticks_remaining=2,
         _automatic_start_reset=True,
         _game_mode="offline-game",
         _lichess_game_controller=None,
@@ -1627,13 +1648,21 @@ def test_reference_first_gameplay_periodically_probes_automatic_start(already_at
             reset_observations=MagicMock()
         ),
     )
+    if clock_expired:
+        window._update_reference_move_tracking = (
+            lambda: CameraWindow._update_reference_move_tracking(window)
+        )
 
-    handled = CameraWindow._run_reference_first_gameplay_tick(window)
+    assert CameraWindow._run_reference_first_gameplay_tick(window)
+    assert not window._gameplay_occupancy_refresh_pending
+    window._occupancy_detector.reset_observations.assert_not_called()
 
-    assert handled
+    assert CameraWindow._run_reference_first_gameplay_tick(window)
     assert window._gameplay_occupancy_refresh_pending
     assert window._automatic_start_probe_ticks_remaining == 10
     window._occupancy_detector.reset_observations.assert_called_once_with()
+    if clock_expired:
+        assert tracker.observation_count == 4
 
 
 @pytest.mark.parametrize("turns", range(4))
@@ -1972,6 +2001,88 @@ def test_offline_obstruction_trial_uses_motion_without_changing_normal_gate() ->
     assert observation.call_count == 2  # A connected game never uses the trial.
 
 
+def test_offline_board_clicks_play_both_sides_without_camera() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    game = LegalGame()
+    initial_fen = game.fen
+    window = SimpleNamespace(
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _exclusive_board_diagnostic_active=False,
+        _offline_board_selection=None,
+        _offline_camera_paused=False,
+        _legal_game=game,
+        _latest_frame=None,
+        _calibration_result=None,
+        _reset_to_start_requested=False,
+        _offline_restore_requested=False,
+        _offline_turn_inference_pending=False,
+        _reconciliation_requested=False,
+        _illegal_correction_projection_active=False,
+        _startup_offline_reference_refresh_pending=True,
+        _activate_offline_after_reset=False,
+        _pending_promotion_selection=None,
+        _offline_move_marking_active=False,
+        _reconciliation_blackout_pending=False,
+        _reference_move_tracker=MagicMock(),
+        _occupancy_detector=MagicMock(),
+        _board_widget=MagicMock(),
+        _piece_status=MagicMock(),
+        _occupancy_status=MagicMock(),
+        _persist_piece_position=MagicMock(),
+        _persist_move_reference=MagicMock(),
+        _persist_game_state=MagicMock(),
+        _update_turn_indicator=MagicMock(),
+        _sync_game_mode_actions=MagicMock(),
+        _offline_clock_move_accepted=MagicMock(),
+        _project_offline_accepted_move=MagicMock(),
+    )
+
+    CameraWindow._board_square_clicked(window, 1, 4)
+    assert window._offline_board_selection is None
+    CameraWindow._board_square_clicked(window, 6, 4)
+    CameraWindow._board_square_clicked(window, 3, 4)
+    assert game.fen == initial_fen
+    assert not window._offline_camera_paused
+
+    CameraWindow._board_square_clicked(window, 4, 4)
+    assert game.status.turn == "black"
+    assert game.position[(4, 4)] == "P"
+    assert window._offline_camera_paused
+    window._reference_move_tracker.clear.assert_called_once_with()
+
+    CameraWindow._update_occupancy(window)
+    assert "Camera tracking paused" in window._occupancy_status.setText.call_args.args[0]
+    CameraWindow._board_square_clicked(window, 1, 4)
+    CameraWindow._board_square_clicked(window, 3, 4)
+    assert game.status.turn == "white"
+    assert game.position[(3, 4)] == "p"
+    assert window._offline_camera_paused
+    assert not window._offline_restore_requested
+    window._occupancy_detector.observe.assert_not_called()
+    window._reference_move_tracker.set_reference.assert_not_called()
+    window._persist_piece_position.assert_not_called()
+    window._persist_move_reference.assert_not_called()
+    window._project_offline_accepted_move.assert_not_called()
+    assert window._offline_clock_move_accepted.call_count == 2
+    assert window._persist_game_state.call_count == 2
+
+
+def test_lichess_board_click_retains_square_projection() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    window = SimpleNamespace(
+        _game_mode="offline-game",
+        _lichess_game_controller=object(),
+        _project_board_square=MagicMock(),
+    )
+    CameraWindow._board_square_clicked(window, 6, 4)
+    window._project_board_square.assert_called_once_with(6, 4)
+
+
 def test_start_offline_from_current_position_waits_for_first_move() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -2090,6 +2201,10 @@ def test_saved_offline_position_restore_commits_after_occupancy_match() -> None:
         _occupancy_status=MagicMock(),
     )
 
+    CameraWindow._update_offline_position_restore(window, frozenset())
+    assert window._offline_restore_requested
+    tracker.set_reference.assert_not_called()
+
     CameraWindow._update_offline_position_restore(
         window,
         starting_occupied_squares(),
@@ -2099,6 +2214,166 @@ def test_saved_offline_position_restore_commits_after_occupancy_match() -> None:
     assert synchronizer.position == game.position
     tracker.set_reference.assert_called_once()
     window._persist_game_state.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("physical_start", "automatic_reset", "operator_confirmed"),
+    [(False, True, False), (True, True, False), (True, False, False), (False, True, True)],
+)
+def test_offline_camera_pause_checks_saved_game_and_automatic_reset(
+    monkeypatch, physical_start: bool, automatic_reset: bool, operator_confirmed: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from src.chess_camera.chess_position import PiecePositionSynchronizer, starting_occupied_squares
+    from src.chess_camera.occupancy import OccupancyResult, OccupancyUpdate
+
+    game = LegalGame()
+    game.apply_move((6, 4), (4, 4))
+    before_correction = game.position
+    game.apply_move((1, 3), (3, 3))
+    fen = game.fen
+    grid = np.zeros((9, 9, 2), dtype=np.float32)
+    window = SimpleNamespace(
+        _legal_game=game,
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _offline_camera_paused=True,
+        _exclusive_board_diagnostic_active=False,
+        _offline_resync_last_frame=None,
+        _offline_restore_requested=False,
+        _automatic_start_reset=automatic_reset,
+        _automatic_start_reset_recovery=False,
+        _reset_to_start_requested=False,
+        _calibration_result=SimpleNamespace(mapping=SimpleNamespace(camera_grid=grid)),
+        _calibrator=SimpleNamespace(active=False),
+        _camera_geometry_ready=True,
+        _lichess_guidance_projection_active=False,
+        _illegal_correction_projection_active=False,
+        _startup_offline_reference_refresh_pending=False,
+        _activate_offline_after_reset=False,
+        _pending_promotion_selection=None,
+        _illegal_correction_blackout_pending=False,
+        _offline_move_marking_active=False,
+        _offline_move_marking_blackout_pending=False,
+        _lichess_guidance_blackout_pending=False,
+        _reconciliation_blackout_pending=False,
+        _alignment_monitor=SimpleNamespace(output_mode="black"),
+        _detect_current_board_orientation=MagicMock(),
+        _board_orientation_needs_detection=False,
+        _obstruction_blocks=MagicMock(return_value=True),
+        _occupancy_detector=SimpleNamespace(
+            model=SimpleNamespace(occupancy_threshold=0.5, occupancy_uncertainty=0.05),
+            observe=MagicMock(),
+            reset_observations=MagicMock(),
+        ),
+        _board_quarter_turns=0,
+        _gameplay_occupancy_refresh_pending=False,
+        _piece_side_orientation_needs_detection=False,
+        _reconciliation_requested=False,
+        _piece_synchronizer=PiecePositionSynchronizer(),
+        _complete_starting_position_reset=MagicMock(),
+        _offline_clock=MagicMock(),
+        _game_mode_selector=MagicMock(),
+        _sync_game_mode_actions=MagicMock(),
+        _update_turn_indicator=MagicMock(),
+        _reference_move_tracker=MagicMock(),
+        _board_widget=MagicMock(),
+        _persist_piece_position=MagicMock(),
+        _persist_move_reference=MagicMock(),
+        _persist_game_state=MagicMock(),
+        _piece_status=MagicMock(),
+        _occupancy_status=MagicMock(),
+    )
+    window._update_offline_position_restore = (
+        lambda occupied: CameraWindow._update_offline_position_restore(window, occupied)
+    )
+    window._detect_automatic_starting_position = (
+        lambda update: CameraWindow._detect_automatic_starting_position(window, update)
+    )
+    window._complete_starting_position_reset.side_effect = (
+        lambda occupied: CameraWindow._complete_starting_position_reset(window, occupied)
+    )
+    side_check = MagicMock(return_value=False)
+    monkeypatch.setattr(CameraWindow, "_resolve_starting_piece_side", side_check)
+    detector = window._occupancy_detector
+
+    def observe(occupied, *, uncertain_d5: bool = False) -> None:
+        labels = np.full((8, 8), "empty", dtype="<U8")
+        for square in occupied:
+            labels[square] = "occupied"
+        scores = np.where(labels == "occupied", 0.99, 0.01).astype(np.float32)
+        if uncertain_d5:
+            scores[3, 3] = 0.5
+        detector.observe.return_value = OccupancyUpdate(
+            "stable", 3, 3, OccupancyResult(labels, scores),
+        )
+        window._latest_frame = np.zeros((20, 20, 3), dtype=np.uint8)
+        CameraWindow._update_occupancy(window)
+
+    observe(game.position)
+    detector.observe.assert_not_called()
+    window._obstruction_blocks.return_value = False
+    observe(before_correction)
+    assert "d7" in window._piece_status.setText.call_args.args[0]
+    CameraWindow._update_occupancy(window)
+    detector.observe.assert_called_once()
+
+    observe(game.position, uncertain_d5=True)
+    assert window._offline_camera_paused
+    assert not window._offline_restore_requested
+    window._reference_move_tracker.set_reference.assert_not_called()
+    window._persist_game_state.assert_not_called()
+
+    if physical_start:
+        starting = starting_occupied_squares()
+        observe(starting)
+        if automatic_reset:
+            side_check.assert_called_once_with(window, starting)
+            window._complete_starting_position_reset.assert_called_once_with(starting)
+            assert not window._offline_camera_paused
+            assert game.fen == LegalGame().fen
+            window._offline_clock.reset.assert_called_once_with("white")
+            window._reference_move_tracker.set_reference.assert_called_once_with(
+                window._latest_frame, grid, 0,
+            )
+            window._persist_game_state.assert_called_once_with()
+            assert "Starting position detected automatically" in window._piece_status.setText.call_args.args[0]
+        else:
+            side_check.assert_not_called()
+            window._complete_starting_position_reset.assert_not_called()
+            assert window._offline_camera_paused
+            window._reference_move_tracker.set_reference.assert_not_called()
+        return
+
+    if operator_confirmed:
+        CameraWindow._request_offline_board_confirmation(window)
+        observation_count = detector.observe.call_count
+        CameraWindow._update_occupancy(window)  # The frame visible when clicked is too old.
+        window._reference_move_tracker.set_reference.assert_not_called()
+        window._obstruction_blocks.return_value = True
+        observe(before_correction)
+        window._reference_move_tracker.set_reference.assert_not_called()
+        window._obstruction_blocks.return_value = False
+        observe(before_correction)
+        assert detector.observe.call_count == observation_count
+        assert window._offline_resync_confirmation is None
+        assert "confirmed by operator" in window._occupancy_status.setText.call_args.args[0]
+    else:
+        observe(game.position)
+    assert not window._offline_camera_paused
+    assert game.fen == fen
+    assert game.status.turn == "white"
+    assert window._piece_synchronizer.position == game.position
+    window._offline_clock.reset.assert_not_called()
+    window._reference_move_tracker.set_reference.assert_called_once_with(
+        window._latest_frame, grid, 0,
+    )
+    window._persist_game_state.assert_called_once_with()
+    window._complete_starting_position_reset.assert_not_called()
 
 
 @pytest.mark.parametrize("lichess_layout_active", [False, True])

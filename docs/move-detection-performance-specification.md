@@ -296,6 +296,13 @@ consecutive reference-first
 `watching` ticks shall request one full-board stabilization cycle. Activity or
 another on-demand occupancy request resets this countdown. A non-starting
 stable result restarts the ten-tick interval instead of continuing inference.
+An expired Offline clock still blocks move tracking, but eligible gameplay
+ticks count toward the same starting-position probe without a tracker
+observation. A verified new starting position replaces the finished game,
+resets its Offline clock, and saves the new game and reference. Until then,
+the timeout and accepted position remain unchanged. The probe still requires
+settled black projector output, verified geometry, and a clear obstruction
+gate.
 For a stable starting result, use fresh physical White/Black side evidence
 before accepting or updating the starting reference, even if an orientation
 is saved: a half-turn leaves starting occupancy unchanged. If the side is
@@ -308,6 +315,51 @@ the game, reference, and clock rather than resetting them repeatedly.
 Obstruction AI, projector safety states, accepted-reference commits, illegal
 correction, move legality, and existing full-board occupancy consumers remain
 unchanged.
+
+### Direct Offline board play
+
+Ordinary board clicks select a piece of the side to move and a legal
+destination. Commit a legal move immediately to the Offline game, update its
+clock and turn, and save it without consulting the camera. Use the existing
+promotion preference. Reject illegal selections with feedback. Do not start
+a move from an unresolved turn or while a conflicting physical reset,
+restoration or promotion is in progress. Camera-tracked moves remain possible
+until an actual UI move commits; a source selection alone does not pause them.
+
+The first committed UI move invalidates the active physical reference and
+pauses Offline camera move acceptance. Persist
+the pause along with the game. Both players may continue on the UI board;
+UI moves do not write physical reference images, collect gameplay training
+images, or project accepted-move marks.
+
+Automatically check the physical board against the current UI position
+while tracking is paused. No menu command is needed. Under the existing
+camera geometry, projector and obstruction gates, require fresh, distinct
+frames with stable exact occupancy, no unknown squares, and a matching
+latest frame. Use that frame as the new reference and clear the persisted
+pause without changing the logical game, turn, or clock. The occupancy check
+does not identify piece types or colours; the operator must place the same
+pieces shown in the UI. When the physical occupancy does not match the saved
+game, an enabled automatic starting-position reset still runs. A stable
+standard setup that passes the usual occupancy and White-side checks starts a
+new Offline game, resets its clock, establishes a new reference, and clears
+the persisted pause without a menu action. A match to the saved game's
+occupancy instead resumes that game without resetting it. Any other mismatch,
+uncertain frame, or unavailable recognition keeps tracking paused.
+A new UI move restarts verification against the new position. An explicit
+verified new-game reset also clears the pause.
+
+If occupancy keeps disagreeing, **Game > Confirm physical board matches**
+allows the operator to confirm that every piece matches the current UI
+position, including colour and piece type. This one-shot fallback is only for
+paused Offline camera tracking. It skips occupancy matching for that reference
+only. Require a fresh frame after confirmation with verified camera geometry,
+known orientation, black projector output, and a clear obstruction gate.
+A new move, position or orientation change, camera reset, or mode change
+invalidates the confirmation. Replace the reference and persist the resumed
+state without applying a move or changing the turn or clock. If reference
+creation fails, report it and keep tracking paused. Subsequent camera moves
+use normal validation.
 
 After a settled change, the reference tracker shall first attempt an exact
 unique two-square ordinary legal signature using geometric evidence alone.
@@ -356,6 +408,9 @@ occupancy-backed and occupancy-free observations.
 8. A stable starting position with one strong sub-threshold expected square
    and no unexpected occupied square starts a new game; a genuinely absent
    piece or any occupied middle square does not.
+9. After an Offline timeout, automatic reset continues probing at the bounded
+   interval without accepting moves. The new game and reset clock are saved
+   only after starting occupancy and the White side are verified.
 ### 7.2 Implementation status
 
 Implemented. Reference-first scheduling performs no neural inference for an

@@ -879,7 +879,7 @@ def test_square_projection_waits_for_white_side_orientation() -> None:
         _open_projector=MagicMock(),
     )
 
-    CameraWindow._board_square_clicked(window, 4, 2)
+    CameraWindow._project_board_square(window, 4, 2)
 
     window._open_projector.assert_not_called()
     assert (

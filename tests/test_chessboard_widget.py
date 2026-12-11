@@ -430,6 +430,8 @@ def test_flipped_widget_draws_and_clicks_from_black_side(
     widget.flip_requested.connect(flip_requests)
     clicks = MagicMock()
     widget.square_clicked.connect(clicks)
+    projections = MagicMock()
+    widget.square_projection_requested.connect(projections)
     widget.setEnabled(True)
     actions = {action.text(): action for action in widget.actions()}
 
@@ -451,6 +453,14 @@ def test_flipped_widget_draws_and_clicks_from_black_side(
         Qt.MouseButton.LeftButton,
         pos=QPoint(20, 300),
     )
+    clicks.assert_called_once_with(0, 7)
+    QTest.mouseClick(
+        widget,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.ShiftModifier,
+        pos=QPoint(20, 300),
+    )
+    projections.assert_called_once_with(0, 7)
     clicks.assert_called_once_with(0, 7)
     widget.close()
 
@@ -942,9 +952,12 @@ def test_main_commands_are_available_from_menus(
             self._lichess_game_selector.addItem("No ongoing games", None)
             self._lichess_connection_button = QPushButton()
             self._board_widget = ChessboardWidget()
+            self._calibrator = MagicMock(active=False)
+            self._calibration_result = None
+            self._game_mode = "diagnostic"
             self._settings = MagicMock()
             self._settings.value.side_effect = (
-                lambda _key, default: default
+                lambda _key, default, **_kwargs: default
             )
             self._create_application_menus()
 
@@ -980,12 +993,18 @@ def test_main_commands_are_available_from_menus(
     assert all(action.menu() is None for action in game_menu.actions())
     assert [action.text() for action in game_menu.actions()] == [
         "Offline legal game",
+        "Confirm physical board matches",
         "",
         "Connect / Disconnect",
         "Open selected game in browser",
         "",
         "No ongoing games",
     ]
+    assert not window._board_widget.isEnabled()
+    window._game_mode = "offline-game"
+    window._game_mode_selector.setCurrentIndex(1)
+    window._sync_game_mode_actions()
+    assert window._board_widget.isEnabled()
     assert not window._board_widget.occupancy_only
     window._occupancy_only_action.setChecked(True)
     assert window._board_widget.occupancy_only
@@ -1002,11 +1021,24 @@ def test_main_commands_are_available_from_menus(
         "Obstruction Image Explorer...",
         "Train obstruction AI",
         "Test obstruction AI",
-        "Offline obstruction trial (collect images)",
+        "Offline obstruction trial",
         None,
         "Select board and piece set...",
+        "Collect gameplay occupation images",
+        "Collect gameplay obstruction images",
         "Automatic capture interval...",
     ]
+    tools_actions = {action.text(): action for action in tools_menu.actions()}
+    occupation = tools_actions["Collect gameplay occupation images"]
+    obstruction = tools_actions["Collect gameplay obstruction images"]
+    assert occupation.isChecked() and obstruction.isChecked()
+    obstruction.trigger()
+    window._settings.setValue.assert_called_with("vision/collect_gameplay_obstruction", False)
+    assert occupation.isChecked()
+    assert not window._vision_tools.collect_gameplay_obstruction
+    occupation.trigger()
+    window._settings.setValue.assert_called_with("vision/collect_gameplay_occupation", False)
+    assert not window._vision_tools.collect_gameplay_occupation
     capture_error = next(action for action in tools_menu.actions() if action.text() == "Capture occupation error")
     assert capture_error.shortcut().toString() == "Ctrl+Shift+O"
     assert window._settings_action.text() == "Settings..."

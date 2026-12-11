@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -72,6 +73,7 @@ from .chess_position import (
     PieceCode,
     PiecePositionSynchronizer,
     Position,
+    Square,
     position_fen_with_inferred_rights,
     square_name,
     standard_position,
@@ -291,6 +293,14 @@ class _PendingPromotionSelection:
     stage: str = "choices"
     piece: PromotionPiece | None = None
     generation: int = 0
+
+
+@dataclass
+class _OfflineBoardSelection:
+    fen: str
+    source: Square
+
+
 _LICHESS_AI_LEVEL_SETTING = "lichess/ai_level"
 _LICHESS_AI_COLOR_SETTING = "lichess/ai_color"
 _LICHESS_AI_CLOCK_SETTING = "lichess/ai_clock"
@@ -302,6 +312,10 @@ _PIECE_POSITION_SETTING = "pieces/accepted_position"
 _GAME_MODE_SETTING = "game/mode"
 _LEGAL_GAME_FEN_SETTING = "game/offline_fen"
 _OFFLINE_TURN_INFERENCE_SETTING = "game/offline_turn_inference_pending"
+_OFFLINE_CAMERA_PAUSED_SETTING = "game/offline_camera_paused"
+_OFFLINE_CAMERA_PAUSED_MESSAGE = (
+    "Camera tracking paused; it will resume when the physical board matches the UI."
+)
 _OFFLINE_CLOCK_ENABLED_SETTING = "game/offline_clock_enabled"
 _OFFLINE_CLOCK_INITIAL_MINUTES_SETTING = "game/offline_clock_initial_minutes"
 _OFFLINE_CLOCK_INCREMENT_SECONDS_SETTING = (
@@ -1698,9 +1712,16 @@ class CameraWindow(QMainWindow):
                 )
             )
         self._restore_piece_position()
+        self._offline_board_selection: _OfflineBoardSelection | None = None
+        self._offline_camera_paused = _stored_boolean(
+            self._settings.value(_OFFLINE_CAMERA_PAUSED_SETTING, False), False,
+        )
+        self._offline_resync_last_frame: ImageArray | None = None
+        self._offline_resync_confirmation: tuple[str, int] | None = None
         self._restore_game_mode()
         self._board_widget.setEnabled(False)
         self._board_widget.square_clicked.connect(self._board_square_clicked)
+        self._board_widget.square_projection_requested.connect(self._project_board_square)
         self._board_quarter_turns = int(
             self._settings.value(_BOARD_ORIENTATION_SETTING, 0)
         ) % 4
@@ -2363,7 +2384,13 @@ class CameraWindow(QMainWindow):
             lambda: self._game_mode_selector.setCurrentIndex(1)
         )
         self._game_mode_action_group.addAction(self._offline_mode_action)
-
+        confirm_board = self._game_menu.addAction("Confirm physical board matches")
+        confirm_board.setToolTip("Use only after checking that every physical piece matches the UI.")
+        confirm_board.setEnabled(False)
+        confirm_board.triggered.connect(self._request_offline_board_confirmation)
+        self._game_menu.aboutToShow.connect(
+            lambda: confirm_board.setEnabled(CameraWindow._can_confirm_offline_board(self))
+        )
         self._game_menu.addSeparator()
         connection_action = self._game_menu.addAction("Connect / Disconnect")
         connection_action.triggered.connect(
@@ -2529,6 +2556,13 @@ class CameraWindow(QMainWindow):
         diagnostic = self._game_mode_selector.currentData() == "diagnostic"
         self._diagnostic_mode_action.setChecked(diagnostic)
         self._offline_mode_action.setChecked(not diagnostic)
+        CameraWindow._refresh_board_interaction(self)
+
+    def _refresh_board_interaction(self) -> None:
+        self._board_widget.setEnabled(
+            not self._calibrator.active
+            and (self._game_mode == "offline-game" or self._calibration_result is not None)
+        )
 
     def _rebuild_lichess_games_menu(self) -> None:
         for action in self._lichess_game_actions:
@@ -3690,9 +3724,7 @@ class CameraWindow(QMainWindow):
         self._focus_pattern_button.setEnabled(not active)
         self._close_projector_button.setEnabled(not active)
         self._snapshot_button.setEnabled(not active and not self._snapshot_visible)
-        self._board_widget.setEnabled(
-            not active and self._calibration_result is not None
-        )
+        CameraWindow._refresh_board_interaction(self)
         if active:
             self._alignment_monitor.set_paused("projector calibration")
 
@@ -4006,6 +4038,12 @@ class CameraWindow(QMainWindow):
         message_box.exec()
 
     def _board_square_clicked(self, row: int, column: int) -> None:
+        if self._game_mode == "offline-game" and self._lichess_game_controller is None:
+            CameraWindow._select_offline_board_square(self, (row, column))
+            return
+        self._project_board_square(row, column)
+
+    def _project_board_square(self, row: int, column: int) -> None:
         clicked_square = f"{chr(ord('a') + column)}{8 - row}"
         if self._calibration_result is None:
             self._projector_status.setText(
@@ -4202,7 +4240,7 @@ class CameraWindow(QMainWindow):
             "Occupancy unavailable: projector/camera calibration is not verified."
         )
         self._projector_window.clear_projector_grid()
-        self._board_widget.setEnabled(False)
+        CameraWindow._refresh_board_interaction(self)
         self._reset_pieces_button.setEnabled(False)
         self._reconciliation_requested = False
         self._reconcile_button.setText("Reconcile physical board")
@@ -4428,6 +4466,8 @@ class CameraWindow(QMainWindow):
         self._board_widget.set_selected_square(None)
 
     def _reset_occupancy(self, status: str) -> None:
+        CameraWindow._clear_offline_board_selection(self)
+        self._offline_resync_confirmation = None
         vision_discontinuity(self, "Occupancy or camera geometry reset.")
         self._occupancy_detector.reset()
         self._reference_move_tracker.reset_activity()
@@ -4721,8 +4761,11 @@ class CameraWindow(QMainWindow):
         else:
             self._update_reference_move_tracking(confirmation_occupied)
         if tracker.observation_count == previous_count:
-            return True
-        state = tracker.last_state
+            if not CameraWindow._offline_clock_has_expired(self):
+                return True
+            state = None
+        else:
+            state = tracker.last_state
         if (
             confirmation_occupied is not None
             and state not in _GAMEPLAY_OCCUPANCY_CONFIRMATION_STATES
@@ -4740,7 +4783,7 @@ class CameraWindow(QMainWindow):
                 _AUTOMATIC_START_PROBE_WATCHING_TICKS
             )
         elif (
-            state == "watching"
+            state in (None, "watching")
             and CameraWindow._automatic_start_probe_required(self)
         ):
             self._automatic_start_probe_ticks_remaining -= 1
@@ -4765,12 +4808,27 @@ class CameraWindow(QMainWindow):
             and self._lichess_game_controller is None
         )
 
+    def _offline_clock_has_expired(self) -> bool:
+        return (
+            self._game_mode == "offline-game"
+            and getattr(self, "_offline_clock_enabled", False)
+            and self._offline_clock.snapshot().expired_player is not None
+        )
+
     def _update_occupancy(self) -> None:
+        camera_resync = (
+            getattr(self, "_offline_camera_paused", False)
+            and self._game_mode == "offline-game"
+            and self._lichess_game_controller is None
+            and not self._reset_to_start_requested
+        )
         if (
             self._latest_frame is None
             or self._calibration_result is None
             or self._calibrator.active
         ):
+            if camera_resync:
+                self._occupancy_status.setText(_OFFLINE_CAMERA_PAUSED_MESSAGE)
             return
         if not self._camera_geometry_ready:
             self._occupancy_status.setText(
@@ -4834,11 +4892,17 @@ class CameraWindow(QMainWindow):
                 "Occupancy unavailable: board orientation is unresolved."
             )
             return
+        if camera_resync:
+            if self._latest_frame is self._offline_resync_last_frame:
+                return
+            self._offline_resync_last_frame = self._latest_frame
         obstruction_blocks = self._obstruction_blocks()
         if obstruction_blocks:
             self._occupancy_detector.reset_observations()
             return
-        if self._run_reference_first_gameplay_tick():
+        if camera_resync and CameraWindow._apply_offline_board_confirmation(self):
+            return
+        if not camera_resync and self._run_reference_first_gameplay_tick():
             return
         try:
             update = self._occupancy_detector.observe(
@@ -4885,6 +4949,9 @@ class CameraWindow(QMainWindow):
                         "White side corrected; waiting for fresh occupancy."
                     )
                     return
+        if camera_resync:
+            CameraWindow._verify_offline_camera_resync(self, update)
+            return
         self._board_widget.set_occupied_squares(occupied_ui)
         if update.state == "stable":
             stable_occupied = occupied_ui
@@ -5006,6 +5073,13 @@ class CameraWindow(QMainWindow):
             or update.result is None
         ):
             return False
+        observed_occupied = update.result.occupied_squares
+        if getattr(self, "_offline_camera_paused", False) and (
+            self._game_mode != "offline-game"
+            or self._reset_to_start_requested
+            or observed_occupied == self._legal_game.position.keys()
+        ):
+            return False
         starting_game = LegalGame()
         already_at_start = (
             self._game_mode == "offline-game"
@@ -5013,7 +5087,6 @@ class CameraWindow(QMainWindow):
             and self._piece_synchronizer.position == starting_game.position
             and not self._piece_side_orientation_needs_detection
         )
-        observed_occupied = update.result.occupied_squares
         starting_occupied = starting_occupied_squares()
         if observed_occupied != starting_occupied:
             missing = starting_occupied - observed_occupied
@@ -5099,11 +5172,7 @@ class CameraWindow(QMainWindow):
             return
         if self._pending_lichess_local_move is not None:
             return
-        if (
-            self._game_mode == "offline-game"
-            and getattr(self, "_offline_clock_enabled", False)
-            and self._offline_clock.snapshot().expired_player is not None
-        ):
+        if CameraWindow._offline_clock_has_expired(self):
             return
         lichess_controller = self._lichess_game_controller
         lichess_signature = (
@@ -5951,6 +6020,104 @@ class CameraWindow(QMainWindow):
         if update.state in ("watching", "ambiguous", "illegal-removal"):
             self._show_promotion_confirmation()
 
+    def _offline_board_move_error(self) -> str | None:
+        if (
+            self._game_mode != "offline-game"
+            or self._lichess_game_controller is not None
+            or self._exclusive_board_diagnostic_active
+            or self._reset_to_start_requested
+            or self._activate_offline_after_reset
+            or self._offline_restore_requested
+            or self._pending_promotion_selection is not None
+            or self._reconciliation_requested
+            or self._reconciliation_blackout_pending
+            or self._offline_turn_inference_pending
+        ):
+            return "Finish setting up or restoring the Offline game before playing on the UI board."
+        if CameraWindow._offline_clock_has_expired(self):
+            return "The Offline clock has expired."
+        if self._legal_game.status.is_game_over:
+            return "The Offline game is over."
+        return None
+
+    def _clear_offline_board_selection(self) -> None:
+        if getattr(self, "_offline_board_selection", None) is None:
+            return
+        self._offline_board_selection = None
+        self._board_widget.set_selected_square(None)
+
+    def _select_offline_board_square(self, square: Square) -> None:
+        error = CameraWindow._offline_board_move_error(self)
+        if error is not None:
+            CameraWindow._clear_offline_board_selection(self)
+            self._piece_status.setText(error)
+            return
+        selection = self._offline_board_selection
+        if selection is not None and selection.fen != self._legal_game.fen:
+            CameraWindow._clear_offline_board_selection(self)
+            selection = None
+        signatures = self._legal_game.legal_move_signatures
+        if selection is not None and square == selection.source:
+            CameraWindow._clear_offline_board_selection(self)
+            self._piece_status.setText("Piece deselected.")
+            return
+        if any(signature.source == square for signature in signatures):
+            self._offline_board_selection = _OfflineBoardSelection(self._legal_game.fen, square)
+            self._board_widget.set_selected_square(square)
+            self._piece_status.setText(f"Selected {square_name(square)}; click a legal destination.")
+            return
+        if selection is None:
+            self._piece_status.setText(f"No legal move starts from {square_name(square)}.")
+            return
+        candidates = [
+            signature for signature in signatures
+            if signature.source == selection.source and signature.destination == square
+        ]
+        if not candidates:
+            self._piece_status.setText(
+                f"{square_name(selection.source)}-{square_name(square)} is not legal. Choose another destination."
+            )
+            return
+        candidate = candidates[0]
+        if candidate.promotion is not None:
+            piece: PromotionPiece = "q"
+            if self._promotion_mode == "select-promoted-piece":
+                choices: dict[str, PromotionPiece] = {"Queen": "q", "Rook": "r", "Bishop": "b", "Knight": "n"}
+                choice, accepted = QInputDialog.getItem(
+                    self, "Offline promotion", "Promote to:", list(choices), 0, False,
+                )
+                if not accepted or self._offline_board_selection is not selection:
+                    return
+                error = CameraWindow._offline_board_move_error(self)
+                if error is not None:
+                    self._piece_status.setText(error)
+                    return
+                piece = choices[choice]
+            candidate = next(signature for signature in candidates if signature.promotion == piece)
+        move = candidate.source, candidate.destination
+        previous_position = self._legal_game.position
+        try:
+            accepted = self._legal_game.apply_move(*move, candidate.promotion)
+        except ValueError as error:
+            self._piece_status.setText(f"Offline move could not be played: {error}")
+            return
+        if not self._offline_camera_paused:
+            vision_discontinuity(self, "UI move paused physical tracking.")
+        self._offline_camera_paused = True
+        self._offline_resync_last_frame = self._latest_frame
+        self._offline_resync_confirmation = None
+        self._startup_offline_reference_refresh_pending = False
+        self._reference_move_tracker.clear()
+        self._occupancy_detector.reset_observations()
+        self._gameplay_confirmation_occupied_ui = None
+        if self._illegal_correction_projection_active or self._offline_move_marking_active:
+            self._black_projector()
+        self._board_widget.set_reconciliation_squares(())
+        self._occupancy_status.setText(_OFFLINE_CAMERA_PAUSED_MESSAGE)
+        CameraWindow._finish_offline_move(
+            self, move, previous_position, accepted, camera_confirmed=False,
+        )
+
     def _accept_offline_promotion(
         self,
         move: tuple[tuple[int, int], tuple[int, int]],
@@ -5965,12 +6132,8 @@ class CameraWindow(QMainWindow):
                 piece,
             )
             game_advanced = True
-            position_update = (
-                self._piece_synchronizer.accept_authoritative_move(
-                    move[0],
-                    move[1],
-                    legal_move.position,
-                )
+            self._piece_synchronizer.accept_authoritative_move(
+                move[0], move[1], legal_move.position,
             )
             self._reference_move_tracker.commit_accepted(move)
         except ValueError as error:
@@ -5983,23 +6146,31 @@ class CameraWindow(QMainWindow):
             )
             return
         self._pending_promotion_selection = None
+        CameraWindow._finish_offline_move(self, move, previous_position, legal_move)
+
+    def _finish_offline_move(
+        self, move: tuple[Square, Square], previous_position: Position, legal_move: LegalMoveResult,
+        *, camera_confirmed: bool = True,
+    ) -> None:
+        CameraWindow._clear_offline_board_selection(self)
         if getattr(self, "_offline_turn_inference_pending", False):
             self._offline_turn_inference_pending = False
             self._pending_offline_games = None
-        self._board_widget.set_pieces(position_update.position)
-        self._board_widget.set_occupied_squares(position_update.position)
+        self._board_widget.set_pieces(legal_move.position)
+        self._board_widget.set_occupied_squares(legal_move.position)
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_guidance_move(None)
         self._board_widget.set_last_move(move)
         self._last_rejected_move = None
-        self._persist_piece_position(position_update.position)
-        self._persist_move_reference()
-        vision_move_accepted(
-            self,
-            previous_position,
-            position_update.position,
-            finished=legal_move.status.is_game_over,
-        )
+        if camera_confirmed:
+            self._persist_piece_position(legal_move.position)
+            self._persist_move_reference()
+            vision_move_accepted(
+                self,
+                previous_position,
+                legal_move.position,
+                finished=legal_move.status.is_game_over,
+            )
         offline_clock_move_accepted = getattr(
             self, "_offline_clock_move_accepted", None
         )
@@ -6011,7 +6182,8 @@ class CameraWindow(QMainWindow):
             f"Legal move {legal_move.san} accepted; "
             f"{legal_move.status.turn} to move."
         )
-        self._project_offline_accepted_move(move)
+        if camera_confirmed:
+            self._project_offline_accepted_move(move)
 
     def _fail_promotion_selection(self, message: str) -> None:
         self._pending_promotion_selection = None
@@ -6352,6 +6524,10 @@ class CameraWindow(QMainWindow):
             return
         self._startup_offline_reference_refresh_pending = False
         self._offline_restore_requested = False
+        self._offline_camera_paused = False
+        self._offline_resync_last_frame = None
+        self._offline_resync_confirmation = None
+        CameraWindow._clear_offline_board_selection(self)
         if self._reconciliation_requested:
             self._reconciliation_requested = False
             self._reconciliation_blackout_pending = False
@@ -7615,7 +7791,8 @@ class CameraWindow(QMainWindow):
                 f"The saved Offline legal game is invalid: {error}"
             )
             return
-        if (
+        camera_paused = getattr(self, "_offline_camera_paused", False)
+        if not camera_paused and (
             not self._piece_synchronizer.initialized
             or restored.position != self._piece_synchronizer.position
         ):
@@ -7627,6 +7804,8 @@ class CameraWindow(QMainWindow):
             return
         self._legal_game = restored
         self._game_mode = "offline-game"
+        if camera_paused:
+            self._board_widget.set_pieces(restored.position)
         self._offline_turn_inference_pending = _stored_boolean(
             self._settings.value(
                 _OFFLINE_TURN_INFERENCE_SETTING,
@@ -7644,7 +7823,7 @@ class CameraWindow(QMainWindow):
         )
         if restore_saved_offline_clock is not None:
             restore_saved_offline_clock()
-        self._startup_offline_reference_refresh_pending = True
+        self._startup_offline_reference_refresh_pending = not camera_paused
 
     def _start_pending_offline_reference_refresh(self) -> None:
         if not self._startup_offline_reference_refresh_pending:
@@ -7661,6 +7840,9 @@ class CameraWindow(QMainWindow):
     def _persist_game_state(self) -> None:
         self._settings.setValue(_GAME_MODE_SETTING, self._game_mode)
         self._settings.setValue(_LEGAL_GAME_FEN_SETTING, self._legal_game.fen)
+        self._settings.setValue(
+            _OFFLINE_CAMERA_PAUSED_SETTING, getattr(self, "_offline_camera_paused", False)
+        )
         self._settings.setValue(
             _OFFLINE_TURN_INFERENCE_SETTING,
             getattr(self, "_offline_turn_inference_pending", False),
@@ -7705,6 +7887,8 @@ class CameraWindow(QMainWindow):
         )
 
     def _game_mode_changed(self, index: int) -> None:
+        CameraWindow._clear_offline_board_selection(self)
+        self._offline_resync_confirmation = None
         vision_discontinuity(self, "Game mode changed.")
         selected = str(self._game_mode_selector.itemData(index))
         if selected == "diagnostic":
@@ -7713,8 +7897,13 @@ class CameraWindow(QMainWindow):
         if selected != "offline-game":
             raise ValueError(f"Unknown game mode: {selected}")
         position = self._piece_synchronizer.position
-        if position == self._legal_game.position:
+        camera_paused = getattr(self, "_offline_camera_paused", False)
+        if camera_paused or position == self._legal_game.position:
             self._game_mode = "offline-game"
+            if camera_paused:
+                self._board_widget.set_pieces(self._legal_game.position)
+                self._board_widget.set_occupied_squares(self._legal_game.position)
+                self._occupancy_status.setText(_OFFLINE_CAMERA_PAUSED_MESSAGE)
             self._sync_game_mode_actions()
             self._persist_game_state()
             self._update_turn_indicator()
@@ -7901,6 +8090,8 @@ class CameraWindow(QMainWindow):
         )
 
     def _activate_board_setup_mode(self) -> None:
+        CameraWindow._clear_offline_board_selection(self)
+        self._offline_resync_confirmation = None
         offline_clock = getattr(self, "_offline_clock", None)
         if offline_clock is not None:
             offline_clock.pause()
@@ -7951,6 +8142,7 @@ class CameraWindow(QMainWindow):
         self._offline_restore_requested = False
         self._automatic_start_reset_recovery = False
         self._activate_offline_after_reset = False
+        self._offline_camera_paused = False
         self._legal_game = (
             LegalGame() if pending_games is None else pending_games[0]
         )
@@ -8007,7 +8199,81 @@ class CameraWindow(QMainWindow):
             "Checking physical occupancy against the saved offline game."
         )
 
+    def _can_confirm_offline_board(self) -> bool:
+        return (
+            self._game_mode == "offline-game"
+            and self._offline_camera_paused
+            and self._lichess_game_controller is None
+            and not self._exclusive_board_diagnostic_active
+            and not self._reset_to_start_requested
+            and not self._activate_offline_after_reset
+            and not self._offline_restore_requested
+            and not self._reconciliation_requested
+            and self._pending_promotion_selection is None
+        )
+
+    def _request_offline_board_confirmation(self) -> None:
+        if not CameraWindow._can_confirm_offline_board(self):
+            self._piece_status.setText("Board confirmation is only available while Offline tracking is paused.")
+            return
+        if (
+            self._latest_frame is None
+            or self._calibration_result is None
+            or not self._camera_geometry_ready
+            or self._calibrator.active
+            or self._board_orientation_needs_detection
+            or self._piece_side_orientation_needs_detection
+        ):
+            self._piece_status.setText("Board confirmation needs a live, verified camera grid and known orientation.")
+            return
+        CameraWindow._clear_offline_board_selection(self)
+        self._offline_resync_confirmation = self._legal_game.fen, self._board_quarter_turns
+        self._offline_resync_last_frame = self._latest_frame
+        self._occupancy_detector.reset_observations()
+        self._piece_status.setText("Physical board confirmed; waiting for a fresh, clear camera frame.")
+
+    def _apply_offline_board_confirmation(self) -> bool:
+        confirmation = getattr(self, "_offline_resync_confirmation", None)
+        if confirmation is None:
+            return False
+        self._offline_resync_confirmation = None
+        if (
+            confirmation != (self._legal_game.fen, self._board_quarter_turns)
+            or self._piece_side_orientation_needs_detection
+        ):
+            self._piece_status.setText("Board confirmation cancelled: the position or orientation changed.")
+            return True
+        try:
+            CameraWindow._finish_offline_position_restore(self, operator_confirmed=True)
+        except (ValueError, cv2.error) as error:
+            self._occupancy_status.setText(f"Camera tracking still paused: could not replace the reference: {error}")
+        return True
+
+    def _verify_offline_camera_resync(self, update: OccupancyUpdate) -> None:
+        result = update.result
+        if update.state != "stable" or result is None or result.unknown_count:
+            self._occupancy_status.setText(
+                "Camera tracking paused: waiting for stable occupancy on all squares."
+            )
+            return
+        occupied = result.occupied_squares
+        if occupied == self._legal_game.position.keys():
+            model = self._occupancy_detector.model
+            threshold = model.occupancy_threshold
+            uncertainty = model.occupancy_uncertainty
+            if not np.where(
+                result.labels == "occupied",
+                result.scores >= threshold + uncertainty,
+                result.scores <= threshold - uncertainty,
+            ).all():
+                self._occupancy_status.setText(
+                    "Camera tracking paused: the latest frame does not confirm the match."
+                )
+                return
+        self._update_offline_position_restore(occupied)
+
     def _cancel_offline_recovery_for_lichess(self) -> None:
+        self._offline_resync_confirmation = None
         if not (
             self._reset_to_start_requested
             or self._activate_offline_after_reset
@@ -8048,17 +8314,26 @@ class CameraWindow(QMainWindow):
                 "Saved offline position does not yet match the physical board."
             )
             return
+        CameraWindow._finish_offline_position_restore(self)
+
+    def _finish_offline_position_restore(self, *, operator_confirmed: bool = False) -> None:
+        target_position = self._legal_game.position
         if self._latest_frame is None or self._calibration_result is None:
             raise RuntimeError(
                 "Offline restoration completed without a calibrated frame."
             )
-        self._piece_synchronizer.restore(target_position)
         self._reference_move_tracker.set_reference(
             self._latest_frame,
             self._calibration_result.mapping.camera_grid,
             self._board_quarter_turns,
         )
+        self._piece_synchronizer.restore(target_position)
         self._offline_restore_requested = False
+        camera_resync = getattr(self, "_offline_camera_paused", False)
+        if camera_resync:
+            self._offline_camera_paused = False
+            self._offline_resync_last_frame = None
+            self._offline_resync_confirmation = None
         self._board_widget.set_pieces(target_position)
         self._board_widget.set_occupied_squares(target_position)
         self._board_widget.set_reconciliation_squares(())
@@ -8069,9 +8344,13 @@ class CameraWindow(QMainWindow):
             f"Offline legal game restored; "
             f"{self._legal_game.status.turn} to move."
         )
-        self._occupancy_status.setText(
-            "Saved offline position confirmed; move reference replaced."
-        )
+        if operator_confirmed:
+            status = "Physical board confirmed by operator; camera tracking resumed."
+        elif camera_resync:
+            status = "Physical board matches the UI; camera tracking resumed."
+        else:
+            status = "Saved offline position confirmed; move reference replaced."
+        self._occupancy_status.setText(status)
 
     def _toggle_lichess_connection(self) -> None:
         if self._lichess_worker is not None:
@@ -9769,7 +10048,11 @@ class CameraWindow(QMainWindow):
 
     def _restore_move_reference(self) -> None:
         if (
-            self._camera is None
+            (
+                getattr(self, "_offline_camera_paused", False)
+                and self._lichess_game_controller is None
+            )
+            or self._camera is None
             or not self._piece_synchronizer.initialized
             or not 0 <= self._active_device_index < len(self._devices)
         ):

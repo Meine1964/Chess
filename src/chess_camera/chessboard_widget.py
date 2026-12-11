@@ -60,6 +60,7 @@ def square_at_position(
 
 class ChessboardWidget(QWidget):
     square_clicked = Signal(int, int)
+    square_projection_requested = Signal(int, int)
     copy_fen_requested = Signal()
     copy_board_requested = Signal()
     flip_requested = Signal(bool)
@@ -317,7 +318,12 @@ class ChessboardWidget(QWidget):
                 self.height(),
             )
             if square is not None:
-                self.square_clicked.emit(*self._board_square(*square))
+                signal = (
+                    self.square_projection_requested
+                    if event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                    else self.square_clicked
+                )
+                signal.emit(*self._board_square(*square))
                 event.accept()
                 return
         super().mousePressEvent(event)

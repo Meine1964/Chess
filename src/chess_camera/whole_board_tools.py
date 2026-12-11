@@ -46,7 +46,7 @@ from .chessboard_widget import ChessboardWidget, square_at_position
 from .guidance_activity import BoardEdgeActivityDetector
 from .model_installation import activate_gameplay_model
 from .obstruction_ai import DEFAULT_MODEL_PATH as OBSTRUCTION_MODEL_PATH
-from .obstruction_ai import ObstructionAiModel
+from .obstruction_ai import ObstructionAiModel, ObstructionResult
 from .projector import DisplayMode
 from .projector_calibration import (
     CalibrationError,
@@ -89,6 +89,8 @@ _REVIEW_PIECES: tuple[tuple[str, PieceCode, PieceCode], ...] = (
 _BOARD_ID_SETTING = "vision/board_id"
 _PIECE_SET_ID_SETTING = "vision/piece_set_id"
 _CAPTURE_INTERVAL_SETTING = "vision/gameplay_capture_interval"
+_COLLECT_GAMEPLAY_OCCUPATION_SETTING = "vision/collect_gameplay_occupation"
+_COLLECT_GAMEPLAY_OBSTRUCTION_SETTING = "vision/collect_gameplay_obstruction"
 _MANUAL_OCCUPATION_SOURCE = "manual-gameplay-occupation"
 _PIECE_LABELS = {
     "K": "WK",
@@ -158,6 +160,11 @@ def _load_test_model() -> BoardRecognitionModel:
     )
 
 
+def _load_obstruction_test_model() -> ObstructionAiModel:
+    candidate = _latest_candidate(_OBSTRUCTION_TEST_MODELS, "Train obstruction AI")
+    return ObstructionAiModel(candidate / OBSTRUCTION_MODEL_PATH.name)
+
+
 class _CapturePhoto(QLabel):
     def __init__(self) -> None:
         super().__init__()
@@ -213,6 +220,8 @@ class ImageExplorer(QDialog):
         self._verified_labels: dict[int, PieceCode | None] = {}
         self._predictions: dict[str, tuple[int, ...]] = {}
         self._review_model: BoardPredictor | None = None
+        self._obstruction_predictions: dict[str, ObstructionResult] = {}
+        self._obstruction_review_model: ObstructionAiModel | None = None
         self._scan_queue: deque[StoredCapture] = deque()
         self._scan_timer = QTimer(self)
         self._scan_timer.timeout.connect(self._scan_image)
@@ -228,7 +237,9 @@ class ImageExplorer(QDialog):
         self._image = _CapturePhoto()
         self._image.setMinimumWidth(self._board.minimumWidth())
         self._filter = QComboBox()
-        self._filter.addItems(_REVIEW_FILTERS)
+        self._filter.addItems(
+            _REVIEW_FILTERS if task == "board" else ("All images", "AI disagreements")
+        )
         self._filter.currentIndexChanged.connect(self._change_filter)
         self._scan_status = QLabel()
         self._scan_status.setWordWrap(True)
@@ -324,11 +335,16 @@ class ImageExplorer(QDialog):
         panels.addWidget(self._board, 1)
         panels.addWidget(self._image, 1)
         buttons = QHBoxLayout()
+        self._first_unlabelled: QPushButton | None = None
         if task == "obstruction":
             first = QPushButton("First image")
             first.setAutoDefault(False)
             first.clicked.connect(lambda: self._navigate(-self._index))
             buttons.addWidget(first)
+            self._first_unlabelled = QPushButton("First unlabelled image")
+            self._first_unlabelled.setAutoDefault(False)
+            self._first_unlabelled.clicked.connect(self._go_to_first_unlabelled)
+            buttons.addWidget(self._first_unlabelled)
         buttons.addWidget(previous)
         buttons.addWidget(next_button)
         if task == "board":
@@ -340,13 +356,12 @@ class ImageExplorer(QDialog):
         buttons.addStretch(1)
         buttons.addWidget(close)
         layout = QVBoxLayout(self)
-        if task == "board":
-            filters = QFormLayout()
-            filters.addRow("Show:", self._filter)
-            layout.addLayout(filters)
-            layout.addWidget(self._scan_status)
-            layout.addWidget(self._disagreement_status)
-        else:
+        filters = QFormLayout()
+        filters.addRow("Show:", self._filter)
+        layout.addLayout(filters)
+        layout.addWidget(self._scan_status)
+        layout.addWidget(self._disagreement_status)
+        if task == "obstruction":
             self._board.hide()
         layout.addLayout(panels, 1)
         position_form = QFormLayout()
@@ -393,6 +408,24 @@ class ImageExplorer(QDialog):
 
             self.finished.connect(save_geometry)
 
+    def _first_unlabelled_index(self) -> int | None:
+        return next(
+            (
+                index for index, capture in enumerate(self._captures)
+                if capture.obstruction_label not in ("clear", "obstructed")
+            ),
+            None,
+        )
+
+    def _go_to_first_unlabelled(self) -> None:
+        index = self._first_unlabelled_index()
+        if index is not None and index != self._index:
+            self._navigate(index - self._index)
+
+    def _update_unlabelled_navigation(self) -> None:
+        if self._first_unlabelled is not None:
+            self._first_unlabelled.setEnabled(self._first_unlabelled_index() is not None)
+
     def _navigate(self, offset: int) -> None:
         index = self._index + offset
         if not self._captures:
@@ -400,10 +433,7 @@ class ImageExplorer(QDialog):
         current = self._captures[self._index]
         if not 0 <= index < len(self._captures) and (
             not self._filter_index
-            or self._disagreements(
-                current, parse_fen_piece_placement(current.fen_piece_placement or ""),
-                current.verified_squares,
-            )
+            or self._matches_disagreement_filter(current)
         ):
             return
         target = self._captures[index] if 0 <= index < len(self._captures) else current
@@ -415,9 +445,13 @@ class ImageExplorer(QDialog):
         if not self._confirm_discard_changes():
             self._set_filter_choice(self._filter_index)
             return
-        if index and self._review_model is None:
+        if index:
             try:
-                self._review_model = _load_test_model()
+                if self._task == "obstruction":
+                    if self._obstruction_review_model is None:
+                        self._obstruction_review_model = _load_obstruction_test_model()
+                elif self._review_model is None:
+                    self._review_model = _load_test_model()
             except (OSError, ValueError) as error:
                 self._scan_status.setText(str(error))
                 self._set_filter_choice(self._filter_index)
@@ -431,8 +465,13 @@ class ImageExplorer(QDialog):
         self._scan_status.setToolTip("")
         if index:
             self._scan_queue = deque(
-                capture for capture in self._dataset.captures("board")
-                if capture.capture_id not in self._predictions
+                capture for capture in self._dataset.captures(self._task)
+                if (
+                    capture.capture_id not in self._obstruction_predictions
+                    and capture.obstruction_label in ("clear", "obstructed")
+                    if self._task == "obstruction"
+                    else capture.capture_id not in self._predictions
+                )
             )
             self._scan_errors.clear()
             if self._scan_queue:
@@ -445,19 +484,28 @@ class ImageExplorer(QDialog):
         self._filter.blockSignals(blocked)
 
     def _scan_image(self) -> None:
-        model = self._review_model
-        assert model is not None
         capture = self._scan_queue.popleft()
         try:
-            scores = model.predict(self._dataset.image(capture))
-            if not (np.isfinite(scores.occupancy).all() and np.isfinite(scores.white).all()):
-                raise ValueError("The test model returned non-finite predictions.")
-            labels = np.where(
-                scores.occupancy >= model.occupancy_threshold,
-                np.where(scores.white >= 0.5, 1, 2),
-                0,
-            )
-            self._predictions[capture.capture_id] = tuple(labels.ravel().tolist())
+            image = self._dataset.image(capture)
+            if self._task == "obstruction":
+                obstruction_model = self._obstruction_review_model
+                assert obstruction_model is not None
+                probability = obstruction_model.predict(image)
+                self._obstruction_predictions[capture.capture_id] = ObstructionResult(
+                    obstruction_model.classify(probability), probability,
+                )
+            else:
+                model = self._review_model
+                assert model is not None
+                scores = model.predict(image)
+                if not (np.isfinite(scores.occupancy).all() and np.isfinite(scores.white).all()):
+                    raise ValueError("The test model returned non-finite predictions.")
+                labels = np.where(
+                    scores.occupancy >= model.occupancy_threshold,
+                    np.where(scores.white >= 0.5, 1, 2),
+                    0,
+                )
+                self._predictions[capture.capture_id] = tuple(labels.ravel().tolist())
         except (ValueError, OSError, cv2.error) as error:
             self._scan_errors.append(f"{capture.image_path}: {error}")
         if self._scan_queue:
@@ -511,6 +559,20 @@ class ImageExplorer(QDialog):
                 mismatches.append(square)
         return tuple(mismatches)
 
+    def _matches_disagreement_filter(self, capture: StoredCapture) -> bool:
+        if self._task == "obstruction":
+            prediction = self._obstruction_predictions.get(capture.capture_id)
+            return (
+                prediction is not None
+                and prediction.decision != "unknown"
+                and capture.obstruction_label in ("clear", "obstructed")
+                and capture.obstruction_label != prediction.decision
+            )
+        return bool(self._disagreements(
+            capture, parse_fen_piece_placement(capture.fen_piece_placement or ""),
+            capture.verified_squares,
+        ))
+
     def _reload_captures(self, capture_id: str | None, *, pin_pending: bool = False) -> None:
         captures = self._dataset.captures(self._task)
         if self._filter_index:
@@ -519,10 +581,7 @@ class ImageExplorer(QDialog):
                 if (
                     pin_pending and capture.capture_id == capture_id
                     and capture.metadata.get("review_pending_acceptance") is True
-                ) or self._disagreements(
-                    capture, parse_fen_piece_placement(capture.fen_piece_placement or ""),
-                    capture.verified_squares,
-                )
+                ) or self._matches_disagreement_filter(capture)
             ]
         self._captures = captures
         self._index = next(
@@ -531,8 +590,20 @@ class ImageExplorer(QDialog):
         )
 
     def _show_disagreements(self, position: Position) -> None:
+        capture = self._captures[self._index]
+        if self._task == "obstruction":
+            prediction = self._obstruction_predictions.get(capture.capture_id)
+            if self._filter_index and prediction is not None and self._matches_disagreement_filter(capture):
+                stored = "Obstructed" if capture.obstruction_label == "obstructed" else "Not obstructed"
+                predicted = "Obstructed" if prediction.decision == "obstructed" else "Not obstructed"
+                self._disagreement_status.setText(
+                    f"Saved: {stored}. AI: {predicted} ({prediction.probability:.0%} obstruction)."
+                )
+            else:
+                self._disagreement_status.clear()
+            return
         squares = self._disagreements(
-            self._captures[self._index], position,
+            capture, position,
             self._matching_verifications(position, self._verified_labels),
         )
         self._board.set_reconciliation_squares(squares)
@@ -649,6 +720,7 @@ class ImageExplorer(QDialog):
         self._verified_labels = {}
         self._board.set_reconciliation_squares(())
         self._disagreement_status.clear()
+        self._update_unlabelled_navigation()
         self._delete.setEnabled(bool(self._captures))
         self._fen.setEnabled(bool(self._captures))
         self._obstruction_choice.setEnabled(bool(self._captures))
@@ -713,7 +785,9 @@ class ImageExplorer(QDialog):
                 0, f"Original position (FEN): {capture.requested_fen_piece_placement}",
             )
         if capture.metadata.get("label_provenance") == _MANUAL_OCCUPATION_SOURCE:
-            details.insert(0, f"Accepted game FEN at capture: {capture.metadata['accepted_game_fen']}")
+            game_fen = capture.metadata.get("accepted_game_fen")
+            if isinstance(game_fen, str):
+                details.insert(0, f"Accepted game FEN at capture: {game_fen}")
             details.append(f"Projector mode at capture: {capture.metadata['projector_mode']}")
         self._details.setText("\n".join(details))
 
@@ -897,6 +971,7 @@ class ImageExplorer(QDialog):
     def _review_obstruction_label(self) -> None:
         self._save_labels()
         if not self._label_error:
+            self._update_unlabelled_navigation()
             self._navigate(1)
 
     def _accept_review(self) -> None:
@@ -1744,13 +1819,16 @@ class _OfflineObstructionTrial:
     def reset(self) -> None:
         self.detector.reset()
         self._previous_frame: ImageArray | None = None
+        self._blocking = True
+        self.discard_capture()
+
+    def discard_capture(self) -> None:
         self._entry: _TrialFrame | None = None
         self._peak: _TrialFrame | None = None
         self._peak_score = 0
-        self._blocking = True
 
     def observe(
-        self, frame: ImageArray, grid: FloatArray, turns: int,
+        self, frame: ImageArray, grid: FloatArray, turns: int, *, collect_images: bool,
     ) -> tuple[bool, str, tuple[tuple[str, _TrialFrame], ...]]:
         if frame is self._previous_frame:
             return self._blocking, "", ()
@@ -1768,6 +1846,8 @@ class _OfflineObstructionTrial:
             except (ValueError, RuntimeError, cv2.error) as error:
                 decision = "error"
                 advisory = f"advisory AI failed: {error}"
+        if not collect_images:
+            return self._blocking, advisory, ()
         if active and (self.detector.crossing_detected or self._entry is not None):
             sample = _TrialFrame(frame, utc_now(), decision)
             if self._entry is None:
@@ -1837,6 +1917,12 @@ class WholeBoardVisionTools:
             1,
             int(str(self.window._settings.value(_PIECE_SET_ID_SETTING, 1))),
         )
+        self.collect_gameplay_occupation = bool(self.window._settings.value(
+            _COLLECT_GAMEPLAY_OCCUPATION_SETTING, True, type=bool,
+        ))
+        self.collect_gameplay_obstruction = bool(self.window._settings.value(
+            _COLLECT_GAMEPLAY_OBSTRUCTION_SETTING, True, type=bool,
+        ))
         self.capture_interval = max(
             1,
             int(
@@ -1890,8 +1976,7 @@ class WholeBoardVisionTools:
         trial = _OfflineObstructionTrial()
         self.offline_trial = trial
         try:
-            candidate = _latest_candidate(_OBSTRUCTION_TEST_MODELS, "Train obstruction AI")
-            trial.model = ObstructionAiModel(candidate / OBSTRUCTION_MODEL_PATH.name)
+            trial.model = _load_obstruction_test_model()
         except (OSError, ValueError) as error:
             self.window._projector_status.setText(f"Trial advisory model unavailable: {error}")
         else:
@@ -1905,7 +1990,10 @@ class WholeBoardVisionTools:
             return True
         grid = calibration.mapping.camera_grid
         try:
-            blocking, advisory, samples = trial.observe(frame, grid, window._board_quarter_turns)
+            blocking, advisory, samples = trial.observe(
+                frame, grid, window._board_quarter_turns,
+                collect_images=self.collect_gameplay_obstruction,
+            )
         except (ValueError, RuntimeError, cv2.error) as error:
             trial.reset()
             window._occupancy_status.setText(f"Offline obstruction trial paused: {error}")
@@ -2019,8 +2107,7 @@ class WholeBoardVisionTools:
             QMessageBox.warning(window, title, "A live camera and active calibration are required.")
             return
         try:
-            candidate = _latest_candidate(_OBSTRUCTION_TEST_MODELS, "Train obstruction AI")
-            model = ObstructionAiModel(candidate / OBSTRUCTION_MODEL_PATH.name)
+            model = _load_obstruction_test_model()
         except (OSError, ValueError) as error:
             QMessageBox.warning(window, title, str(error))
             return
@@ -2096,9 +2183,22 @@ class WholeBoardVisionTools:
             self.window._settings.setValue(_CAPTURE_INTERVAL_SETTING, value)
             self.window._settings.sync()
 
+    def set_gameplay_occupation_collection(self, enabled: bool) -> None:
+        self.collect_gameplay_occupation = enabled
+        self.window._settings.setValue(_COLLECT_GAMEPLAY_OCCUPATION_SETTING, enabled)
+        self.window._settings.sync()
+
+    def set_gameplay_obstruction_collection(self, enabled: bool) -> None:
+        self.collect_gameplay_obstruction = enabled
+        self.last_obstruction = None
+        if not enabled and self.offline_trial is not None:
+            self.offline_trial.discard_capture()
+        self.window._settings.setValue(_COLLECT_GAMEPLAY_OBSTRUCTION_SETTING, enabled)
+        self.window._settings.sync()
+
     def capture_gameplay_position(self, position: Position) -> None:
         self.move_count += 1
-        if self.move_count % self.capture_interval:
+        if not self.collect_gameplay_occupation or self.move_count % self.capture_interval:
             return
         frame = self.window._latest_frame
         calibration = self.window._calibration_result
@@ -2170,25 +2270,19 @@ class WholeBoardVisionTools:
     def capture_occupation_error(self) -> None:
         window = self.window
         title = "Capture occupation error"
-        controller = window._lichess_game_controller
-        if (
-            window._exclusive_board_diagnostic_active
-            or not window._reference_move_tracker.initialized
-            or (controller is None and window._game_mode != "offline-game")
-        ):
-            QMessageBox.warning(window, title, "An active physical game with a move reference is required.")
-            return
         frame = window._latest_frame
         calibration = window._calibration_result
-        if (
-            frame is None or calibration is None or not window._camera_geometry_ready
-            or window._calibrator.active or window._board_orientation_needs_detection
-            or window._piece_side_orientation_needs_detection
-        ):
-            QMessageBox.warning(window, title, "A live frame, verified camera grid, and known White side are required.")
+        if frame is None or calibration is None:
+            missing = "a live camera frame" if frame is None else "a calibrated camera grid"
+            QMessageBox.warning(window, title, f"Could not save the capture without {missing}.")
             return
-        position = window._legal_game.position if controller is None else controller.physical_position
-        fen = window._legal_game.fen if controller is None else controller.physical_fen
+        controller = window._lichess_game_controller
+        if controller is not None:
+            position, fen = controller.physical_position, controller.physical_fen
+        elif window._game_mode == "offline-game":
+            position, fen = window._legal_game.position, window._legal_game.fen
+        else:
+            position, fen = window._board_widget.pieces, None
         timestamp = utc_now()
         try:
             canonical = canonical_board_image(
@@ -2216,7 +2310,7 @@ class WholeBoardVisionTools:
         window.statusBar().showMessage("Occupation error saved for review.", 5000)
 
     def capture_obstruction(self, obstructed: bool) -> None:
-        if obstructed == self.last_obstruction:
+        if not self.collect_gameplay_obstruction or obstructed == self.last_obstruction:
             return
         frame = self.window._latest_frame
         calibration = self.window._calibration_result
@@ -2285,13 +2379,21 @@ def install_vision_tools(
     )
     menu.addAction("Train obstruction AI").triggered.connect(tools.train_obstruction)
     menu.addAction("Test obstruction AI").triggered.connect(tools.test_obstruction)
-    trial = menu.addAction("Offline obstruction trial (collect images)")
+    trial = menu.addAction("Offline obstruction trial")
     trial.setCheckable(True)
     trial.toggled.connect(tools.toggle_offline_trial)
     menu.addSeparator()
     menu.addAction("Select board and piece set...").triggered.connect(
         tools.select_equipment
     )
+    occupation_collection = menu.addAction("Collect gameplay occupation images")
+    occupation_collection.setCheckable(True)
+    occupation_collection.setChecked(tools.collect_gameplay_occupation)
+    occupation_collection.toggled.connect(tools.set_gameplay_occupation_collection)
+    obstruction_collection = menu.addAction("Collect gameplay obstruction images")
+    obstruction_collection.setCheckable(True)
+    obstruction_collection.setChecked(tools.collect_gameplay_obstruction)
+    obstruction_collection.toggled.connect(tools.set_gameplay_obstruction_collection)
     menu.addAction("Automatic capture interval...").triggered.connect(
         tools.configure_capture_interval
     )

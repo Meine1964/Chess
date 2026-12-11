@@ -390,7 +390,8 @@ all-64 stepping remain planned test modes.
 - Display a Lichess-colored 8x8 board in the control window.
 - Map interface `a8` at top left through `h1` at bottom right to the physical
   8x8 mesh.
-- Project one inset quadrilateral when its interface square is clicked.
+- Project one inset quadrilateral when its interface square is clicked
+  (Shift-click in Offline legal play, where ordinary clicks play moves).
 - Use static bright cyan `#00ffff` on dark physical squares.
 - Use related static azure `#007fff` on light physical squares.
 - Clear the projection when the selected square is clicked again or **Black**

@@ -16,15 +16,20 @@ main window.
 - **Occupation Image Explorer...** opens the whole-board review window. It shows the
   canonical camera image beside the FEN-rendered board, permits FEN correction,
   and lets the reviewer include or exclude individual squares from training.
-- **Capture occupation error** (`Ctrl+Shift+O`) saves the current gameplay
-  camera image and accepted physical FEN as a draft for occupation review.
+- **Capture occupation error** (`Ctrl+Shift+O`) immediately saves the latest
+  camera image and current board position as a draft for occupation review.
+  It does not require active gameplay or a move reference.
 - **Obstruction Image Explorer...** reviews and corrects stored obstruction
   labels. **Collect obstruction images...** captures operator-labelled clear
   or obstructed views without requiring a trained model.
 - **Select board and piece set...** stores independent positive numeric
   identities for the active physical board and piece set.
 - **Automatic capture interval...** configures the number of accepted player
-  moves between automatic gameplay captures; the default is ten.
+  moves between automatic gameplay occupation captures; the default is ten.
+- **Collect gameplay occupation images** and **Collect gameplay obstruction
+  images** independently control automatic image saving. Both are on by
+  default for existing behavior, and changes persist across restarts.
+  These switches do not alter move detection or manual capture tools.
 - Separators divide Tools into occupation (collect, review, train, test),
   obstruction (collect, review, train, test), and shared capture settings.
 - **Train occupation AI** and **Train obstruction AI** train in the
@@ -34,9 +39,10 @@ main window.
 - **Test obstruction AI** runs the latest obstruction candidate against the
   live camera and projects a white dot outside the midpoint of the h-file
   edge when the model reports an obstruction.
-- **Offline obstruction trial (collect images)** uses board-edge motion
-  instead of the AI veto in Offline legal game and saves unlabelled reach
-  images for review. The switch is off on startup and has no effect in Lichess.
+- **Offline obstruction trial** uses board-edge motion instead of the AI
+  veto in Offline legal game. It saves unlabelled reach images only if
+  **Collect gameplay obstruction images** is on. The trial is off on
+  startup and has no effect in Lichess.
 - Board-recognition data is stored in
   `vision-data/board-recognition`; obstruction data is stored in
   `vision-data/obstruction-detection`.
@@ -69,6 +75,18 @@ main window.
 
 - The menu shall be flat and contain no submenus.
 - **Offline legal game** is the normal local-play action.
+- In **Offline legal game**, click a piece of the side to move and then a
+  legal destination to play directly on the UI board. Click the selected
+  source again to deselect it. No move-entry command or camera confirmation
+  is required. Shift-click projects a square; in other modes ordinary clicks
+  still project squares and do not enter moves.
+- After a UI move pauses camera tracking, restore the same position on the
+  physical board. Tracking resumes automatically once the camera confirms
+  matching occupancy. No menu command is required.
+- If automatic matching fails after a UI move, **Confirm physical board
+  matches** manually confirms the current Offline position. Use it only
+  after checking every piece against the UI. The app takes a new reference
+  once the camera view is clear; this does not play a move.
 - **Connect / Disconnect** and **Open selected game in browser** expose the
   Lichess commands directly.
 - Each ongoing Lichess game shall appear as a direct checkable action after the
