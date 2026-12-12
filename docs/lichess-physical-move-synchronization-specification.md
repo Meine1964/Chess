@@ -984,23 +984,17 @@ be treated as hand activity and shall not cause repeated black/reproject
 flashing. Black output is permitted only for the deliberate settled evidence
 measurement.
 
-Confirmed board-edge entry during either manipulation phase shall count as
-manipulation activity even if the player completes the movement during the
-settling detector's projection-arming observations. After confirmed departure,
-the normal quiet-observation requirement shall still be satisfied before the
-projector turns black. This prevents an immediate choice or replacement from
-leaving promotion confirmation waiting indefinitely without allowing
-projector startup alone to trigger an evidence measurement.
+Allow one settled check on initial projection and after each new provisional
+choice, so an action completed during projection arming is not missed.
+The quiet-observation requirement still applies before turning the projector
+black, and the independent obstruction gate must clear before measurement.
 
-During Offline obstruction trial promotion, the board-edge gate shall stop
-counting a compact, stationary component contained in a single calibrated
-choice region or the promotion destination as a crossing. Motion and components
-extending beyond those regions still use the normal crossing rules. The
-ordinary quiet interval, black-frame choice measurement, and replacement
-verification still apply. During the Offline trial, projected-frame crossing
-evidence shall not indefinitely prevent a blackout: once the promotion regions
-settle, turn the projector black and require fresh frames and a clear edge gate
-before measuring. A blocked or stale frame shall not change the choice or
+Promotion region settling controls when to remove the projected choices and
+does not feed back into obstruction detection. After the regions settle, turn
+the projector black and require fresh frames and the normal mode-specific
+obstruction gate before measuring choices or replacement. The Offline detector
+handles compact stationary changes the same way on all board edges, without
+knowing the promotion regions. A blocked or stale frame shall not change the choice or
 complete the move. After each new provisional choice, allow one settled
 confirmation check even if the player moved during projector arming; an
 unchanged choice shall not trigger repeated blackouts without further activity.
@@ -1046,10 +1040,16 @@ with the last selected white highlight and selected-piece destination icon.
 
 Completion shall require all four virtual squares to be empty, the promotion
 source to remain empty, and the destination to be occupied by the moving color.
-Final replacement verification shall supply the expected post-move occupied
-squares to piece-colour classification so the promotion destination is
-actually classified. Omitting that context and therefore treating every
-square colour as uncertain shall not reject an otherwise complete promotion.
+Final replacement verification in Offline and Lichess play shall use fresh,
+distinct, unobstructed black-projector frames and a new Board Recognition
+stability window. Require the source to be confirmed empty, the destination
+to be confirmed occupied, and the latest frame to support both labels and
+the moving colour on the destination. Pass measured occupancy, not the
+expected post-move position, to the reference tracker. Empty, uncertain,
+or wrong-colour destination evidence shall not advance the game or replace
+the reference. Resume confirmation with the provisional choice intact.
+Automated tests cover the reported empty destination, unstable or stale
+occupancy, wrong colour, and successful Offline and Lichess completion.
 The camera cannot prove physical piece type, so the last unambiguous virtual
 selection is authoritative for the UCI promotion suffix; the destination icon
 is instruction and confirmation feedback, not optical proof. Only then shall

@@ -858,29 +858,38 @@ The replacement changes recognition implementation, not gameplay policy:
 
 Errors are explicit. Missing, invalid, slow, or incompatible models do not
 produce empty boards, clear-obstruction decisions, or success-shaped defaults.
-Outside the explicit Offline obstruction trial, if Obstruction AI cannot run,
+In modes using the installed Obstruction AI, if it cannot run,
 the move-detection status reports the error and states that physical recognition
 is paused. Selecting Offline game from an
 already-matching tracked position enables the logical game but does not confirm
 a fresh physical observation. The runtime must not substitute a test candidate
 for a missing gameplay model.
 
-### 12.1 Offline obstruction collection trial
+### 12.1 Offline obstruction detection and collection
 
-**Tools > Offline obstruction trial** is an opt-in, non-persisted
-switch, effective only in Offline legal game without a connected Lichess game.
-Restarting leaves it off. Normal gameplay still requires the installed Obstruction
-AI to report clear. The trial uses the latest diagnostic candidate for advisory
-predictions only, including when those predictions are unavailable or erroneous.
-The trial must wait for the board-edge detector to arm, block during crossings and
+Offline legal game without a connected Lichess game uses board-edge motion
+automatically, including after restart, with no trial switch. Lichess and other
+modes retain the installed Obstruction AI gate. Offline recognition waits for the
+board-edge detector to arm, blocks during crossings and
 until three fresh no-crossing observations have elapsed, and otherwise retain the
 existing camera, orientation, projector, reference-settling and legal-move checks.
-Motion-detector failure pauses the trial rather than allowing recognition.
+Motion-detector failure pauses Offline physical recognition rather than allowing
+it. Missing or failed advisory AI never blocks an Offline move.
+
+Sample obstruction independently of the move tracker on the camera update
+tick, before gameplay consumes the result. Only fresh calibrated frames in
+normal black-output mode can update the detector. Non-observation periods
+provide no clear evidence. A game reset, undo, or change of turn does not
+reset the optical baseline. Offline edge detection treats compact stationary
+edge changes alike on every edge, independent of game state; larger or moving
+crossings still block. A sustained block reports the Offline detector's
+component bounds and pixel counts in runtime diagnostics. Only positive
+obstruction evidence drives the projected hand.
 
 **Tools > Collect gameplay occupation images** and **Tools > Collect gameplay
 obstruction images** persist independently and default to on. The occupation
 switch only controls interval-based saving after accepted moves. The obstruction
-switch controls both trial reach captures and normal Obstruction AI decision
+switch controls both Offline reach captures and installed Obstruction AI decision
 change captures. Turning it off drops an unfinished reach without resetting
 the motion detector. A write already submitted can finish. Neither switch
 changes recognition, move acceptance, or manual capture.
@@ -893,9 +902,16 @@ Short reaches need no fixed one-second delay. Skip repetitive handling frames
 that are visually similar to entry; save at most three per reach. Write complete
 canonical 12x12 captures in a bounded background job with one session per game
 segment, `unknown` and unverified until reviewed in the Obstruction Image
-Explorer. Record the capture phase and advisory decision as metadata, never as
-the training label. Cancel an incomplete reach on trial toggle or vision
-discontinuity. Report capture failures or backlog without rejecting a legal move.
+Explorer. On the background capture path only, use the latest diagnostic
+candidate, if available, to record an advisory decision as metadata alongside
+the phase, never as the training label. Report advisory failures independently
+of move recognition. Cancel an incomplete reach on vision discontinuity.
+Report capture failures or backlog without rejecting a legal move.
+
+Automated checks cover the default Offline gate, unchanged Lichess routing,
+projection gaps and stale frames, sustained-crossing diagnostics, promotion
+blackout checks, and reach capture with or without an advisory candidate.
+Verification on the physical board after restart remains pending.
 
 ### 12.2 Live occupation test
 

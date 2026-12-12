@@ -124,7 +124,7 @@ def test_manipulation_detector_waits_for_activity_then_quiet() -> None:
     assert detector.observe(active, polygons)
 
 
-def test_manipulation_detector_accepts_marked_activity_during_arming() -> None:
+def test_manipulation_detector_allows_one_settled_probe_without_prior_activity() -> None:
     polygons = promotion_choice_polygons(_grid(), "top")
     detector = ManipulationSettlingDetector(
         arming_observations=2,
@@ -133,9 +133,8 @@ def test_manipulation_detector_accepts_marked_activity_during_arming() -> None:
     )
     frame = np.full((600, 600, 3), 120, dtype=np.uint8)
 
-    assert not detector.observe(frame, polygons)
-    detector.mark_activity()
-    assert not detector.observe(frame, polygons)
-    assert not detector.observe(frame, polygons)
-    assert not detector.observe(frame, polygons)
-    assert detector.observe(frame, polygons)
+    assert not detector.observe(frame, polygons, allow_quiet_probe=True)
+    assert not detector.observe(frame, polygons, allow_quiet_probe=True)
+    assert not detector.observe(frame, polygons, allow_quiet_probe=True)
+    assert not detector.observe(frame, polygons, allow_quiet_probe=True)
+    assert detector.observe(frame, polygons, allow_quiet_probe=True)

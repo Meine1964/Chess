@@ -425,25 +425,11 @@ all-64 stepping remain planned test modes.
   during gameplay.
 - Make the indicator available as an overlay in every projector display mode,
   including an otherwise black frame.
-- The indicator means "a hand is over the board; moves are not registered".
-  It shows the sensor that actually gates move registration in the current
-  phase:
-  - While the reference move tracker observes the black board, illuminate
-    the indicator for an `obstructed` AI decision, a detected crossing in
-    the Offline obstruction trial, or a tracker result of `activity`
-    (frame-to-frame motion) or `waiting-for-clear` (a hand or object obscures
-    the board or the moved piece). Clear it on other tracker results. An
-    unavailable or uncertain AI decision, initial arming, and quiet settling
-    after a trial crossing may block registration, but shall not light the
-    indicator by themselves. Keep the corresponding pause status visible in
-    the control window.
-  - While Lichess move guidance or an illegal-move correction is projected,
-    the tracker cannot observe the board, so illuminate the indicator from the
-    board-edge crossing detector described below.
-  - In short transitional phases where neither sensor runs (blackout
-    settling, accepted-move marking, reconciliation blackout), keep the last
-    indicator state. Without a camera frame or calibration, clear it.
-- The board-edge crossing detector runs only while Lichess guidance or an
+- The hand indicator reflects only a positive result from the independent
+  obstruction detector: an Offline board-edge crossing or an `obstructed`
+  AI result. Move-tracker activity, guidance motion, settling, arming,
+  unavailable evidence, and uncertain AI results do not light it.
+- The separate guidance crossing detector runs only while Lichess guidance or an
   illegal-move correction is projected. It detects a camera activity
   component with material pixels inside the board, outside the board, and at
   the outer rim of the one-square observation halo. This full connected path

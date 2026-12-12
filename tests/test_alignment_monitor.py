@@ -642,6 +642,36 @@ def test_failed_fringe_refinement_keeps_the_measured_offset_correction() -> None
     )
 
 
+@pytest.mark.parametrize("final_pattern_visible", [True, False])
+def test_close_same_orientation_matches_proceed_to_optical_verification(
+    final_pattern_visible: bool,
+) -> None:
+    moved = _detection(offset_x=2.9)
+    monitor, events, clock = _recovering_monitor(moved)
+
+    _drive_recovery(
+        monitor, events, clock, moved, moved.grid_points, 1.45,
+        dark_stages=frozenset() if final_pattern_visible else frozenset({"verify"}),
+    )
+
+    assert _requested_patterns(events)[-2:] == ["verify-pattern", "verify-inverse"]
+    if final_pattern_visible:
+        assert not events["failed"]
+        result, message, details, _images = events["completed"][0]
+        assert "drift corrected" in message
+        assert details["mapping_changed"] is True
+        np.testing.assert_allclose(
+            result.mapping.projector_grid, _detection(offset_x=1.45).grid_points,
+            atol=0.35,
+        )
+    else:
+        assert not events["completed"]
+        message, details, _images = events["failed"][0]
+        assert "final check" in message
+    assert details["measurement_only"] is True
+    assert details["selected"] is None
+
+
 def test_re_measured_alignment_must_pass_the_final_check() -> None:
     moved = _detection(offset_x=8)
     monitor, events, clock = _recovering_monitor(moved)

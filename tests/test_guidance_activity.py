@@ -11,7 +11,6 @@ from src.chess_camera.guidance_activity import (
     BoardEdgeActivityDetector,
 )
 from src.chess_camera.legal_game import LegalGame
-from src.chess_camera.promotion_selection import promotion_choice_polygons
 from src.chess_camera.reference_move_tracker import ReferenceTrackerUpdate
 
 
@@ -99,31 +98,26 @@ def test_board_edge_indicator_requires_activity_across_boundary() -> None:
     assert detector.largest_component_pixels == 0
 
 
-def test_promotion_choice_releases_stationary_boundary_change_but_not_reach() -> None:
+def test_optical_gate_releases_compact_stationary_boundary_change_but_not_reach() -> None:
     frame = _frame()
     grid = _camera_grid()
-    regions = promotion_choice_polygons(grid, "top")
     detector = BoardEdgeActivityDetector(
         arming_observations=1, confirmation_observations=1,
         quiet_observations=2, minimum_square_fraction=0.01,
+        ignore_compact_stationary_changes=True,
     )
-    assert not detector.observe(frame, grid, promotion_regions=regions)
+    assert not detector.observe(frame, grid)
     reach = frame.copy()
     cv2.rectangle(reach, (415, 55), (510, 270), (20, 20, 20), -1)
-    assert detector.observe(reach, grid, promotion_regions=regions)
-    assert detector.observe(reach, grid, promotion_regions=regions)
+    assert detector.observe(reach, grid)
+    assert detector.observe(reach, grid)
     piece = frame.copy()
     cv2.rectangle(piece, (427, 100), (462, 200), (20, 20, 20), -1)
-    assert detector.observe(piece, grid, promotion_regions=regions)
+    assert detector.observe(piece, grid)
     assert detector.crossing_detected
-    assert detector.observe(piece, grid, promotion_regions=regions)
+    assert detector.observe(piece, grid)
     assert not detector.crossing_detected
-    assert not detector.observe(piece, grid, promotion_regions=regions)
-
-    detector.reset()
-    assert not detector.observe(frame, grid)
-    assert detector.observe(piece, grid)
-    assert detector.observe(piece, grid)
+    assert not detector.observe(piece, grid)
 
 
 def test_board_edge_indicator_is_independent_of_board_position_in_frame() -> None:
@@ -767,52 +761,13 @@ def _obstruction_indicator_window(**overrides: object) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
-def test_obstruction_indicator_follows_tracker_on_black_board() -> None:
-    window = _obstruction_indicator_window(
-        _board_edge_indicator_active=True
-    )
-
-    for state, expected in (
-        ("activity", True),
-        ("waiting-for-clear", True),
-        ("settling", False),
-        ("candidate", False),
-        ("accepted", False),
-        (None, False),
-    ):
-        CameraWindow._update_obstruction_indicator(
-            window,
-            state,
-            tracker_ran=True,
-        )
-        assert window._obstruction_indicator_active is expected
-        window._projector_window.set_edge_activity_indicator.assert_called_with(
-            expected
-        )
-
-
-def test_obstruction_indicator_uses_edge_detector_during_projection() -> None:
+def test_obstruction_indicator_ignores_gameplay_guidance_crossings() -> None:
     window = _obstruction_indicator_window(
         _lichess_guidance_projection_active=True,
         _board_edge_indicator_active=True,
     )
 
-    CameraWindow._update_obstruction_indicator(
-        window, None, tracker_ran=False
-    )
-    assert window._obstruction_indicator_active is True
-
-    window._lichess_guidance_projection_active = False
-    window._board_edge_indicator_active = False
-    CameraWindow._update_obstruction_indicator(
-        window, None, tracker_ran=False
-    )
-    assert window._obstruction_indicator_active is True
-
-    window._latest_frame = None
-    CameraWindow._update_obstruction_indicator(
-        window, None, tracker_ran=False
-    )
+    CameraWindow._update_obstruction_indicator(window)
     assert window._obstruction_indicator_active is False
 
 
@@ -821,9 +776,7 @@ def test_obstruction_indicator_shows_obstruction_on_black_board() -> None:
         _obstruction_blocking=True, _obstruction_detected=True,
     )
 
-    CameraWindow._update_obstruction_indicator(
-        window, None, tracker_ran=False
-    )
+    CameraWindow._update_obstruction_indicator(window)
 
     assert window._obstruction_indicator_active is True
 

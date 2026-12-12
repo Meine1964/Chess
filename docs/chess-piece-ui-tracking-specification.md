@@ -305,8 +305,18 @@ Restored settings are provisional until the startup checks below succeed.
    - The best hypothesis is selected when its score is at least 0.4 and
      every rival whose predicted grid differs by more than a quarter square
      scores at least 0.2 lower. Rivals within a quarter square predict nearly
-     the same mapping and do not make the result ambiguous. If three pattern
-     pairs yield no selectable hypothesis, recovery fails.
+     the same mapping and do not make the result ambiguous. If the only
+     competing matches above the score floor and within the margin are the
+     same-index camera-moved and board-moved grids, and they differ by at
+     most half a square at every corner, use the higher-scoring mapping
+     only as a starting point for optical measurement. Do not report what
+     moved. Require a fresh final optical check before adopting or saving
+     that mapping, even if the measured residual is already small. This
+     exception does not apply after a camera hardware change. If three
+     pattern pairs yield no selectable hypothesis or eligible measurement
+     seed, recovery fails and the saved calibration stays unchanged.
+     Automated recovery tests exercise both successful measurement and
+     rejection when the final optical pattern is missing.
    - The selected hypothesis is only a coarse explanation; when the camera
      and board both moved (or the projector moved), neither explanation is
      exact. The remaining offset is therefore measured, not assumed:

@@ -56,6 +56,7 @@ _RECOVERY_RESPONSE_OFFSET = 20.0
 _RECOVERY_MINIMUM_SCORE = 0.4
 _RECOVERY_MINIMUM_MARGIN = 0.2
 _RECOVERY_RIVAL_SEPARATION = 0.25
+_RECOVERY_MEASUREMENT_SEED_MAX_SEPARATION = 0.5
 _RECOVERY_MINIMUM_SCORED_SQUARES = 16
 _RECOVERY_SAMPLE_OFFSETS = np.linspace(0.3, 0.7, 5, dtype=np.float32)
 _RECOVERY_ACCEPTED_RESIDUAL = 0.05
@@ -126,6 +127,7 @@ class _RecoveryState:
     last_hypotheses: tuple[RecoveryHypothesis, ...] = ()
     last_error: str | None = None
     selected: RecoveryHypothesis | None = None
+    measurement_only: bool = False
     board_camera_grid: FloatArray | None = None
     candidate: CalibrationResult | None = None
     measure_response: FloatArray | None = None
@@ -426,6 +428,30 @@ def select_recovery_hypothesis(
             and rival.score > best.score - _RECOVERY_MINIMUM_MARGIN
         ):
             return None
+    return best
+
+
+def _ambiguous_recovery_measurement_seed(
+    hypotheses: tuple[RecoveryHypothesis, ...],
+) -> RecoveryHypothesis | None:
+    best = max(hypotheses, key=lambda hypothesis: hypothesis.score)
+    contenders = [
+        hypothesis for hypothesis in hypotheses
+        if hypothesis.score >= _RECOVERY_MINIMUM_SCORE
+        and hypothesis.score > best.score - _RECOVERY_MINIMUM_MARGIN
+    ]
+    if (
+        len(contenders) != 2
+        or {hypothesis.name for hypothesis in contenders} != {"board_moved", "camera_moved"}
+        or any(hypothesis.symmetry != 0 for hypothesis in contenders)
+    ):
+        return None
+    first, second = contenders
+    separation = float(
+        np.max(np.linalg.norm(first.camera_grid - second.camera_grid, axis=2))
+    )
+    if separation > _RECOVERY_MEASUREMENT_SEED_MAX_SEPARATION * best.square_width:
+        return None
     return best
 
 
@@ -1372,6 +1398,9 @@ class AlignmentMonitor(QObject):
         state.last_response = response
         state.last_hypotheses = hypotheses
         selected = select_recovery_hypothesis(hypotheses)
+        if selected is None and state.reason == "camera-grid-displaced":
+            selected = _ambiguous_recovery_measurement_seed(hypotheses)
+            state.measurement_only = selected is not None
         if selected is None:
             best_score = max(hypothesis.score for hypothesis in hypotheses)
             state.last_error = (
@@ -1457,7 +1486,10 @@ class AlignmentMonitor(QObject):
             state.measured_residual is not None
             and state.measured_residual <= _RECOVERY_ACCEPTED_RESIDUAL
         ):
-            self._complete_recovery(hypothesis, refined=False)
+            if state.measurement_only:
+                self._queue_recovery_patterns("verify", hypothesis.mapping.projector_grid)
+            else:
+                self._complete_recovery(hypothesis, refined=False)
             return
         if warp is not None:
             try:
@@ -1626,7 +1658,7 @@ class AlignmentMonitor(QObject):
         )
         if startup_check and not mapping_changed:
             message = "Startup projector alignment verified; saved mapping unchanged."
-        elif startup_check and state.verification is not None:
+        elif (startup_check or state.measurement_only) and state.verification is not None:
             message = (
                 "Startup projector drift corrected; "
                 f"final check score {state.verification['score']:.2f}."
@@ -1682,7 +1714,11 @@ class AlignmentMonitor(QObject):
             "hypotheses": [
                 hypothesis.diagnostic() for hypothesis in state.last_hypotheses
             ],
-            "selected": None if selected is None else selected.diagnostic(),
+            "measurement_only": state.measurement_only,
+            "selected": (
+                None if selected is None or state.measurement_only
+                else selected.diagnostic()
+            ),
             "measured_residual_square_fraction": (
                 None
                 if state.measured_residual is None

@@ -441,34 +441,42 @@ def test_board_holdout_requires_confident_occupancy_and_colour(tmp_path) -> None
     assert "colour coverage 0.0%" in message
 
 
-@pytest.mark.parametrize("collect_images", [True, False])
-def test_offline_trial_gates_short_reach_independently_of_capture(tmp_path, collect_images: bool) -> None:
+@pytest.mark.parametrize(
+    ("collect_images", "candidate_available"), [(True, True), (True, False), (False, False)],
+)
+def test_offline_motion_gates_short_reach_independently_of_capture(
+    tmp_path, monkeypatch, collect_images: bool, candidate_available: bool,
+) -> None:
     _, grid = camera_frame_and_grid()
     quiet = np.full((640, 640, 3), 110, np.uint8)
     entry, handling = quiet.copy(), quiet.copy()
     entry[115:205, 230:340] = 20
     handling[115:310, 230:340] = 20
-    trial = whole_board_tools._OfflineObstructionTrial()
-    trial.model = MagicMock()
-    trial.model.classify.return_value = "obstructed"
+    gate = whole_board_tools._OfflineObstruction()
+    model = MagicMock()
+    model.classify.return_value = "obstructed"
+    load_model = MagicMock(return_value=model)
+    if not candidate_available:
+        load_model.side_effect = ValueError("No test candidate.")
+    monkeypatch.setattr(whole_board_tools, "_load_obstruction_test_model", load_model)
 
     def observe(frame):
-        return trial.observe(frame, grid, 0, collect_images=collect_images)
+        return gate.observe(frame, grid, collect_images=collect_images)
 
     first = quiet.copy()
     assert observe(first)[0]
     for _ in range(10):
         assert observe(first)[0]
     for _ in range(9):
-        blocking, advisory, _ = observe(quiet.copy())
+        blocking, _ = observe(quiet.copy())
     assert not blocking
-    assert advisory == "AI says obstructed"
     assert observe(entry)[0]
     assert observe(handling)[0]
     for _ in range(2):
         assert observe(quiet.copy())[0]
-    blocking, _, samples = observe(quiet.copy())
+    blocking, samples = observe(quiet.copy())
     assert not blocking
+    load_model.assert_not_called()
     if not collect_images:
         assert not samples
         return
@@ -478,10 +486,19 @@ def test_offline_trial_gates_short_reach_independently_of_capture(tmp_path, coll
     dataset = WholeBoardDataset.create(tmp_path)
     dataset.register_board(1)
     dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
-    whole_board_tools._save_trial_frames(dataset, samples, grid, 0, "offline-game", 1, 1, 20)
+    advisory_error = whole_board_tools._save_reach_frames(
+        dataset, samples, grid, 0, "offline-game", 1, 1, 20,
+    )
+    assert advisory_error == (
+        None if candidate_available else "Offline obstruction advisory unavailable: No test candidate."
+    )
+    load_model.assert_called_once_with()
     captures = dataset.captures("obstruction")
     assert {capture.metadata["reach_phase"] for capture in captures} == {"entry", "handling", "quiet"}
     assert len({capture.metadata["reach_id"] for capture in captures}) == 1
+    assert {capture.metadata["advisory_decision"] for capture in captures} == {
+        "obstructed" if candidate_available else "unavailable",
+    }
     assert {(c.obstruction_label, c.verification_status, c.session_id) for c in captures} == {
         ("unknown", "unverified", "offline-game"),
     }

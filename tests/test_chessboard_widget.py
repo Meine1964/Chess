@@ -1021,7 +1021,6 @@ def test_main_commands_are_available_from_menus(
         "Obstruction Image Explorer...",
         "Train obstruction AI",
         "Test obstruction AI",
-        "Offline obstruction trial",
         None,
         "Select board and piece set...",
         "Collect gameplay occupation images",

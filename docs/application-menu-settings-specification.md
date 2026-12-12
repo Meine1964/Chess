@@ -39,10 +39,9 @@ main window.
 - **Test obstruction AI** runs the latest obstruction candidate against the
   live camera and projects a white hand between the projected clock positions
   when the model reports an obstruction.
-- **Offline obstruction trial** uses board-edge motion instead of the AI
-  veto in Offline legal game. It saves unlabelled reach images only if
-  **Collect gameplay obstruction images** is on. The trial is off on
-  startup and has no effect in Lichess.
+- Offline legal games always use board-edge motion for obstruction detection;
+  Lichess still uses the installed obstruction model. Offline reach images
+  are saved only if **Collect gameplay obstruction images** is on.
 - Board-recognition data is stored in
   `vision-data/board-recognition`; obstruction data is stored in
   `vision-data/obstruction-detection`.

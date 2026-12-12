@@ -1804,16 +1804,16 @@ class _VisionTraining(QDialog):
 
 
 @dataclass(frozen=True)
-class _TrialFrame:
+class _ReachFrame:
     image: ImageArray
     timestamp: str
-    decision: str
 
 
-class _OfflineObstructionTrial:
+class _OfflineObstruction:
     def __init__(self) -> None:
-        self.detector = BoardEdgeActivityDetector(quiet_observations=3)
-        self.model: ObstructionAiModel | None = None
+        self.detector = BoardEdgeActivityDetector(
+            quiet_observations=3, ignore_compact_stationary_changes=True,
+        )
         self.reset()
 
     def reset(self) -> None:
@@ -1823,34 +1823,22 @@ class _OfflineObstructionTrial:
         self.discard_capture()
 
     def discard_capture(self) -> None:
-        self._entry: _TrialFrame | None = None
-        self._peak: _TrialFrame | None = None
+        self._entry: _ReachFrame | None = None
+        self._peak: _ReachFrame | None = None
         self._peak_score = 0
 
     def observe(
-        self, frame: ImageArray, grid: FloatArray, turns: int, *, collect_images: bool,
-        promotion_regions: FloatArray | None = None,
-    ) -> tuple[bool, str, tuple[tuple[str, _TrialFrame], ...]]:
+        self, frame: ImageArray, grid: FloatArray, *, collect_images: bool,
+    ) -> tuple[bool, tuple[tuple[str, _ReachFrame], ...]]:
         if frame is self._previous_frame:
-            return self._blocking, "", ()
-        active = self.detector.observe(frame, grid, promotion_regions=promotion_regions)
+            return self._blocking, ()
+        active = self.detector.observe(frame, grid)
         self._previous_frame = frame
         self._blocking = active or not self.detector.armed
-        if self.model is None:
-            decision = "unavailable"
-            advisory = "candidate unavailable"
-        else:
-            try:
-                canonical = canonical_board_image(frame, grid, turns)
-                decision = self.model.classify(self.model.predict(canonical))
-                advisory = f"AI says {decision}"
-            except (ValueError, RuntimeError, cv2.error) as error:
-                decision = "error"
-                advisory = f"advisory AI failed: {error}"
         if not collect_images:
-            return self._blocking, advisory, ()
+            return self._blocking, ()
         if active and (self.detector.crossing_detected or self._entry is not None):
-            sample = _TrialFrame(frame, utc_now(), decision)
+            sample = _ReachFrame(frame, utc_now())
             if self._entry is None:
                 self._entry = sample
                 self._peak_score = 0
@@ -1858,25 +1846,31 @@ class _OfflineObstructionTrial:
                 self._peak = sample
                 self._peak_score = self.detector.largest_component_inside_pixels
         if self._blocking or self._entry is None:
-            return self._blocking, advisory, ()
+            return self._blocking, ()
         samples = [("entry", self._entry)]
         if self._peak is not None:
             samples.append(("handling", self._peak))
-        samples.append(("quiet", _TrialFrame(frame, utc_now(), decision)))
+        samples.append(("quiet", _ReachFrame(frame, utc_now())))
         self._entry = self._peak = None
-        return False, advisory, tuple(samples)
+        return False, tuple(samples)
 
 
-def _save_trial_frames(
+def _save_reach_frames(
     dataset: WholeBoardDataset,
-    samples: tuple[tuple[str, _TrialFrame], ...],
+    samples: tuple[tuple[str, _ReachFrame], ...],
     grid: FloatArray,
     turns: int,
     session: str,
     board_id: int,
     piece_set_id: int,
     illumination: int,
-) -> None:
+) -> str | None:
+    advisory_error = None
+    try:
+        model = _load_obstruction_test_model()
+    except (OSError, ValueError, RuntimeError, cv2.error) as error:
+        model = None
+        advisory_error = f"Offline obstruction advisory unavailable: {error}"
     entry: ImageArray | None = None
     attempt = uuid4().hex
     for phase, sample in samples:
@@ -1887,23 +1881,31 @@ def _save_trial_frames(
                 entry = thumbnail
             elif entry is not None and np.mean(np.max(cv2.absdiff(entry, thumbnail), axis=2) > 12) < 0.01:
                 continue
+        decision = "unavailable"
+        if model is not None:
+            try:
+                decision = model.classify(model.predict(canonical))
+            except (ValueError, RuntimeError, cv2.error) as error:
+                decision = "error"
+                advisory_error = f"Offline obstruction advisory failed: {error}"
         dataset.save_obstruction_capture(
             canonical, "unknown", verification_status="unverified", capture_type="gameplay",
             frame_timestamp=sample.timestamp, session_id=session, board_id=board_id,
             piece_set_id=piece_set_id, metadata={
-                "label_provenance": "offline-obstruction-trial",
+                "label_provenance": "offline-board-edge",
                 "reach_id": attempt,
                 "reach_phase": phase,
-                "advisory_decision": sample.decision,
+                "advisory_decision": decision,
                 "illumination_level": illumination,
             },
         )
+    return advisory_error
 
 
 @dataclass
 class WholeBoardVisionTools:
     window: "CameraWindow"
-    _trial_writer: ThreadPoolExecutor | None = None
+    _reach_writer: ThreadPoolExecutor | None = None
 
     def __post_init__(self) -> None:
         self._diagnostic_dialog: QDialog | None = None
@@ -1938,11 +1940,11 @@ class WholeBoardVisionTools:
         self.move_count = 0
         self.session_id = uuid4().hex
         self.last_obstruction: bool | None = None
-        self.offline_trial: _OfflineObstructionTrial | None = None
-        self._trial_write: Future[None] | None = None
-        self._trial_write_timer = QTimer(self.window)
-        self._trial_write_timer.setInterval(100)
-        self._trial_write_timer.timeout.connect(self._finish_trial_write)
+        self.offline_obstruction = _OfflineObstruction()
+        self._reach_write: Future[str | None] | None = None
+        self._reach_write_timer = QTimer(self.window)
+        self._reach_write_timer.setInterval(100)
+        self._reach_write_timer.timeout.connect(self._finish_reach_write)
         self.board_dataset.register_board(self.board_id)
         self.board_dataset.register_piece_set(
             self.piece_set_id,
@@ -1966,26 +1968,7 @@ class WholeBoardVisionTools:
             task="obstruction",
         ).exec()
 
-    def toggle_offline_trial(self, enabled: bool) -> None:
-        self.window._occupancy_detector.reset_observations()
-        self.window._reference_move_tracker.reset_activity()
-        self.window._gameplay_confirmation_occupied_ui = None
-        if not enabled:
-            self.offline_trial = None
-            self.window._projector_status.setText("Offline obstruction trial off.")
-            return
-        trial = _OfflineObstructionTrial()
-        self.offline_trial = trial
-        try:
-            trial.model = _load_obstruction_test_model()
-        except (OSError, ValueError) as error:
-            self.window._projector_status.setText(f"Trial advisory model unavailable: {error}")
-        else:
-            self.window._projector_status.setText("Offline obstruction trial on; select Offline legal game.")
-
-    def observe_offline_trial(
-        self, trial: _OfflineObstructionTrial, *, promotion_regions: FloatArray | None = None,
-    ) -> bool:
+    def observe_offline_obstruction(self) -> bool:
         window = self.window
         frame = window._latest_frame
         calibration = window._calibration_result
@@ -1993,48 +1976,48 @@ class WholeBoardVisionTools:
             return True
         grid = calibration.mapping.camera_grid
         try:
-            blocking, advisory, samples = trial.observe(
-                frame, grid, window._board_quarter_turns,
+            blocking, samples = self.offline_obstruction.observe(
+                frame, grid,
                 collect_images=self.collect_gameplay_obstruction,
-                promotion_regions=promotion_regions,
             )
         except (ValueError, RuntimeError, cv2.error) as error:
-            trial.reset()
-            window._occupancy_status.setText(f"Offline obstruction trial paused: {error}")
+            self.offline_obstruction.reset()
+            window._projector_status.setText(f"Offline physical recognition paused: {error}")
             return True
-        if blocking:
-            window._occupancy_status.setText("Offline trial waiting for the board view to settle.")
-        if advisory:
-            window._projector_status.setText(f"Offline obstruction trial: {advisory} (advisory only).")
         if samples:
-            self._finish_trial_write()
-            if self._trial_write is not None:
-                self._report_trial_capture("Offline trial capture skipped: the image writer is busy.")
+            self._finish_reach_write()
+            if self._reach_write is not None:
+                self._report_reach_capture("Offline reach capture skipped: the image writer is busy.")
             else:
-                if self._trial_writer is None:
-                    self._trial_writer = ThreadPoolExecutor(max_workers=1)
-                self._trial_write = self._trial_writer.submit(
-                    _save_trial_frames, self.obstruction_dataset, samples, grid.copy(),
+                if self._reach_writer is None:
+                    self._reach_writer = ThreadPoolExecutor(max_workers=1)
+                self._reach_write = self._reach_writer.submit(
+                    _save_reach_frames, self.obstruction_dataset, samples, grid.copy(),
                     window._board_quarter_turns, self.session_id, self.board_id,
                     self.piece_set_id, window._board_illumination_percent,
                 )
-                self._trial_write_timer.start()
+                self._reach_write_timer.start()
         return blocking
 
-    def _report_trial_capture(self, message: str) -> None:
+    def _report_reach_capture(self, message: str) -> None:
         self.window._projector_status.setText(message)
-        self.window._record_runtime_diagnostic("obstruction-trial-capture", message)
+        self.window._record_runtime_diagnostic("obstruction-reach-capture", message)
 
-    def _finish_trial_write(self) -> None:
-        pending = self._trial_write
+    def _finish_reach_write(self) -> None:
+        pending = self._reach_write
         if pending is None or not pending.done():
             return
-        self._trial_write = None
-        self._trial_write_timer.stop()
+        self._reach_write = None
+        self._reach_write_timer.stop()
         try:
-            pending.result()
+            advisory_error = pending.result()
         except (DatasetError, OSError, ValueError, cv2.error) as error:
-            self._report_trial_capture(f"Offline trial capture failed: {error}")
+            self._report_reach_capture(f"Offline reach capture failed: {error}")
+        else:
+            if advisory_error is not None:
+                self.window._record_runtime_diagnostic(
+                    "obstruction-advisory-unavailable", advisory_error,
+                )
 
     def collect_generated_positions(self) -> None:
         GeneratedPositionCollector(self, self.window).exec()
@@ -2195,8 +2178,8 @@ class WholeBoardVisionTools:
     def set_gameplay_obstruction_collection(self, enabled: bool) -> None:
         self.collect_gameplay_obstruction = enabled
         self.last_obstruction = None
-        if not enabled and self.offline_trial is not None:
-            self.offline_trial.discard_capture()
+        if not enabled:
+            self.offline_obstruction.discard_capture()
         self.window._settings.setValue(_COLLECT_GAMEPLAY_OBSTRUCTION_SETTING, enabled)
         self.window._settings.sync()
 
@@ -2344,10 +2327,10 @@ class WholeBoardVisionTools:
             )
 
     def close(self) -> None:
-        if self._trial_writer is not None:
-            self._trial_writer.shutdown(wait=True)
-            self._finish_trial_write()
-            self._trial_writer = None
+        if self._reach_writer is not None:
+            self._reach_writer.shutdown(wait=True)
+            self._finish_reach_write()
+            self._reach_writer = None
         if self._diagnostic_dialog is not None:
             self._diagnostic_dialog.reject()
         if self._training_dialog is not None:
@@ -2383,9 +2366,6 @@ def install_vision_tools(
     )
     menu.addAction("Train obstruction AI").triggered.connect(tools.train_obstruction)
     menu.addAction("Test obstruction AI").triggered.connect(tools.test_obstruction)
-    trial = menu.addAction("Offline obstruction trial")
-    trial.setCheckable(True)
-    trial.toggled.connect(tools.toggle_offline_trial)
     menu.addSeparator()
     menu.addAction("Select board and piece set...").triggered.connect(
         tools.select_equipment
@@ -2414,9 +2394,7 @@ def vision_discontinuity(window: "CameraWindow", _reason: str) -> None:
         tools.session_id = uuid4().hex
         tools.move_count = 0
         tools.last_obstruction = None
-        trial = getattr(tools, "offline_trial", None)
-        if trial is not None:
-            trial.reset()
+        tools.offline_obstruction.discard_capture()
 
 
 def vision_submission(

@@ -259,13 +259,12 @@ a multi-move average remains to be recorded.
 
 Continuous 64-square Board Recognition inference shall not precede every
 reference-tracker observation after the physical position and accepted
-reference are initialized. In normal Offline and Lichess gameplay, after the
-Obstruction AI result is clear, the reference tracker shall receive the
+reference are initialized. Once the mode's obstruction gate is clear, the reference tracker shall receive the
 current frame directly. Ordinary move acceptance, activity, settling, and
 unchanged board observations therefore avoid Board Recognition inference.
-The opt-in [Offline obstruction trial](./chessboard-vision-training-specification.md#121-offline-obstruction-collection-trial)
-uses its board-edge motion gate instead of the AI veto, without changing
-reference-first or legal-move verification.
+[Offline obstruction detection](./chessboard-vision-training-specification.md#121-offline-obstruction-detection-and-collection)
+uses the board-edge motion gate by default. Lichess retains the installed AI
+gate. Neither changes reference-first or legal-move verification.
 
 The Board Recognition occupancy head remains authoritative and shall still run:
 

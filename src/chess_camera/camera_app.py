@@ -236,9 +236,6 @@ _CALIBRATION_CLEAR_MAP_ACTION = (
 )
 _BOARD_EDGE_STUCK_DIAGNOSTIC_SECONDS = 3.0
 _BOARD_EDGE_STUCK_REPEAT_SECONDS = 5.0
-_OBSTRUCTION_INDICATOR_TRACKER_STATES = frozenset(
-    {"activity", "waiting-for-clear"}
-)
 _GAMEPLAY_OCCUPANCY_REFRESH_STATES = frozenset(
     {"accepted", "compound-accepted"}
 )
@@ -1470,8 +1467,11 @@ class CameraWindow(QMainWindow):
         self._occupancy_detector = BoardRecognitionDetector()
         self._board_edge_activity_detector = BoardEdgeActivityDetector()
         self._obstruction_detector = ObstructionDetector()
-        self._obstruction_blocking = False
+        self._obstruction_blocking = True
         self._obstruction_detected = False
+        self._obstruction_frame: ImageArray | None = None
+        self._offline_crossing_started: float | None = None
+        self._offline_crossing_reported = False
         self._board_edge_indicator_active = False
         self._obstruction_indicator_active = False
         self._board_edge_activity_suspended = False
@@ -4639,53 +4639,81 @@ class CameraWindow(QMainWindow):
             include_images=True,
         )
 
-    def _update_obstruction_indicator(
-        self,
-        tracker_state: str | None,
-        *,
-        tracker_ran: bool,
-    ) -> None:
-        if self._latest_frame is None or self._calibration_result is None:
-            active = False
-        elif (
-            self._lichess_guidance_projection_active
-            or self._illegal_correction_projection_active
-        ):
-            active = self._board_edge_indicator_active
-        elif self._obstruction_blocking:
-            active = self._obstruction_detected
-        elif tracker_ran:
-            active = tracker_state in _OBSTRUCTION_INDICATOR_TRACKER_STATES
-        else:
+    def _update_obstruction_indicator(self) -> None:
+        active = self._obstruction_detected
+        if active == self._obstruction_indicator_active:
             return
         self._obstruction_indicator_active = active
         self._projector_window.set_edge_activity_indicator(active)
 
-    def _obstruction_blocks(self, *, promotion_regions: FloatArray | None = None) -> bool:
-        self._obstruction_detected = False
-        if self._latest_frame is None or self._calibration_result is None:
-            return True
-        tools = getattr(self, "_vision_tools", None)
-        trial = getattr(tools, "offline_trial", None)
+    def _obstruction_blocks(self) -> bool:
+        return (
+            self._latest_frame is not self._obstruction_frame
+            or self._obstruction_blocking
+        )
+
+    def _sample_obstruction(self) -> None:
+        tools = self._vision_tools
+        frame = self._latest_frame
+        calibration = self._calibration_result
         if (
-            tools is not None
-            and trial is not None
-            and self._game_mode == "offline-game"
+            frame is None
+            or calibration is None
+            or not self._camera_geometry_ready
+            or self._alignment_monitor.output_mode != "black"
+            or self._calibrator.active
+            or self._exclusive_board_diagnostic_active
+        ):
+            if frame is None or calibration is None or not self._camera_geometry_ready:
+                tools.offline_obstruction.reset()
+            self._obstruction_frame = frame
+            self._obstruction_blocking = True
+            self._obstruction_detected = False
+            self._offline_crossing_started = None
+            self._offline_crossing_reported = False
+            return
+        if frame is self._obstruction_frame:
+            return
+        self._obstruction_frame = frame
+        self._obstruction_detected = False
+        if (
+            self._game_mode == "offline-game"
             and self._lichess_game_controller is None
         ):
-            blocking = tools.observe_offline_trial(trial, promotion_regions=promotion_regions)
-            self._obstruction_blocking = blocking
-            self._obstruction_detected = trial.detector.crossing_detected
-            if blocking:
-                self._occupancy_detector.reset_observations()
-                self._reference_move_tracker.reset_activity()
-                self._gameplay_confirmation_occupied_ui = None
-            return blocking
+            self._obstruction_blocking = tools.observe_offline_obstruction()
+            detector = tools.offline_obstruction.detector
+            self._obstruction_detected = detector.crossing_detected
+            if not detector.crossing_detected:
+                self._offline_crossing_started = None
+                self._offline_crossing_reported = False
+            else:
+                now = perf_counter()
+                if self._offline_crossing_started is None:
+                    self._offline_crossing_started = now
+                if (
+                    not self._offline_crossing_reported
+                    and now - self._offline_crossing_started >= _BOARD_EDGE_STUCK_DIAGNOSTIC_SECONDS
+                ):
+                    self._offline_crossing_reported = True
+                    self._record_runtime_diagnostic(
+                        "offline-obstruction-sustained",
+                        "Offline obstruction detector still sees an edge crossing.",
+                        details={
+                            "bounds": detector.largest_component_bounds,
+                            "inside_pixels": detector.largest_component_inside_pixels,
+                            "outside_pixels": detector.largest_component_outside_pixels,
+                            "outer_halo_pixels": detector.largest_component_outer_halo_pixels,
+                        },
+                        include_images=True,
+                    )
+            return
+        self._offline_crossing_started = None
+        self._offline_crossing_reported = False
         was_blocking = self._obstruction_blocking
         try:
             result = self._obstruction_detector.observe(
-                self._latest_frame,
-                self._calibration_result.mapping.camera_grid,
+                frame,
+                calibration.mapping.camera_grid,
                 self._board_quarter_turns,
             )
         except (ValueError, RuntimeError, cv2.error) as error:
@@ -4693,23 +4721,11 @@ class CameraWindow(QMainWindow):
             self._projector_status.setText(
                 f"Obstruction detection unavailable: {error}"
             )
-            self._occupancy_status.setText(
-                f"Physical recognition paused: {error}"
-            )
-            return True
+            return
         blocking = result.decision != "clear"
         self._obstruction_detected = result.decision == "obstructed"
-        if blocking:
-            self._occupancy_detector.reset_observations()
         self._obstruction_blocking = blocking
         vision_obstruction_observation(self, blocking)
-        if blocking:
-            self._reference_move_tracker.reset_activity()
-            self._gameplay_confirmation_occupied_ui = None
-            self._occupancy_status.setText(
-                "The board view is obstructed or uncertain; moves are not "
-                "registered until Obstruction AI reports clear."
-            )
         if blocking and not was_blocking:
             event = "obstruction-blocking"
             message = "Obstruction AI is blocking move registration."
@@ -4717,7 +4733,7 @@ class CameraWindow(QMainWindow):
             event = "obstruction-cleared"
             message = "Obstruction AI reports a clear board view."
         else:
-            return blocking
+            return
         self._record_runtime_diagnostic(
             event,
             message,
@@ -4729,24 +4745,23 @@ class CameraWindow(QMainWindow):
             },
             include_images=True,
         )
-        return blocking
 
     def _timed_occupancy_tick(self) -> None:
         if self._exclusive_board_diagnostic_active:
+            self._sample_obstruction()
+            self._update_obstruction_indicator()
             return
         edge_detector = self._board_edge_activity_detector
         tracker = self._reference_move_tracker
         edge_count = edge_detector.observation_count
         tracker_count = tracker.observation_count
         started_at = perf_counter()
+        self._sample_obstruction()
+        self._update_obstruction_indicator()
         self._update_occupancy()
         finished_at = perf_counter()
         edge_ran = edge_detector.observation_count != edge_count
         tracker_ran = tracker.observation_count != tracker_count
-        self._update_obstruction_indicator(
-            tracker.last_state if tracker_ran else None,
-            tracker_ran=tracker_ran,
-        )
         latency = self._detection_timing.record_tick(
             started_at,
             finished_at,
@@ -4935,6 +4950,11 @@ class CameraWindow(QMainWindow):
         obstruction_blocks = self._obstruction_blocks()
         if obstruction_blocks:
             self._occupancy_detector.reset_observations()
+            self._reference_move_tracker.reset_activity()
+            self._gameplay_confirmation_occupied_ui = None
+            self._occupancy_status.setText(
+                "Move detection waiting for a clear, settled board view."
+            )
             return
         if camera_resync and CameraWindow._apply_offline_board_confirmation(self):
             return
@@ -5772,6 +5792,7 @@ class CameraWindow(QMainWindow):
             edge,
             polygons,
             self._latest_frame.copy(),
+            quiet_probe_available=True,
         )
         self._show_promotion_choices()
 
@@ -5792,13 +5813,6 @@ class CameraWindow(QMainWindow):
             )
             if selection.blackout_ready:
                 self._finish_promotion_blackout(selection.generation)
-            return
-        promotion_regions = CameraWindow._promotion_obstruction_regions(self, selection)
-        if promotion_regions is None and self._obstruction_blocks():
-            self._promotion_activity_detector.mark_activity()
-            self._occupancy_status.setText(
-                "Promotion choices remain projected during manipulation."
-            )
             return
         if self._latest_frame is selection.last_manipulation_frame:
             return
@@ -5826,7 +5840,7 @@ class CameraWindow(QMainWindow):
                 self._latest_frame,
                 activity_polygons,
                 allow_quiet_probe=(
-                    promotion_regions is not None and selection.quiet_probe_available
+                    selection.quiet_probe_available
                 ),
             )
         except (ValueError, cv2.error) as error:
@@ -5855,24 +5869,6 @@ class CameraWindow(QMainWindow):
             lambda: self._finish_promotion_blackout(generation),
         )
 
-    def _promotion_obstruction_regions(
-        self, selection: _PendingPromotionSelection,
-    ) -> FloatArray | None:
-        tools = getattr(self, "_vision_tools", None)
-        if (
-            getattr(tools, "offline_trial", None) is None
-            or self._game_mode != "offline-game"
-            or self._lichess_game_controller is not None
-            or self._calibration_result is None
-        ):
-            return None
-        row, column = self._physical_board_square(*selection.move[1])
-        polygons = square_polygons(self._calibration_result.mapping.camera_grid)
-        return np.concatenate(
-            (selection.camera_polygons, polygons[row * 8 + column][np.newaxis, :, :]),
-            axis=0,
-        )
-
     def _finish_promotion_blackout(self, generation: int) -> None:
         selection = self._pending_promotion_selection
         if (
@@ -5885,8 +5881,7 @@ class CameraWindow(QMainWindow):
         if self._latest_frame is selection.blackout_frame:
             return
         selection.blackout_frame = self._latest_frame
-        promotion_regions = CameraWindow._promotion_obstruction_regions(self, selection)
-        if promotion_regions is not None and self._obstruction_blocks(promotion_regions=promotion_regions):
+        if self._obstruction_blocks():
             return
         selection.blackout_ready = False
         if selection.stage in ("choices-blackout", "confirmation-blackout"):
@@ -5937,6 +5932,7 @@ class CameraWindow(QMainWindow):
             selection.stage = "verifying"
             self._promotion_activity_detector.reset()
             self._reference_move_tracker.reset_activity()
+            self._occupancy_detector.reset_observations()
             self._projector_status.setText(
                 "Projector is black; verifying promotion replacement."
             )
@@ -6038,26 +6034,73 @@ class CameraWindow(QMainWindow):
             else self._piece_synchronizer.position
         )
         source, destination = selection.move
-        expected_occupied_squares = set(tracking_position)
-        expected_occupied_squares.discard(source)
-        expected_occupied_squares.add(destination)
+        moving_piece = tracking_position.get(source)
+        if moving_piece is None:
+            self._fail_promotion_selection(
+                "Promotion replacement lost its accepted source piece."
+            )
+            return
         signatures = (
             controller.local_move_signatures
             if controller is not None
             else self._legal_game.legal_move_signatures
         )
-        if self._obstruction_blocks(
-            promotion_regions=CameraWindow._promotion_obstruction_regions(self, selection),
+        if self._obstruction_blocks():
+            self._occupancy_detector.reset_observations()
+            self._reference_move_tracker.reset_activity()
+            selection.blackout_frame = self._latest_frame
+            return
+        if self._latest_frame is selection.blackout_frame:
+            return
+        selection.blackout_frame = self._latest_frame
+        grid = self._calibration_result.mapping.camera_grid
+        try:
+            occupancy = self._occupancy_detector.observe(
+                self._latest_frame, grid, self._board_quarter_turns,
+            )
+        except (ValueError, RuntimeError, cv2.error) as error:
+            self._fail_promotion_selection(
+                f"Promotion occupancy verification failed: {error}"
+            )
+            return
+        if occupancy.state != "stable" or occupancy.result is None:
+            self._occupancy_status.setText(
+                "Waiting for stable promotion replacement occupancy."
+            )
+            return
+        prediction = self._occupancy_detector.latest
+        if prediction is None:
+            self._fail_promotion_selection(
+                "Promotion occupancy verification returned no current prediction."
+            )
+            return
+        model = self._occupancy_detector.model
+        threshold = model.occupancy_threshold
+        uncertainty = model.occupancy_uncertainty
+        white_probability = float(prediction.white[destination])
+        moving_colour_probability = (
+            white_probability if moving_piece.isupper() else 1.0 - white_probability
+        )
+        if not (
+            occupancy.result.labels[source] == "empty"
+            and occupancy.result.labels[destination] == "occupied"
+            and prediction.occupancy[source] <= threshold - uncertainty
+            and prediction.occupancy[destination] >= threshold + uncertainty
+            and moving_colour_probability >= model.colour_confidence_threshold
         ):
+            self._show_promotion_confirmation(
+                f"Clear {square_name(source)} and place the selected piece "
+                f"on {square_name(destination)}."
+            )
             return
         try:
             update = self._reference_move_tracker.observe(
                 self._latest_frame,
-                self._calibration_result.mapping.camera_grid,
+                grid,
                 self._board_quarter_turns,
                 tracking_position,
                 signatures,
-                settled_occupied_squares=expected_occupied_squares,
+                settled_occupied_squares=occupancy.result.occupied_squares,
             )
         except (ValueError, cv2.error) as error:
             self._fail_promotion_selection(
@@ -10805,7 +10848,11 @@ class CameraWindow(QMainWindow):
         hypothesis = (
             selected.get("hypothesis") if isinstance(selected, dict) else None
         )
-        if mapping_changed and details.get("reason") != "startup-projector-check":
+        if (
+            mapping_changed
+            and details.get("reason") != "startup-projector-check"
+            and not details.get("measurement_only")
+        ):
             self._set_calibration_indicator(
                 self._camera_calibration_indicator,
                 "Camera calibration (recovered: "
