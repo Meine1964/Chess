@@ -813,6 +813,7 @@ class ProjectorWindow(QWidget):
             result_polygon = self._edge_result_polygon(
                 self._projector_grid,
                 board_quarter_turns=self._clock_board_quarter_turns,
+                offset_squares=offset_squares,
             )
             stroke_scales = self._edge_stroke_compensation(
                 [
@@ -1010,6 +1011,7 @@ class ProjectorWindow(QWidget):
         grid: NDArray[np.float32],
         *,
         board_quarter_turns: int,
+        offset_squares: float,
     ) -> NDArray[np.float32]:
         logical_points = (
             (3.4, 0.0),
@@ -1019,6 +1021,7 @@ class ProjectorWindow(QWidget):
         )
         rotated_points: list[tuple[float, float]] = []
         for row, column in logical_points:
+            column -= offset_squares
             for _ in range(board_quarter_turns % 4):
                 row, column = column, 8.0 - row
             rotated_points.append((column, row))

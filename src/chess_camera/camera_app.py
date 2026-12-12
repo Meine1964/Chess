@@ -234,6 +234,7 @@ _CALIBRATION_CLEAR_MAP_ACTION = (
 )
 _BOARD_EDGE_STUCK_DIAGNOSTIC_SECONDS = 3.0
 _BOARD_EDGE_STUCK_REPEAT_SECONDS = 5.0
+_OBSTRUCTION_BASELINE_RESET_SECONDS = 5
 _GAMEPLAY_OCCUPANCY_REFRESH_STATES = frozenset(
     {"accepted", "compound-accepted"}
 )
@@ -505,6 +506,51 @@ def _format_projected_lichess_clock(milliseconds: int) -> str:
         return clock
     minutes, separator, seconds = clock.partition(":")
     return f"{minutes.zfill(2)}{separator}{seconds}"
+
+
+def _browser_clock_milliseconds(text: str) -> tuple[int, int]:
+    whole, _, fraction = text.partition(".")
+    seconds = 0
+    for part in whole.split(":"):
+        seconds = seconds * 60 + int(part)
+    return seconds * 1000 + int(fraction.ljust(3, "0")), len(fraction)
+
+
+@dataclass(frozen=True)
+class _LichessClockDisplay:
+    game_id: str
+    turn: PlayerColor
+    observed_at: float
+    white_ms: float
+    black_ms: float
+
+    def advance(
+        self, turn: PlayerColor, now: float, targets: tuple[int, int] | None,
+    ) -> "_LichessClockDisplay":
+        elapsed = max(0.0, now - self.observed_at) * 1000
+        limit = elapsed * 0.25
+
+        def advance_side(shown: float, target: int | None, running: bool) -> float:
+            nominal = shown - elapsed if running else shown
+            correction = 0.0 if target is None else max(-limit, min(limit, target - nominal))
+            return max(0.0, nominal + correction)
+
+        return _LichessClockDisplay(
+            self.game_id, turn, now,
+            advance_side(self.white_ms, targets[0] if targets else None, self.turn == "white"),
+            advance_side(self.black_ms, targets[1] if targets else None, self.turn == "black"),
+        )
+
+
+def _format_live_lichess_clock(milliseconds: float, precision: int, *, projected: bool) -> str:
+    whole = (
+        _format_projected_lichess_clock(int(milliseconds))
+        if projected else _format_lichess_clock(int(milliseconds))
+    )
+    if not precision or milliseconds >= 60_000:
+        return whole
+    fraction = f"{int(milliseconds) % 1000:03d}"[:precision]
+    return f"{whole}.{fraction}"
 
 
 def _lichess_display_clock_times(
@@ -1479,6 +1525,10 @@ class CameraWindow(QMainWindow):
         self._obstruction_blocking = True
         self._obstruction_detected = False
         self._obstruction_frame: ImageArray | None = None
+        self._obstruction_baseline_deadline: float | None = None
+        self._obstruction_baseline_settling = BlackoutSettlingDetector(
+            maximum_milliseconds=_OBSTRUCTION_BASELINE_RESET_SECONDS * 1000,
+        )
         self._obstruction_crossing_started: float | None = None
         self._obstruction_crossing_reported = False
         self._board_edge_indicator_active = False
@@ -1588,6 +1638,9 @@ class CameraWindow(QMainWindow):
             CompoundMoveCandidate | None
         ) = None
         self._lichess_disconnect_requested = False
+        self._lichess_resync_game_id: str | None = None
+        self._lichess_resync_last_frame: ImageArray | None = None
+        self._lichess_resync_ready_at = 0.0
         self._close_pending = False
         self._lichess_game_id: str | None = None
         self._lichess_browser_attempted_games: set[str] = set()
@@ -1623,6 +1676,7 @@ class CameraWindow(QMainWindow):
         self._latest_lichess_state: LichessGameState | None = None
         self._latest_lichess_game: LichessGameFull | None = None
         self._lichess_clocks_available = False
+        self._lichess_clock_display: _LichessClockDisplay | None = None
         self._lichess_clock_snapshot_monotonic: float | None = None
         self._last_runtime_tracker_state: str | None = None
         self._runtime_diagnostics_error: str | None = None
@@ -2352,6 +2406,7 @@ class CameraWindow(QMainWindow):
         camera_menu.addAction(self._reconcile_button)
 
         self._game_menu = self.menuBar().addMenu("&Game")
+        self._game_menu.addAction("Resync to Lichess", self._request_lichess_resync)
         self._game_mode_action_group = QActionGroup(self)
         self._game_mode_action_group.setExclusive(True)
         self._diagnostic_mode_action = QAction(
@@ -2433,7 +2488,10 @@ class CameraWindow(QMainWindow):
         self._occupancy_only_action.toggled.connect(
             self._board_widget.set_occupancy_only
         )
-        self._vision_tools = install_vision_tools(self, diagnostics_menu)
+        diagnostics_menu.addAction(
+            "Reset obstruction baseline", self._request_obstruction_baseline_reset,
+        )
+        self._vision_tools = install_vision_tools(self)
         self._sync_game_mode_actions()
 
     def _refresh_lichess_layout(self) -> None:
@@ -4646,10 +4704,20 @@ class CameraWindow(QMainWindow):
             or self._obstruction_blocking
         )
 
+    def _request_obstruction_baseline_reset(self) -> None:
+        self._obstruction_baseline_settling.reset()
+        self._obstruction_baseline_deadline = monotonic() + _OBSTRUCTION_BASELINE_RESET_SECONDS
+        self._obstruction_frame = self._latest_frame
+        self._obstruction_blocking = True
+        self._projector_status.setText(
+            "Resetting obstruction baseline: keep hands and objects clear of the board."
+        )
+
     def _sample_obstruction(self) -> None:
         tools = self._vision_tools
         frame = self._latest_frame
         calibration = self._calibration_result
+        deadline = self._obstruction_baseline_deadline
         if (
             frame is None
             or calibration is None
@@ -4658,6 +4726,12 @@ class CameraWindow(QMainWindow):
             or self._calibrator.active
             or self._exclusive_board_diagnostic_active
         ):
+            if deadline is not None:
+                self._obstruction_baseline_deadline = None
+                self._projector_status.setText(
+                    "Obstruction baseline not reset: requires a calibrated live camera "
+                    "and normal projector output."
+                )
             if frame is None or calibration is None or not self._camera_geometry_ready:
                 tools.gameplay_obstruction.reset()
             self._obstruction_frame = frame
@@ -4666,9 +4740,32 @@ class CameraWindow(QMainWindow):
             self._obstruction_crossing_started = None
             self._obstruction_crossing_reported = False
             return
+        if deadline is not None and monotonic() >= deadline:
+            self._obstruction_baseline_deadline = None
+            self._projector_status.setText(
+                "Obstruction baseline not reset: no fresh, stable view. Clear the board area and retry."
+            )
+            return
         if frame is self._obstruction_frame:
             return
         self._obstruction_frame = frame
+        if deadline is not None:
+            grid = calibration.mapping.camera_grid
+            try:
+                update = self._obstruction_baseline_settling.observe(frame, grid)
+                if update.state == "stable":
+                    tools.gameplay_obstruction.replace_baseline(frame, grid)
+            except (ValueError, RuntimeError, cv2.error) as error:
+                self._obstruction_baseline_deadline = None
+                self._projector_status.setText(f"Obstruction baseline not reset: {error}")
+                return
+            if update.state == "waiting":
+                return
+            self._obstruction_baseline_deadline = None
+            if update.state == "timeout":
+                self._projector_status.setText("Obstruction baseline not reset: no stable view.")
+                return
+            self._projector_status.setText("Obstruction baseline reset; normal detection resumed.")
         self._obstruction_detected = False
         self._obstruction_blocking = tools.observe_gameplay_obstruction()
         detector = tools.gameplay_obstruction.detector
@@ -4802,6 +4899,16 @@ class CameraWindow(QMainWindow):
         )
 
     def _update_occupancy(self) -> None:
+        resync_game = None
+        resync_game_id = getattr(self, "_lichess_resync_game_id", None)
+        if resync_game_id is None and getattr(self, "_latest_lichess_game", None) is not None:
+            self._start_automatic_lichess_reconciliation()
+            resync_game_id = self._lichess_resync_game_id
+        if resync_game_id is not None:
+            resync_game = self._lichess_resync_target()
+            if resync_game is None or resync_game.game_id != resync_game_id:
+                self._cancel_lichess_resync("Lichess resync cancelled: the active game changed or ended.")
+                return
         camera_resync = (
             getattr(self, "_offline_camera_paused", False)
             and self._game_mode == "offline-game"
@@ -4891,7 +4998,14 @@ class CameraWindow(QMainWindow):
                 "Move detection waiting for a clear, settled board view."
             )
             return
-        if not camera_resync and self._run_reference_first_gameplay_tick():
+        if resync_game is not None:
+            if (
+                monotonic() < self._lichess_resync_ready_at
+                or self._latest_frame is self._lichess_resync_last_frame
+            ):
+                return
+            self._lichess_resync_last_frame = self._latest_frame
+        if resync_game is None and not camera_resync and self._run_reference_first_gameplay_tick():
             return
         try:
             update = self._occupancy_detector.observe(
@@ -4899,7 +5013,7 @@ class CameraWindow(QMainWindow):
                 self._calibration_result.mapping.camera_grid,
                 self._board_quarter_turns,
             )
-        except (ValueError, cv2.error) as error:
+        except (ValueError, RuntimeError, cv2.error) as error:
             self._occupancy_status.setText(
                 f"Occupancy unavailable: {error}"
             )
@@ -4920,6 +5034,10 @@ class CameraWindow(QMainWindow):
                 _AUTOMATIC_START_PROBE_INTERVAL_TICKS
             )
         if self._detect_automatic_starting_position(update):
+            return
+        if resync_game is not None:
+            if update.state == "stable":
+                self._verify_lichess_resync(resync_game, update)
             return
         occupied_ui = update.result.occupied_squares
         if (
@@ -6654,6 +6772,8 @@ class CameraWindow(QMainWindow):
                     "to begin an Offline legal game."
                 )
             return
+        self._lichess_resync_game_id = None
+        self._lichess_resync_last_frame = None
         self._startup_offline_reference_refresh_pending = False
         self._offline_restore_requested = False
         self._offline_camera_paused = False
@@ -7511,22 +7631,122 @@ class CameraWindow(QMainWindow):
             "Reconciliation mismatch projection is temporarily disabled."
         )
 
-    def _start_automatic_lichess_reconciliation(self) -> None:
-        if not _RECONCILIATION_ENABLED:
-            self._cancel_disabled_reconciliation()
+    def _lichess_resync_target(self) -> LichessGameFull | None:
+        game = self._latest_lichess_game
+        if (
+            self._lichess_worker is None
+            or self._lichess_disconnect_requested
+            or self._lichess_player_color is None
+            or game is None
+            or game.game_id != self._lichess_game_id
+            or _can_start_new_lichess_game(game.state)
+        ):
+            return None
+        return game
+
+    def _request_lichess_resync(self) -> None:
+        if self._lichess_resync_game_id is not None:
+            self._piece_status.setText("Resyncing: match the physical pieces to the Lichess board.")
+            return
+        game = self._lichess_resync_target()
+        if game is None:
+            self._piece_status.setText("Lichess resync requires an active connected game.")
+            return
+        self._begin_lichess_resync(game, manual=True)
+
+    def _begin_lichess_resync(self, game: LichessGameFull, *, manual: bool = False) -> None:
+        if (
+            self._latest_frame is None
+            or self._calibration_result is None
+            or not self._camera_geometry_ready
+            or self._calibrator.active
+            or self._exclusive_board_diagnostic_active
+            or self._board_orientation_needs_detection
+            or self._piece_side_orientation_needs_detection
+        ):
+            if manual:
+                self._piece_status.setText("Lichess resync requires a calibrated, oriented live camera view.")
             return
         if (
-            self._reconciliation_requested
+            self._lichess_submission_thread is not None
+            or self._pending_promotion_selection is not None
             or self._reset_to_start_requested
-            or self._calibration_result is None
-            or not self._piece_synchronizer.initialized
-            or not self._reference_move_tracker.initialized
         ):
+            if manual:
+                self._piece_status.setText("Finish the pending submission, promotion, or board reset before resyncing.")
             return
-        self._begin_physical_reconciliation(
-            "Lichess reconciliation started automatically; checking stable "
-            "physical occupancy."
-        )
+        self._cancel_lichess_guidance_activity()
+        self._black_projector()
+        self._occupancy_detector.reset_observations()
+        self._reference_move_tracker.reset_activity()
+        self._gameplay_confirmation_occupied_ui = None
+        self._last_projected_lichess_uci = None
+        self._board_widget.set_guidance_move(None)
+        self._board_widget.set_illegal_source(None)
+        self._lichess_resync_game_id = game.game_id
+        self._lichess_resync_last_frame = self._latest_frame
+        self._lichess_resync_ready_at = monotonic() + 1.0
+        self._piece_status.setText("Resyncing: match the physical pieces to the Lichess board.")
+
+    def _cancel_lichess_resync(self, message: str) -> None:
+        self._lichess_resync_game_id = None
+        self._lichess_resync_last_frame = None
+        self._occupancy_detector.reset_observations()
+        self._board_widget.set_reconciliation_squares(())
+        self._piece_status.setText(message)
+
+    def _verify_lichess_resync(self, game: LichessGameFull, update: OccupancyUpdate) -> None:
+        result = update.result
+        prediction = self._occupancy_detector.latest
+        if result is None or prediction is None or self._piece_side_orientation_needs_detection:
+            self._occupancy_status.setText("Lichess resync is waiting for a verified board observation.")
+            return
+        position, last_move = _lichess_board_state(game.state)
+        model = self._occupancy_detector.model
+        confidence = model.colour_confidence_threshold
+        colours: dict[Square, PieceColorLabel] = {}
+        for square in result.occupied_squares:
+            probability = prediction.white[square]
+            if probability >= confidence:
+                colours[square] = "white"
+            elif probability <= 1.0 - confidence:
+                colours[square] = "black"
+        comparison = compare_physical_occupancy(position, result.occupied_squares, colours)
+        self._board_widget.set_occupied_squares(result.occupied_squares)
+        self._board_widget.set_reconciliation_squares(comparison.mismatch_squares)
+        self._piece_status.setText(comparison.message)
+        if not comparison.matches:
+            return
+        threshold = model.occupancy_threshold
+        margin = model.occupancy_uncertainty
+        if not np.where(
+            result.labels == "occupied",
+            prediction.occupancy >= threshold + margin,
+            (result.labels == "empty") & (prediction.occupancy <= threshold - margin),
+        ).all():
+            self._occupancy_status.setText("Lichess resync is waiting for clear occupancy on every square.")
+            return
+        self._complete_physical_reconciliation(position, game, "Lichess resync complete; camera tracking resumed.")
+        self._lichess_resync_game_id = None
+        self._lichess_resync_last_frame = None
+        self._board_widget.set_last_move(last_move)
+        self._update_turn_indicator()
+
+    def _start_automatic_lichess_reconciliation(self) -> None:
+        if self._lichess_resync_game_id is not None:
+            return
+        game = self._lichess_resync_target()
+        if game is None:
+            return
+        controller = self._lichess_game_controller
+        if controller is not None and controller.game_id == game.game_id:
+            pending = controller.pending_moves
+            if controller.state != "reconciliation-required" and not (
+                len(pending) >= 2
+                or (pending and controller.physical_turn == self._lichess_player_color)
+            ):
+                return
+        self._begin_lichess_resync(game)
 
     def _update_physical_reconciliation(
         self,
@@ -9090,6 +9310,9 @@ class CameraWindow(QMainWindow):
 
     def _lichess_game_selection_changed(self, index: int) -> None:
         game_id = self._lichess_game_selector.itemData(index)
+        resync_game_id = getattr(self, "_lichess_resync_game_id", None)
+        if resync_game_id is not None and game_id != resync_game_id:
+            self._cancel_lichess_resync("Lichess resync cancelled: another game was selected.")
         if self._lichess_worker is not None:
             self._lichess_worker.select_game(
                 game_id if isinstance(game_id, str) else None
@@ -9306,6 +9529,7 @@ class CameraWindow(QMainWindow):
             status_label.setText("Lichess clocks: browser reading inactive.")
         self._lichess_clocks_available = False
         self._lichess_clock_snapshot_monotonic = None
+        self._lichess_clock_display = None
         self._projector_window.set_edge_clocks(
             None,
             None,
@@ -9335,22 +9559,18 @@ class CameraWindow(QMainWindow):
         )
         (
             black_player,
-            black_clock,
+            _black_clock,
             white_player,
-            white_clock,
+            _white_clock,
             status,
         ) = _lichess_game_information(
             game,
             clocks_available=clocks_available,
         )
         self._lichess_black_player.setText(black_player)
-        self._lichess_black_clock.setText(black_clock)
         self._lichess_white_player.setText(white_player)
-        self._lichess_white_clock.setText(white_clock)
         self._lichess_game_information_status.setText(status)
-        self._update_projected_lichess_clocks(
-            self._displayed_lichess_game()
-        )
+        CameraWindow._refresh_lichess_clock_display(self, snapshot_updated=True)
         action = getattr(self, "_current_lichess_game_action", None)
         if isinstance(action, QAction):
             action.setEnabled(True)
@@ -9502,14 +9722,24 @@ class CameraWindow(QMainWindow):
             last_move=_projected_last_move(self._legal_game.last_move_notation, status.turn),
         )
 
-    def _refresh_lichess_clock_display(self) -> None:
+    def _refresh_lichess_clock_display(self, *, snapshot_updated: bool = False) -> None:
         game = self._displayed_lichess_game()
-        if game is None or self._lichess_clock_snapshot_monotonic is None:
+        if game is None:
             return
-        information = _lichess_game_information(
-            game,
-            clocks_available=self._lichess_clocks_available,
-        )
+        display = getattr(self, "_lichess_clock_display", None)
+        if _can_start_new_lichess_game(game.state):
+            if not snapshot_updated:
+                return
+            self._lichess_clock_display = None
+            information = _lichess_game_information(
+                game, clocks_available=self._lichess_clocks_available,
+            )
+            self._lichess_black_clock.setText(information[1])
+            self._lichess_white_clock.setText(information[3])
+            self._update_projected_lichess_clocks(game)
+            return
+        if not snapshot_updated and self._lichess_clock_snapshot_monotonic is None and display is None:
+            return
         browser_clocks, reason = CameraWindow._browser_clock_values(self, game)
         status = getattr(self, "_browser_clock_status", None)
         if status is not None:
@@ -9517,16 +9747,42 @@ class CameraWindow(QMainWindow):
                 "Lichess clocks: browser (opponent above)."
                 if browser_clocks is not None
                 else f"Lichess clocks: estimated ({reason})."
+                if self._lichess_clocks_available
+                else "Lichess clocks: no current source."
             )
+        white_precision = black_precision = 0
+        targets = None
+        if browser_clocks is not None:
+            white_ms, white_precision = _browser_clock_milliseconds(browser_clocks.white)
+            black_ms, black_precision = _browser_clock_milliseconds(browser_clocks.black)
+            targets = (white_ms, black_ms)
+        elif self._lichess_clocks_available:
+            targets = _lichess_display_clock_times(game.state)
+        now = monotonic()
+        if display is not None and display.game_id == game.game_id:
+            display = display.advance(game.state.turn, now, targets)
+        elif targets is not None:
+            display = _LichessClockDisplay(game.game_id, game.state.turn, now, *targets)
+        else:
+            self._lichess_clock_display = None
+            self._lichess_black_clock.setText("Black clock: --:--")
+            self._lichess_white_clock.setText("White clock: --:--")
+            self._update_projected_lichess_clocks(game)
+            return
+        self._lichess_clock_display = display
         self._lichess_black_clock.setText(
-            f"Black clock: {browser_clocks.black}"
-            if browser_clocks is not None else information[1]
+            f"Black clock: {_format_live_lichess_clock(display.black_ms, black_precision, projected=False)}"
         )
         self._lichess_white_clock.setText(
-            f"White clock: {browser_clocks.white}"
-            if browser_clocks is not None else information[3]
+            f"White clock: {_format_live_lichess_clock(display.white_ms, white_precision, projected=False)}"
         )
-        self._update_projected_lichess_clocks(game)
+        self._update_projected_lichess_clocks(
+            game,
+            clock_texts=(
+                _format_live_lichess_clock(display.white_ms, white_precision, projected=True),
+                _format_live_lichess_clock(display.black_ms, black_precision, projected=True),
+            ),
+        )
 
     def _browser_clock_values(
         self, game: LichessGameFull
@@ -9545,6 +9801,8 @@ class CameraWindow(QMainWindow):
     def _update_projected_lichess_clocks(
         self,
         game: LichessGameFull | None,
+        *,
+        clock_texts: tuple[str, str] | None = None,
     ) -> None:
         timeout_result = (
             game is not None
@@ -9584,7 +9842,7 @@ class CameraWindow(QMainWindow):
                 result=result,
             )
             return
-        clocks_visible = (
+        clocks_visible = clock_texts is not None or (
             self._lichess_clocks_available
             and (
                 self._lichess_clock_snapshot_monotonic is not None
@@ -9601,16 +9859,10 @@ class CameraWindow(QMainWindow):
         white_time_ms, black_time_ms = _lichess_display_clock_times(
             game.state
         )
-        browser_clocks, _reason = CameraWindow._browser_clock_values(self, game)
-        white_clock = _format_projected_lichess_clock(white_time_ms)
-        black_clock = _format_projected_lichess_clock(black_time_ms)
-        if browser_clocks is not None:
-            white_clock = browser_clocks.white.replace(":", ".", 1) if (
-                browser_clocks.white.count(":") == 2
-            ) else browser_clocks.white
-            black_clock = browser_clocks.black.replace(":", ".", 1) if (
-                browser_clocks.black.count(":") == 2
-            ) else browser_clocks.black
+        white_clock, black_clock = clock_texts or (
+            _format_projected_lichess_clock(white_time_ms),
+            _format_projected_lichess_clock(black_time_ms),
+        )
         expired_player: PlayerColor | None = None
         if timeout_result:
             expired_player = (
@@ -9634,6 +9886,8 @@ class CameraWindow(QMainWindow):
         game: LichessGameFull,
     ) -> None:
         self._latest_lichess_game = game
+        if game.game_id == getattr(self, "_lichess_resync_game_id", None):
+            return
         if (
             self._lichess_game_id != game.game_id
             or self._lichess_player_color is None
@@ -9688,6 +9942,9 @@ class CameraWindow(QMainWindow):
         self,
         state: LichessGameState,
     ) -> None:
+        resync_game_id = getattr(self, "_lichess_resync_game_id", None)
+        if resync_game_id is not None and resync_game_id == self._lichess_game_id:
+            return
         controller = self._lichess_game_controller
         if controller is None:
             return

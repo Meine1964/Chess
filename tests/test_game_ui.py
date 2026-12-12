@@ -2279,6 +2279,7 @@ def test_obstruction_hand_requires_positive_detection(crossing: bool) -> None:
     window._calibrator.active = False
     window._exclusive_board_diagnostic_active = False
     window._obstruction_indicator_active = not crossing
+    window._obstruction_baseline_deadline = None
     window._obstruction_blocking = True
     window._obstruction_detected = True
     window._obstruction_crossing_started = None
@@ -2304,6 +2305,7 @@ def test_board_setup_obstruction_uses_edge_observations_without_ai(monkeypatch) 
     window._alignment_monitor.output_mode = "black"
     window._calibrator.active = False
     window._exclusive_board_diagnostic_active = False
+    window._obstruction_baseline_deadline = None
     window._obstruction_crossing_started = None
     window._obstruction_crossing_reported = False
     observation = window._vision_tools.observe_gameplay_obstruction
@@ -2338,6 +2340,78 @@ def test_board_setup_obstruction_uses_edge_observations_without_ai(monkeypatch) 
     CameraWindow._sample_obstruction(window)
     assert CameraWindow._obstruction_blocks(window)
     assert observation.call_count == 5
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_obstruction_baseline_reset_requires_fresh_stable_frames(
+    monkeypatch: pytest.MonkeyPatch, timeout: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    now = 0.0
+    monkeypatch.setattr("src.chess_camera.camera_app.monotonic", lambda: now)
+    window = MagicMock()
+    window._calibrator.active = False
+    window._exclusive_board_diagnostic_active = False
+    window._alignment_monitor.output_mode = "black"
+    window._obstruction_detected = True
+    window._vision_tools.observe_gameplay_obstruction.return_value = False
+    gate = window._vision_tools.gameplay_obstruction
+    gate.detector.crossing_detected = False
+    settling = window._obstruction_baseline_settling
+    settling.observe.side_effect = [
+        SimpleNamespace(state="waiting"), SimpleNamespace(state="stable"),
+    ]
+
+    CameraWindow._request_obstruction_baseline_reset(window)
+    CameraWindow._sample_obstruction(window)
+    settling.observe.assert_not_called()
+    window._latest_frame = object()
+    CameraWindow._sample_obstruction(window)
+    CameraWindow._sample_obstruction(window)
+    assert settling.observe.call_count == 1
+    assert CameraWindow._obstruction_blocks(window)
+    gate.replace_baseline.assert_not_called()
+    window._vision_tools.observe_gameplay_obstruction.assert_not_called()
+
+    if timeout:
+        now = 6.0
+    else:
+        window._latest_frame = object()
+    CameraWindow._sample_obstruction(window)
+    assert window._obstruction_baseline_deadline is None
+    if timeout:
+        assert CameraWindow._obstruction_blocks(window)
+        gate.replace_baseline.assert_not_called()
+        assert "not reset" in window._projector_status.setText.call_args.args[0]
+    else:
+        gate.replace_baseline.assert_called_once_with(
+            window._latest_frame, window._calibration_result.mapping.camera_grid,
+        )
+        assert not CameraWindow._obstruction_blocks(window)
+        assert not window._obstruction_detected
+    window._reference_move_tracker.set_reference.assert_not_called()
+
+
+def test_obstruction_baseline_replacement_recovers_then_detects_new_crossing() -> None:
+    import numpy as np
+
+    from src.chess_camera.whole_board_tools import _GameplayObstruction
+
+    axis = np.linspace(160, 480, 9, dtype=np.float32)
+    grid = np.stack(np.meshgrid(axis, axis), axis=-1)
+    original = np.full((640, 640, 3), 110, dtype=np.uint8)
+    changed = original.copy()
+    changed[95:295, 230:365] = 30
+    new_crossing = changed.copy()
+    new_crossing[320:435, 405:565] = 20
+    gate = _GameplayObstruction()
+    gate.replace_baseline(original, grid)
+    assert gate.observe(changed, grid, collect_images=True)[0]
+    gate.replace_baseline(changed, grid)
+    assert gate.observe(changed.copy(), grid, collect_images=True) == (False, ())
+    assert gate.observe(new_crossing, grid, collect_images=True)[0]
 
 
 def test_offline_board_clicks_play_both_sides_without_camera() -> None:
@@ -3003,15 +3077,113 @@ def test_browser_clocks_are_projected_without_changing_server_state(
         _piece_side_orientation_needs_detection=False,
         _projector_window=MagicMock(),
         _board_quarter_turns=0,
+        _lichess_black_clock=MagicMock(),
+        _lichess_white_clock=MagicMock(),
+        _displayed_lichess_game=lambda: game,
+        _update_projected_lichess_clocks=lambda *args, **kwargs: (
+            CameraWindow._update_projected_lichess_clocks(window, *args, **kwargs)
+        ),
     )
 
-    CameraWindow._update_projected_lichess_clocks(window, game)
+    CameraWindow._refresh_lichess_clock_display(window)
 
     window._projector_window.set_edge_clocks.assert_called_once_with(
-        "00:59.4", "01.02:03", board_quarter_turns=0,
+        "00:59.4", "1.02:03", board_quarter_turns=0,
         result=None, expired_player=None, last_move=("black", notation),
     )
+    reader.snapshot.assert_called_once()
     assert game.state is state
+
+
+def test_lichess_clock_display_slews_across_source_changes_and_shows_final_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.lichess_browser_clocks import BrowserClocks
+
+    now = 10.0
+    monkeypatch.setattr("src.chess_camera.camera_app.monotonic", lambda: now)
+    state = LichessGameState(
+        (), "unused", "white", 600000, 594000, 0, 0, "started", None, "*"
+    )
+    game = LichessGameFull(
+        "game1234", "unused",
+        LichessPlayer("white", "Local", 1510),
+        LichessPlayer("black", "Remote", 1490), state,
+    )
+    reader = SimpleNamespace(
+        game_id=game.game_id,
+        snapshot=MagicMock(return_value=(BrowserClocks("10:00", "9:46", now), "")),
+    )
+    window = SimpleNamespace(
+        _latest_lichess_game=game,
+        _lichess_game_id=game.game_id,
+        _browser_clock_reader=reader,
+        _lichess_clocks_available=True,
+        _lichess_clock_snapshot_monotonic=now,
+        _lichess_black_clock=MagicMock(),
+        _lichess_white_clock=MagicMock(),
+        _lichess_black_player=MagicMock(),
+        _lichess_white_player=MagicMock(),
+        _lichess_game_information_status=MagicMock(),
+        _displayed_lichess_game=lambda: CameraWindow._displayed_lichess_game(window),
+        _calibration_result=object(),
+        _board_orientation_needs_detection=False,
+        _piece_side_orientation_needs_detection=False,
+        _projector_window=MagicMock(),
+        _board_quarter_turns=0,
+        _update_projected_lichess_clocks=lambda *args, **kwargs: (
+            CameraWindow._update_projected_lichess_clocks(window, *args, **kwargs)
+        ),
+    )
+
+    def update(game: LichessGameFull) -> None:
+        window._latest_lichess_game = game
+        CameraWindow._update_lichess_game_information(window, game, clocks_available=True)
+
+    def check_black(text: str) -> None:
+        window._lichess_black_clock.setText.assert_called_with(f"Black clock: {text}")
+        assert window._projector_window.set_edge_clocks.call_args.args[1] == text.zfill(5)
+
+    update(game)
+    check_black("9:46")
+    reader.snapshot.return_value = (None, "stale")
+    update(game)
+    check_black("9:46")
+    for _ in range(4):
+        now += 0.25
+        CameraWindow._refresh_lichess_clock_display(window)
+    assert window._lichess_clock_display.black_ms == 586250
+    assert window._lichess_clock_display.white_ms == 599000
+    for _ in range(124):
+        now += 0.25
+        CameraWindow._refresh_lichess_clock_display(window)
+    check_black("9:54")
+
+    reader.snapshot.return_value = (BrowserClocks("9:28", "9:46", now), "")
+    CameraWindow._refresh_lichess_clock_display(window)
+    check_black("9:54")
+    now += 0.25
+    CameraWindow._refresh_lichess_clock_display(window)
+    assert window._lichess_clock_display.black_ms == 593937.5
+    for _ in range(127):
+        now += 0.25
+        CameraWindow._refresh_lichess_clock_display(window)
+    assert window._lichess_clock_display.black_ms == 586000
+
+    terminal = replace(
+        game, state=replace(state, black_time_ms=580000, status="outoftime",
+                            winner="black", result="0-1"),
+    )
+    update(terminal)
+    check_black("9:40")
+    window._lichess_white_clock.setText.assert_called_with("White clock: 0:00")
+    assert window._projector_window.set_edge_clocks.call_args.kwargs["expired_player"] == "white"
+
+    update(replace(game, game_id="game5678"))
+    check_black("9:54")
 
 
 def test_browser_clock_fallback_after_game_switch() -> None:
@@ -3759,6 +3931,129 @@ def test_lichess_board_state_uses_remote_fen_and_last_move() -> None:
     assert (6, 4) not in position
     assert position[(4, 4)] == "P"
     assert last_move == ((6, 4), (4, 4))
+
+
+def test_lichess_resync_adopts_browser_move_and_reply_without_submitting() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from src.chess_camera.chess_position import PiecePositionSynchronizer
+    from src.chess_camera.lichess_game_controller import LichessGameController
+    from src.chess_camera.occupancy import OccupancyResult, OccupancyUpdate
+
+    before = LegalGame()
+    after = LegalGame()
+    after.apply_move((6, 1), (5, 1))
+    after.apply_move((1, 7), (3, 7))
+    state = LichessGameState(
+        ("b2b3", "h7h5"), after.fen, "white", 90_000, 240_000,
+        0, 0, "started", None, "*",
+    )
+    game = LichessGameFull(
+        "resync1", before.fen,
+        LichessPlayer("white", "Local", None),
+        LichessPlayer("black", "Remote", None), state,
+    )
+    synchronizer = PiecePositionSynchronizer()
+    synchronizer.restore(before.position)
+    frame, grid = object(), object()
+    window = MagicMock()
+    window._latest_frame = frame
+    window._calibration_result.mapping.camera_grid = grid
+    window._piece_side_orientation_needs_detection = False
+    window._board_quarter_turns = 0
+    window._lichess_player_color = "white"
+    window._lichess_opponent_name = "Remote"
+    window._lichess_game_id = game.game_id
+    window._latest_lichess_game = game
+    window._lichess_disconnect_requested = False
+    window._lichess_resync_game_id = None
+    window._camera_geometry_ready = True
+    window._calibrator.active = False
+    window._exclusive_board_diagnostic_active = False
+    window._board_orientation_needs_detection = False
+    window._lichess_submission_thread = None
+    window._pending_promotion_selection = None
+    window._reset_to_start_requested = False
+    window._piece_synchronizer = synchronizer
+    window._game_mode = "offline-game"
+    window._offline_turn_inference_pending = False
+    window._reconciliation_blackout_generation = 0
+    window._complete_physical_reconciliation.side_effect = (
+        lambda *args: CameraWindow._complete_physical_reconciliation(window, *args)
+    )
+    window._lichess_game_controller = LichessGameController(
+        game.game_id, before.fen, "black", "Remote",
+    )
+    window._lichess_player_color = "black"
+    window._lichess_game_controller.accept_server_history(("b2b3",))
+    window._lichess_resync_target.side_effect = lambda: CameraWindow._lichess_resync_target(window)
+    window._begin_lichess_resync.side_effect = (
+        lambda *args: CameraWindow._begin_lichess_resync(window, *args)
+    )
+    window._start_automatic_lichess_reconciliation.side_effect = (
+        lambda: CameraWindow._start_automatic_lichess_reconciliation(window)
+    )
+    CameraWindow._update_occupancy(window)
+    window._begin_lichess_resync.assert_not_called()
+
+    window._lichess_player_color = "white"
+    window._lichess_game_controller = LichessGameController(
+        game.game_id, before.fen, "white", "Remote",
+    )
+    window._lichess_game_controller.accept_server_history(state.moves)
+    window._pending_promotion_selection = object()
+    CameraWindow._update_occupancy(window)
+    assert window._lichess_resync_game_id is None
+    window._pending_promotion_selection = None
+    CameraWindow._update_occupancy(window)
+    assert window._lichess_resync_game_id == game.game_id
+    assert window._lichess_resync_last_frame is frame
+    window._begin_physical_reconciliation.assert_not_called()
+    detector = window._occupancy_detector
+    detector.model = SimpleNamespace(
+        occupancy_threshold=0.5, occupancy_uncertainty=0.1, colour_confidence_threshold=0.8,
+    )
+
+    def verify(position, *, unknown=None, wrong_colour=None):
+        scores = np.full((8, 8), 0.05)
+        white = np.full((8, 8), 0.5)
+        labels = np.full((8, 8), "empty", dtype="<U8")
+        for square, piece in position.items():
+            labels[square] = "occupied"
+            scores[square] = 0.95
+            white[square] = 0.95 if piece.isupper() else 0.05
+        if unknown is not None:
+            labels[unknown] = "unknown"
+            scores[unknown] = 0.5
+        if wrong_colour is not None:
+            white[wrong_colour] = 1.0 - white[wrong_colour]
+        detector.latest = SimpleNamespace(occupancy=scores, white=white)
+        CameraWindow._verify_lichess_resync(
+            window, game, OccupancyUpdate("stable", 3, 3, OccupancyResult(labels, scores)),
+        )
+
+    verify(before.position)
+    assert set(window._board_widget.set_reconciliation_squares.call_args.args[0]) == {
+        (6, 1), (5, 1), (1, 7), (3, 7),
+    }
+    verify(after.position, unknown=(4, 4))
+    verify(after.position, wrong_colour=(5, 1))
+    window._reference_move_tracker.set_reference.assert_not_called()
+    assert synchronizer.position == before.position
+
+    verify(after.position)
+
+    assert synchronizer.position == after.position
+    assert window._lichess_game_controller.physical_fen == state.fen
+    assert window._lichess_game_controller.server_moves == state.moves
+    assert not window._lichess_game_controller.pending_moves
+    assert window._lichess_resync_game_id is None
+    window._reference_move_tracker.set_reference.assert_called_once_with(frame, grid, 0)
+    window._begin_lichess_local_move_submission.assert_not_called()
+    window._update_projected_lichess_clocks.assert_not_called()
 
 
 def test_lichess_board_update_keeps_reconciliation_target_current() -> None:

@@ -1827,6 +1827,12 @@ class _GameplayObstruction:
         self._peak: _ReachFrame | None = None
         self._peak_score = 0
 
+    def replace_baseline(self, frame: ImageArray, grid: FloatArray) -> None:
+        self.detector.replace_baseline(frame, grid)
+        self._previous_frame = frame
+        self._blocking = False
+        self.discard_capture()
+
     def observe(
         self, frame: ImageArray, grid: FloatArray, *, collect_images: bool,
     ) -> tuple[bool, tuple[tuple[str, _ReachFrame], ...]]:
@@ -2308,10 +2314,7 @@ class WholeBoardVisionTools:
                 QMessageBox.warning(self.window, self._training_dialog.windowTitle(), str(error))
 
 
-def install_vision_tools(
-    window: "CameraWindow",
-    diagnostics_menu: QMenu | None = None,
-) -> WholeBoardVisionTools:
+def install_vision_tools(window: "CameraWindow") -> WholeBoardVisionTools:
     tools = WholeBoardVisionTools(window)
     menu = window.menuBar().addMenu("&Tools")
     menu.addAction("Collect generated positions...").triggered.connect(
@@ -2349,10 +2352,6 @@ def install_vision_tools(
     menu.addAction("Automatic capture interval...").triggered.connect(
         tools.configure_capture_interval
     )
-    if diagnostics_menu is not None:
-        diagnostics_menu.addAction("Occupation Image Explorer...").triggered.connect(
-            lambda: tools.show_explorer()
-        )
     return tools
 
 

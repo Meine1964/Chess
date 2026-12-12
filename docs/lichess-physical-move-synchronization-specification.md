@@ -217,17 +217,26 @@ It shall neither request board-orientation detection nor modify the orientation
 used to map move squares. Both clocks shall be readable from the board center.
 When the independent browser shows the currently selected game and both clock
 values can be unambiguously identified and associated with their colors, the
-projected clock text shall mirror those displayed values. Browser-derived
-values are presentation only: the Lichess API remains authoritative for game
+desktop and projected clocks shall use the same presentation values and
+gradually converge on the browser values. While a game is active, switching
+sources, receiving a poll, changing turns, or adding an increment shall not
+step the displayed clocks. Apply at most 250 ms of correction per second
+on top of the running side's regular countdown. The first reading for a
+different game initializes its clocks immediately. An authoritative terminal
+snapshot bypasses smoothing and immediately shows the final clocks and
+applicable flag. Browser-derived values are presentation only: the Lichess API remains authoritative for game
 state, move handling and timeout. If the browser is closed, displays another
 game, or its clocks cannot be read reliably, the existing API-based countdown
 shall remain available and the interaction pane shall clearly identify it as
-estimated. Browser reads shall not block the camera/UI thread or alter the
+estimated. If neither source is available, retain the last display values for
+that game and continue the running countdown without a correction. With no
+prior reading for that game, show no clock values. Browser reads shall not
+block the camera/UI thread or alter the
 browser, and shall not require authentication credentials or transmit data.
 Acceptance shall include the selected game, both player orientations, clock
 changes, stale and missing browser values, game switches, and the estimated
-fallback. Browser and projected text may differ briefly due to observation
-and display latency. Where Lichess displays fractional seconds, the projected
+fallback. Browser and app clock readings may differ while the display
+converges. Where Lichess displays fractional seconds, the projected
 text shall include them; its hour separator remains a dot.
 
 The browser is expected to remain in the player's normal orientation, with the
@@ -241,6 +250,10 @@ or administrator rights.
 **Browser-clock implementation status:** Implemented using Windows UI
 Automation in a background process. Samples older than two seconds and
 unrecognized or ambiguous layouts use the labelled estimated fallback.
+The desktop and projector now share a smoothed display. A deterministic
+regression test covers the observed `9:46` / `9:54` source disagreement,
+browser loss and return, immediate official timeout clocks and flag, and
+initialization when switching games.
 Focused tests cover both player colors, unequal and fractional values, hours,
 ambiguous layouts, stale readings, game switches, and projector rendering. A
 live Chrome check read and projected two equal `05:00` clocks without installing
@@ -524,6 +537,31 @@ and physical positions has not yet been established.
 
 ### 6.3 `reconciliation-required`
 
+The app automatically starts **Resync to Lichess** for an active game when
+normal attachment or synchronization requires reconciliation, or when the
+unverified server queue includes a move by the local player (for example,
+a missed move played manually in the browser and the opponent's reply).
+A single pending opponent move still uses normal move guidance.
+**Game > Resync to Lichess** can also request an immediate check.
+Resync does not enable general reconciliation or infer a reply. Arrange the
+physical pieces as shown on Lichess; no menu action is needed for automatic
+recovery. Resync waits for
+fresh, stable, unobstructed observations with settled black output and checks
+against the latest server snapshot for that game. It marks occupancy
+differences and confident opposite-colour pieces on the physical UI board;
+uncertain occupancy does not confirm a match. The camera cannot verify piece
+types, so the operator must match those manually.
+
+After a match, adopt the server FEN and history, replace the clean camera
+reference, and resume tracking without submitting a move or resetting either
+clock. Disconnect, game change, game end, or a verified starting-position
+reset supersedes it. While a submission, promotion, or board reset is
+pending, automatic recovery waits. Until a match,
+the accepted physical position and reference remain unchanged.
+Acceptance includes automatic recovery after a browser move and reply,
+rejection of mismatching or uncertain observations, and no automatic bypass
+of single opponent-move guidance.
+
 The current remote position cannot be joined safely to the accepted physical
 position.
 
@@ -612,10 +650,11 @@ stable live observations with the current authoritative Lichess piece map
 rather than with a stale persisted physical map. This initial blackout wait is
 required even when the preceding output contained only clocks or turn
 indicators; projected light must not create a false first reconciliation grid.
-Physical reconciliation is temporarily feature-gated off while its workflow
+General physical reconciliation is temporarily feature-gated off while its workflow
 is under further development. The **Reconcile physical board** menu action and
-automatic reconciliation entry points remain disabled, and the application
-shall not project red reconciliation mismatch marks.
+its general reconciliation entry points remain disabled, and the application
+shall not project red reconciliation mismatch marks. The server-only resync
+in section 6.3 does not use that feature gate.
 
 Discrepancies are:
 
@@ -710,9 +749,9 @@ shall continue against the authoritative server position. Reconciliation
 shall never invent a missing opponent move, choose a reply by score ordering,
 or infer an unobservable promotion choice.
 
-While reconciliation is feature-gated off, the control remains disabled and
-automatic reconciliation requests do not start a reconciliation state or
-projection cycle. The retained manual implementation would remove every
+While general reconciliation is feature-gated off, its control remains
+disabled and server-only resync does not start its reconciliation projection
+cycle. The retained manual implementation would remove every
 projected reconciliation mark, return the projector to black, discard at
 least one second of camera exposure transition, and require a stable quiet
 observation window. Only that later clean frame may replace the move reference

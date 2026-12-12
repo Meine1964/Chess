@@ -136,6 +136,18 @@ Stage 2 reduces processing cost without changing detection decisions.
 
 ### 5.1 Cropped board-edge detection
 
+- **Diagnostics > Reset obstruction baseline** lets the operator recover
+  from a stuck crossing without moving the chess pieces. Clear hands and
+  other objects, then select the action to confirm the board is unobstructed.
+  With a calibrated, verified live camera and normal black projector output,
+  the action waits for distinct fresh frames to settle before replacing
+  the gameplay edge detector's baseline. While waiting, the obstruction
+  gate remains blocking. It must not capture on timeout, loss of eligible
+  camera/output, or capture error; report the failure and leave the previous
+  baseline unchanged by the action. On success, normal adaptive updates
+  resume immediately. The action does not replace the move reference,
+  alter game state or clocks, or save a dataset image.
+
 - The board-edge detector processes only a crop of the camera frame: the
   bounding rectangle of the guidance region (board plus one-square halo)
   expanded by 24 pixels and clipped to the frame.

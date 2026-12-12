@@ -431,6 +431,10 @@ all-64 stepping remain planned test modes.
   move list. Provisional moves do not replace the label. An undo, reset,
   or game change uses the new authoritative history; no history means no label.
 
+The projected game result stays centered between the clock positions and
+follows their board rotation and extra clock offset, even without visible
+clock readings.
+
 #### Board-edge activity indicator
 
 - After camera and projector calibration, render a small white hand silhouette

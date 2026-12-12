@@ -2377,35 +2377,6 @@ def test_lichess_attachment_accepts_matching_current_server_position() -> None:
     assert window._lichess_game_controller.physical_fen == server_game.fen
 
 
-def test_automatic_reconciliation_is_disabled() -> None:
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock
-
-    from src.chess_camera.camera_app import CameraWindow
-
-    begin = MagicMock()
-    window = SimpleNamespace(
-        _reconciliation_requested=False,
-        _reset_to_start_requested=False,
-        _calibration_result=object(),
-        _piece_synchronizer=SimpleNamespace(initialized=True),
-        _reference_move_tracker=SimpleNamespace(initialized=True),
-        _begin_physical_reconciliation=begin,
-        _cancel_disabled_reconciliation=MagicMock(),
-    )
-
-    CameraWindow._start_automatic_lichess_reconciliation(window)
-
-    begin.assert_not_called()
-    window._cancel_disabled_reconciliation.assert_called_once_with()
-    window._reference_move_tracker.initialized = False
-
-    CameraWindow._start_automatic_lichess_reconciliation(window)
-
-    begin.assert_not_called()
-    assert window._cancel_disabled_reconciliation.call_count == 2
-
-
 def test_polling_rebaseline_restarts_physical_reconciliation() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock

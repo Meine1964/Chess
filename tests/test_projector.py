@@ -860,9 +860,9 @@ def test_projector_places_terminal_result_without_clocks(
     application: QApplication,
 ) -> None:
     window = ProjectorWindow()
-    window.resize(360, 180)
+    window.resize(360, 210)
     x_values = np.linspace(100, 260, 9, dtype=np.float32)
-    y_values = np.linspace(30, 150, 9, dtype=np.float32)
+    y_values = np.linspace(60, 180, 9, dtype=np.float32)
     x_grid, y_grid = np.meshgrid(x_values, y_values)
     grid = np.stack((x_grid, y_grid), axis=2).astype(np.float32)
     window.set_projector_grid(grid)
@@ -881,23 +881,33 @@ def test_projector_places_terminal_result_without_clocks(
     result_pixels = sum(
         image.pixelColor(x, y).red() > 150
         for x in range(166, 195)
-        for y in range(10, 36)
+        for y in range(45, 60)
     )
     black_clock_pixels = sum(
         image.pixelColor(x, y).red() > 150
         for x in range(135, 166)
-        for y in range(10, 41)
+        for y in range(45, 60)
     )
     white_clock_pixels = sum(
         image.pixelColor(x, y).red() > 150
         for x in range(195, 226)
-        for y in range(10, 41)
+        for y in range(45, 60)
     )
 
     assert result_pixels > 20
     assert black_clock_pixels == 0
     assert white_clock_pixels == 0
     assert image.pixelColor(90, 158).red() == 0
+
+    window.set_clock_offset_percent(100)
+    application.processEvents()
+    offset_image = window.grab().toImage()
+    assert offset_image.copy(166, 30, 29, 15) == image.copy(166, 45, 29, 15)
+    assert all(
+        offset_image.pixelColor(x, y).red() == 0
+        for x in range(166, 195)
+        for y in range(45, 60)
+    )
 
 
 def test_projector_places_agreed_draw_result_between_clocks(

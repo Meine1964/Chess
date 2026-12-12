@@ -291,6 +291,13 @@ class BoardEdgeActivityDetector:
             self._observation_count += 1
             self._last_observation_seconds = perf_counter() - started
 
+    def replace_baseline(self, frame: ImageArray, camera_grid: FloatArray) -> None:
+        _, gray = self._prepare(frame, camera_grid)
+        self.reset()
+        self._baseline = gray
+        self._previous_image = gray
+        self._arming_count = self._arming_observations
+
     def _observe(
         self,
         frame: ImageArray,

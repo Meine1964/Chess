@@ -1000,12 +1000,13 @@ def test_main_commands_are_available_from_menus(
         "",
         "Capture raw camera frame",
         "Show physical occupancy only",
-        "Occupation Image Explorer...",
+        "Reset obstruction baseline",
     ]
     game_menu = window.menuBar().actions()[2].menu()
     assert game_menu is not None
     assert all(action.menu() is None for action in game_menu.actions())
     assert [action.text() for action in game_menu.actions()] == [
+        "Resync to Lichess",
         "Offline legal game",
         "Confirm physical board matches",
         "",

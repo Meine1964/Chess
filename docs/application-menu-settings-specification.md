@@ -13,7 +13,7 @@ main window.
 
 ### Tools: Vision data foundation
 
-- **Occupation Image Explorer...** opens the whole-board review window. It shows the
+- **Occupation Image Explorer...** is available only under Tools and opens the whole-board review window. It shows the
   canonical camera image beside the FEN-rendered board, permits FEN correction,
   and lets the reviewer include or exclude individual squares from training.
 - **Capture occupation error** (`Ctrl+Shift+O`) immediately saves the latest
@@ -69,6 +69,11 @@ main window.
   same feature gate, and no reconciliation marks are projected.
 
 ### 2.3 Game
+
+- **Resync to Lichess** requests an immediate check in addition to automatic
+  recovery. It verifies that the physical board matches the active
+  server position and refreshes the camera reference without submitting a
+  move. If a check is already active, the action repeats the recovery prompt.
 
 - The menu shall be flat and contain no submenus.
 - **Offline legal game** is the normal local-play action.
@@ -186,8 +191,9 @@ menu actions.
   dot on every currently detected occupied square. The toggle changes only
   rendering: all hidden state remains current and is restored immediately when
   disabled.
-- The menu shall contain **Occupation Image Explorer...**, opening the same whole-board
-  review surface as the Tools menu.
+- **Reset obstruction baseline** captures a fresh, stable gameplay obstruction
+  baseline after the operator clears the view. It does not reset the game or
+  the move reference.
 - Board Recognition and Obstruction AI runtime failures shall be reported
   explicitly in the visible status area. An unavailable or uncertain
   obstruction result shall block move registration rather than appearing
@@ -234,9 +240,10 @@ no message icon; Windows plays its alert sound according to that icon.
   off, applies on Apply or OK, and persists across restarts. The
   offset is measured outward from the default clock placement, from 0% to
   400% of one local square width. It defaults to 0%, applies immediately on
-  Apply or OK, and persists across restarts. The projected clocks, timeout
-  flag, obstruction hand, and turn dot move together; the result keeps its
-  position. The offset does not expand the projector's visible area.
+  Apply or OK, and persists across restarts. The projected clocks, game
+  result, timeout flag, obstruction hand, and turn dot use the same offset.
+  The result follows that offset even when the clocks are hidden. The offset
+  does not expand the projector's visible area.
 - **Chess:** promotion mode with **Auto-queen** and
   **Select promoted piece** choices, plus **Project turn indicator beside
   the board**. Auto-queen and physical turn projection remain the defaults.
@@ -398,8 +405,8 @@ interaction rows.
 5. No operational button grid or device/rules selector remains in the main
    interaction panel.
 6. Existing camera, projector, calibration, game, and Lichess behavior remains
-   unchanged except that manual and automatic reconciliation are temporarily
-   disabled.
+   unchanged except that general physical-board reconciliation is temporarily
+   disabled. Server-only Lichess resync remains available as described in 2.3.
 7. Text in the lower-left interaction panel is rendered at no less than
    12 points.
 8. Camera, projector, the last Offline game, diagnostic snapshots, and exact
