@@ -168,6 +168,23 @@ class LegalGame:
     def can_rollback(self) -> bool:
         return bool(self._board.move_stack)
 
+    @property
+    def last_move_notation(self) -> str | None:
+        return self.played_move_notation(self._board.peek().uci()) if self.can_rollback else None
+
+    def played_move_notation(self, uci: str) -> str:
+        """Format a coordinate move whose resulting position is on this board."""
+        move = chess.Move.from_uci(uci)
+        piece = self._board.piece_at(move.to_square)
+        if piece is None:
+            raise ValueError(f"Played move '{uci}' has no piece on its destination.")
+        file_delta = chess.square_file(move.to_square) - chess.square_file(move.from_square)
+        if piece.piece_type == chess.KING and abs(file_delta) == 2:
+            return "O-O" if file_delta > 0 else "O-O-O"
+        prefix = "" if move.promotion or piece.piece_type == chess.PAWN else piece.symbol().upper()
+        suffix = f"={chess.piece_symbol(move.promotion).upper()}" if move.promotion else ""
+        return f"{prefix}{uci[:2]}-{uci[2:4]}{suffix}"
+
     def rollback(self) -> LegalMoveResult:
         if not self.can_rollback:
             raise ValueError("No legal move is available to roll back.")

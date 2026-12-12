@@ -51,8 +51,8 @@ labels, or model output ordering.
 
 - Missing or incompatible Board Recognition model files disable absolute
   occupancy and report the exact failure.
-- Obstruction AI `obstructed` or `unknown` results block a new occupancy
-  observation.
+- The board-edge obstruction gate must be clear before a new live occupancy
+  observation in Board setup, Offline, or Lichess.
 - Projected non-black output, active calibration, and unresolved board
   orientation pause occupancy observation.
 - A provisional or failed result never overwrites the last accepted piece map.

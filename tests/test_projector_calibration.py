@@ -675,7 +675,6 @@ def test_new_calibration_requires_orientation_redetection(
         _reset_occupancy=MagicMock(),
         _projector_window=MagicMock(),
         _board_widget=MagicMock(),
-        _reset_pieces_button=MagicMock(),
         _reconcile_button=MagicMock(),
         _show_grid_button=MagicMock(),
         _show_squares_button=MagicMock(),

@@ -728,6 +728,41 @@ def test_calibration_suppresses_clocks_and_activity_indicator(
     window.close()
 
 
+def test_projector_shows_only_latest_move_above_its_clock(application: QApplication) -> None:
+    window = ProjectorWindow()
+    window.resize(360, 240)
+    x_grid, y_grid = np.meshgrid(
+        np.linspace(100, 300, 9, dtype=np.float32),
+        np.linspace(20, 220, 9, dtype=np.float32),
+    )
+    window.set_projector_grid(np.stack((x_grid, y_grid), axis=2))
+    window.show_black()
+    window.show()
+
+    def lit_columns(left: int, right: int, top: int, bottom: int) -> list[int]:
+        image = window.grab().toImage()
+        return [
+            x for x in range(left, right)
+            if any(image.pixelColor(x, y).red() > 128 for y in range(top, bottom))
+        ]
+
+    window.set_edge_clocks("5:00", "5:00", board_quarter_turns=0, last_move=("white", "e2-e4"))
+    assert not lit_columns(50, 79, 170, 220)
+    window.set_show_last_move(True)
+    white_move = lit_columns(50, 79, 170, 220)
+    white_clock = lit_columns(79, 100, 170, 220)
+    assert white_move and white_clock
+    assert abs((white_move[-1] - white_move[0]) - (white_clock[-1] - white_clock[0])) <= 1
+    assert not lit_columns(50, 79, 20, 70)
+
+    window.set_edge_clocks("5:00", "5:00", board_quarter_turns=0, last_move=("black", "e7-e5"))
+    assert not lit_columns(50, 79, 170, 220)
+    assert lit_columns(50, 79, 20, 70)
+    window.set_edge_clocks(None, None, board_quarter_turns=0)
+    assert not lit_columns(50, 79, 20, 70)
+    window.close()
+
+
 def test_projector_places_timeout_result_between_clocks(
     application: QApplication,
 ) -> None:

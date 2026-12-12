@@ -865,32 +865,36 @@ already-matching tracked position enables the logical game but does not confirm
 a fresh physical observation. The runtime must not substitute a test candidate
 for a missing gameplay model.
 
-### 12.1 Offline obstruction detection and collection
+### 12.1 Gameplay obstruction detection and collection
 
-Offline legal game without a connected Lichess game uses board-edge motion
-automatically, including after restart, with no trial switch. Lichess and other
-modes retain the installed Obstruction AI gate. Offline recognition waits for the
+Offline legal games and active Lichess games use board-edge motion
+automatically, including after restart, without an installed model.
+Board setup also uses the board-edge gate so its automatic starting-position
+reset does not depend on an installed Obstruction AI model.
+Physical move recognition waits for the
 board-edge detector to arm, blocks during crossings and
 until three fresh no-crossing observations have elapsed, and otherwise retain the
 existing camera, orientation, projector, reference-settling and legal-move checks.
-Motion-detector failure pauses Offline physical recognition rather than allowing
-it. Missing or failed advisory AI never blocks an Offline move.
+Motion-detector failure pauses physical recognition rather than allowing
+it. Missing or failed advisory AI never blocks a move in either game mode.
 
 Sample obstruction independently of the move tracker on the camera update
 tick, before gameplay consumes the result. Only fresh calibrated frames in
 normal black-output mode can update the detector. Non-observation periods
 provide no clear evidence. A game reset, undo, or change of turn does not
-reset the optical baseline. Offline edge detection treats compact stationary
+reset the optical baseline. Gameplay edge detection treats compact stationary
 edge changes alike on every edge, independent of game state; larger or moving
-crossings still block. A sustained block reports the Offline detector's
+crossings still block. A sustained block reports the detector's
 component bounds and pixel counts in runtime diagnostics. Only positive
-obstruction evidence drives the projected hand.
+obstruction evidence drives the projected hand. A large stationary change
+that still crosses the board edge can keep the gate blocked against its
+baseline; a live instance was observed after the board was reset physically,
+but the exact visual cause was not captured.
 
 **Tools > Collect gameplay occupation images** and **Tools > Collect gameplay
 obstruction images** persist independently and default to on. The occupation
 switch only controls interval-based saving after accepted moves. The obstruction
-switch controls both Offline reach captures and installed Obstruction AI decision
-change captures. Turning it off drops an unfinished reach without resetting
+switch controls board-edge reach captures. Turning it off drops an unfinished reach without resetting
 the motion detector. A write already submitted can finish. Neither switch
 changes recognition, move acceptance, or manual capture.
 
@@ -908,7 +912,7 @@ the phase, never as the training label. Report advisory failures independently
 of move recognition. Cancel an incomplete reach on vision discontinuity.
 Report capture failures or backlog without rejecting a legal move.
 
-Automated checks cover the default Offline gate, unchanged Lichess routing,
+Automated checks cover board-edge gating in Offline and active Lichess games,
 projection gaps and stale frames, sustained-crossing diagnostics, promotion
 blackout checks, and reach capture with or without an advisory candidate.
 Verification on the physical board after restart remains pending.

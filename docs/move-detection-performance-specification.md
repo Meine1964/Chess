@@ -262,9 +262,9 @@ reference-tracker observation after the physical position and accepted
 reference are initialized. Once the mode's obstruction gate is clear, the reference tracker shall receive the
 current frame directly. Ordinary move acceptance, activity, settling, and
 unchanged board observations therefore avoid Board Recognition inference.
-[Offline obstruction detection](./chessboard-vision-training-specification.md#121-offline-obstruction-detection-and-collection)
-uses the board-edge motion gate by default. Lichess retains the installed AI
-gate. Neither changes reference-first or legal-move verification.
+[Gameplay obstruction detection](./chessboard-vision-training-specification.md#121-gameplay-obstruction-detection-and-collection)
+uses the board-edge motion gate in Offline and active Lichess games. This
+does not change reference-first or legal-move verification.
 
 The Board Recognition occupancy head remains authoritative and shall still run:
 
@@ -290,19 +290,16 @@ label is `empty` only when its latest occupancy score is at least 75% of the
 model threshold and no square outside the 32 starting squares is labelled
 occupied.
 
-When automatic starting-position reset is enabled in Offline play, ten
-consecutive reference-first
-`watching` ticks shall request one full-board stabilization cycle. Activity or
-another on-demand occupancy request resets this countdown. A non-starting
+During gameplay, ten reference-first ticks without an on-demand occupancy
+request shall request one full-board stabilization cycle. A non-starting
 stable result restarts the ten-tick interval instead of continuing inference.
 An expired Offline clock still blocks move tracking, but eligible gameplay
 ticks count toward the same starting-position probe without a tracker
-observation. An illegal-correction blackout in Offline play also requests a
+observation. An illegal-correction or Lichess guidance blackout also requests a
 fresh stabilization cycle when it finishes, before the tracker can reproject
 the same correction. If the result does not qualify as a starting position,
 normal correction verification resumes without resetting the accepted game.
-With automatic reset disabled, correction verification does not request this
-probe. A verified new starting position replaces the current game,
+A verified new starting position replaces the local game,
 resets its Offline clock, and saves the new game and reference. Until then,
 the timeout and accepted position remain unchanged. The probe still requires
 settled black projector output, verified geometry, and a clear obstruction
@@ -343,7 +340,7 @@ latest frame. Use that frame as the new reference and clear the persisted
 pause without changing the logical game, turn, or clock. The occupancy check
 does not identify piece types or colours; the operator must place the same
 pieces shown in the UI. When the physical occupancy does not match the saved
-game, an enabled automatic starting-position reset still runs. A stable
+game, automatic starting-position reset still runs. A stable
 standard setup that passes the usual occupancy and White-side checks starts a
 new Offline game, resets its clock, establishes a new reference, and clears
 the persisted pause without a menu action. A match to the saved game's
@@ -414,7 +411,7 @@ occupancy-backed and occupancy-free observations.
    acceptance.
 5. Initialization, reset, reconciliation, restoration, and diagnostic mode
    continue to evaluate all 64 squares.
-6. With automatic reset enabled, a physically complete starting position is
+6. A physically complete starting position is
    recognized even when the reference tracker continuously reports `watching`.
 7. An exact unique ordinary legal move is accepted without invoking piece-color
    classification, while weak and special-move regressions retain their
@@ -427,8 +424,8 @@ occupancy-backed and occupancy-free observations.
    only after starting occupancy and the White side are verified.
 10. When returning a moved pawn to its home square triggers illegal correction,
     a complete starting setup is recognized after the correction blackout.
-    A partial setup or disabled automatic reset leaves the accepted game
-    intact and allows correction verification to continue.
+    A partial setup leaves the accepted game intact and allows correction
+    verification to continue.
 ### 7.2 Implementation status
 
 Implemented. Reference-first scheduling performs no neural inference for an
@@ -438,5 +435,5 @@ from one complete-board inference. The dedicated starting-position model and
 all crop-based inference paths have been removed.
 
 The Offline correction-blackout path is covered by automated regressions for
-a complete starting setup, a partial setup, and automatic reset disabled.
+a complete starting setup and a partial setup.
 Physical camera/projector verification remains pending.

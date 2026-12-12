@@ -416,6 +416,21 @@ all-64 stepping remain planned test modes.
 - Swap illuminated and non-illuminated squares periodically.
 - Make one-square alignment errors easier to see.
 
+#### Projected last move
+
+- When **Show last move above projected clock** is enabled, show only the
+  latest committed move in Offline or Lichess play, above the mover's
+  projected clock. The other clock has no move label. Desktop clocks are unchanged.
+- Use source-destination notation with an uppercase piece prefix for kings,
+  queens, rooks, bishops, and knights (`Ng1-f3`), but no prefix
+  for pawn moves (`e2-e4`). Append an uppercase promotion suffix when
+  applicable (`e7-e8=Q`). Show castling as `O-O` or `O-O-O`. Use the same glyph height as the clock
+  digits and follow their rotation, perspective, offset, and visibility.
+  Projection cannot extend beyond the display's usable area.
+- Offline uses the legal game's move history; Lichess uses the server's
+  move list. Provisional moves do not replace the label. An undo, reset,
+  or game change uses the new authoritative history; no history means no label.
+
 #### Board-edge activity indicator
 
 - After camera and projector calibration, render a small white hand silhouette
@@ -426,7 +441,7 @@ all-64 stepping remain planned test modes.
 - Make the indicator available as an overlay in every projector display mode,
   including an otherwise black frame.
 - The hand indicator reflects only a positive result from the independent
-  obstruction detector: an Offline board-edge crossing or an `obstructed`
+  obstruction detector: a gameplay board-edge crossing or an `obstructed`
   AI result. Move-tracker activity, guidance motion, settling, arming,
   unavailable evidence, and uncertain AI results do not light it.
 - The separate guidance crossing detector runs only while Lichess guidance or an
@@ -464,14 +479,13 @@ Obstruction AI evaluates the current canonical unmasked 12x12 observation. It
 does not use a baseline, previous image, validity mask, game state, or object
 identity. Its result is `clear`, `obstructed`, or `unknown`.
 
-- Only `clear` permits move registration or a new Board Recognition
-  observation. `obstructed`, `unknown`, model failure, inference failure, and
-  incomplete canonical coverage all block.
+- Board setup, Offline, and active Lichess use board-edge motion for their
+  live occupancy gate. Obstruction AI remains available for diagnostics and
+  advisory reach capture, not as a prerequisite for resetting the board.
 - A blocking transition resets reference-tracker activity and stabilized
   occupancy observations. A complete settling and candidate sequence must
   follow a later clear result.
-- Runtime obstruction proposals may be stored as unverified full-view records.
-  Repeated identical states are not stored every tick.
+- Optional board-edge reach capture may store unverified full-view records.
 - The camera must show the board plus two square-widths outside every edge.
   Completed calibration is rejected when this 12x12 view cannot be rectified
   with source pixels on every side; incomplete captures are also rejected.
@@ -484,7 +498,7 @@ identity. Its result is `clear`, `obstructed`, or `unknown`.
 
 The small board-edge activity indicator used while projected guidance is
 visible remains a projector-feedback aid. It is not the obstruction authority
-and cannot override Obstruction AI.
+and cannot override the active obstruction gate.
 
 ### FR-7: Alignment measurement
 

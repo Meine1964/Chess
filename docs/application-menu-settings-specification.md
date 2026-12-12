@@ -39,8 +39,8 @@ main window.
 - **Test obstruction AI** runs the latest obstruction candidate against the
   live camera and projects a white hand between the projected clock positions
   when the model reports an obstruction.
-- Offline legal games always use board-edge motion for obstruction detection;
-  Lichess still uses the installed obstruction model. Offline reach images
+- Offline legal games and active Lichess games use board-edge motion for
+  obstruction detection without requiring a model. Gameplay reach images
   are saved only if **Collect gameplay obstruction images** is on.
 - Board-recognition data is stored in
   `vision-data/board-recognition`; obstruction data is stored in
@@ -63,8 +63,6 @@ main window.
   The focus dialog and the projector focus pattern always show the live
   preview. See
   [move-detection-performance-specification.md](move-detection-performance-specification.md).
-- **Reset pieces to starting position**, visible only when automatic
-  starting-position reset is disabled.
 - **Reconcile physical board** is temporarily disabled while reconciliation is
   under further development. Its implementation remains available for later
   re-enablement. Automatic reconciliation entry points are disabled by the
@@ -231,18 +229,17 @@ no message icon; Windows plays its alert sound according to that icon.
 **File > Settings...** shall open a modal settings dialog with:
 
 - **Devices:** camera and projector display selectors.
-- **Projector:** **Board illumination** and **Extra clock offset**. The
+- **Projector:** **Board illumination**, **Extra clock offset**, and
+  **Show last move above projected clock**. The last-move option defaults to
+  off, applies on Apply or OK, and persists across restarts. The
   offset is measured outward from the default clock placement, from 0% to
   400% of one local square width. It defaults to 0%, applies immediately on
   Apply or OK, and persists across restarts. The projected clocks, timeout
   flag, obstruction hand, and turn dot move together; the result keeps its
   position. The offset does not expand the projector's visible area.
 - **Chess:** promotion mode with **Auto-queen** and
-  **Select promoted piece** choices, plus **Automatically reset a detected
-  starting position** and
-  **Project turn indicator beside the board**.
-  Auto-queen, automatic starting-position reset, and physical turn projection
-  remain the defaults.
+  **Select promoted piece** choices, plus **Project turn indicator beside
+  the board**. Auto-queen and physical turn projection remain the defaults.
 - **Diagnostics:** the **Save diagnostic snapshots** setting.
 - **Lichess:** persistent AI-game defaults for AI level, player color, and
   clock, plus a fresh configured/not-configured check of `LICHESS_TOKEN` from
@@ -262,23 +259,8 @@ workflow defined by the Lichess physical-move synchronization specification.
 Changing the setting while a promotion workflow is already pending shall not
 change that workflow; the new mode shall apply to the next promotion.
 
-The automatic starting-position reset setting shall persist and default to
-enabled. When enabled and no Lichess game is active, the application shall
-passively verify live occupancy while the projector is black. A stable standard
-starting setup shall automatically trigger the reset even when the application
-is already in Board setup / diagnostic mode; the user shall not have to select
-Offline mode first. An Offline-mode position mismatch shall use the same live
-verification. Once the standard occupancy is provisionally recognized, the UI
-shall report that stability confirmation is underway. The optimized passive
-check shall normally complete within one second after the board becomes clear,
-without weakening the normal occupancy and move-verification detectors. When
-complete, the UI shall explicitly report that the automatic reset succeeded
-and White may move. When disabled, an incompatible saved Offline game shall
-remain pending without an automatic reset or startup dialog. Startup shall
-report pending recovery non-modally in the application status. While automatic
-reset is enabled, the Camera menu shall hide **Reset pieces to starting
-position** because the command is redundant. The command shall reappear when
-automatic reset is disabled. If an automatic startup check does not find the
+Starting-position reset is always on and has no Settings toggle or Camera
+menu action. It applies in Board setup and during play. If an automatic startup check does not find the
 standard setup, it shall also report pending recovery non-modally. The recovery
 dialog, including its **Reset to starting position** choice, may open only
 after the user explicitly selects Offline mode to resolve the mismatch.
@@ -432,13 +414,12 @@ interaction rows.
     size, and maximized state.
 12. A compatible saved Offline legal game reopens in Offline legal mode.
 13. An incompatible saved Offline legal game first performs automatic
-    starting-position verification when that setting is enabled; a confirmed
+    starting-position verification; a confirmed
     start activates Offline legal mode, while any other setup remains pending
     in Board setup / diagnostic with non-modal status. Startup never opens the
     recovery dialog.
-14. Disabling automatic starting-position reset restores the Camera-menu reset
-    action and bypasses the automatic verification attempt. The recovery
-    dialog opens only after explicit Offline-mode selection.
+14. Confirmed starting occupancy resets the local board even in Board setup.
+    An active Lichess game with a different position disconnects locally only.
 15. Game has no submenus; active Lichess games are direct actions, and Board
     setup / diagnostic appears in Diagnostics.
 

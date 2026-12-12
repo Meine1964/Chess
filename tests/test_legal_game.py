@@ -212,6 +212,9 @@ def test_castling_and_en_passant_are_legal_moves() -> None:
     castled = castling.apply_move((7, 4), (7, 6))
     assert castled.position[(7, 6)] == "K"
     assert castled.position[(7, 5)] == "R"
+    assert castling.last_move_notation == "O-O"
+    castled = castling.apply_move((0, 4), (0, 2))
+    assert LegalGame(castled.fen).played_move_notation(castled.uci) == "O-O-O"
 
     en_passant = LegalGame()
     for source, destination in (

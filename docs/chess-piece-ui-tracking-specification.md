@@ -437,14 +437,12 @@ Restored settings are provisional until the startup checks below succeed.
 4. **Evaluate the starting layout first.** If the stable occupancy matches
    all 32 standard starting squares under the geometric parity, determine
    which side is White from piece-color evidence and establish the complete
-   orientation. With automatic starting-position reset enabled, atomically
+   orientation. Atomically
    accept the standard physical and legal position, capture a clear black-frame
    reference, reset both Offline clocks to their configured initial values,
    persist the new session, and enter Offline play with White to move and
    clocks paused. If White-side evidence is inconclusive, do not reset or
-   project moves; continue waiting and report the reason. When automatic reset
-   is disabled, leave the session unchanged until the user explicitly requests
-   a reset.
+   project moves; continue waiting and report the reason.
 5. **Otherwise compare with the saved position.** Map the stable physical
    occupancy through the validated saved orientation and compare it with the
    occupied squares of the saved piece map. When the saved Offline FEN and
@@ -462,11 +460,11 @@ Restored settings are provisional until the startup checks below succeed.
    to arrange the board or explicitly choose a recovery action. Do not start
    a new game, infer or submit a move, or mark an inferred illegal move.
    Mismatching squares may be listed in the UI and briefly projected with the
-   existing red reconciliation markers. Arranging the standard start (with
-   automatic reset enabled) ends the pending check under step 4.
+   existing red reconciliation markers. Arranging the standard start ends
+   the pending check under step 4.
 
-The starting-layout check intentionally takes precedence over a saved game
-when automatic reset is enabled. Occupancy cannot distinguish same-color piece
+The starting-layout check intentionally takes precedence over a saved game.
+Occupancy cannot distinguish same-color piece
 types, swapped pieces, or every different position with identical occupied
 squares. Consequently the automatic starting reset assumes the user has
 physically arranged the correct pieces, and may replace a saved game even if a
@@ -869,18 +867,16 @@ logical pieces and camera-occupancy overlay atomically with the verified
 standard squares. Occupancy-only dots from the preceding physical position
 shall not remain visible after reset.
 
-When automatic starting-position reset is enabled, the same stable occupancy
-check shall run passively while the projector is black and no Lichess game is
-active, including in Board setup / diagnostic mode. Physically arranging the
-standard setup shall therefore trigger reset and Offline legal readiness
-without requiring a mode-selection attempt. This passive start-only detector
-may use a lower-resolution canonical image and shorter observation window than
-general occupancy tracking because it accepts only the complete standard
-32-square pattern. It shall still require two agreeing classified observations
-after motion settling, rebuild its square-appearance model after board motion
-so a model learned from a midgame position cannot prevent recognition of a
-newly arranged starting position, report provisional recognition immediately,
-and target completion within one second after the board becomes clear.
+The standard starting setup always takes precedence over pending moves,
+correction, recovery, and camera resynchronization. Once a clear, calibrated
+live view confirms stable starting occupancy and White's side, reset the local
+UI board, Offline game and clock, and physical reference together, without
+requiring Offline mode to have been selected. In Lichess, leave an already
+matching initial game connected; otherwise disconnect locally without
+resigning or aborting before resetting. Never replace the accepted position
+from a provisional observation or from an unavailable camera view. Calibration
+and exclusive data-collection or model diagnostics do not supply gameplay
+observations; the next eligible live frames resume verification.
 
 - **Restore saved offline position** keeps the saved FEN authoritative and
   enters persistent correction guidance until the camera confirms that
@@ -971,15 +967,7 @@ for first-move turn inference shall project no turn dot.
 
 ## 14. Recovery and Reset
 
-When automatic starting-position reset is disabled, the UI shall provide an
-explicit action equivalent to:
-
-`Reset pieces to starting position`
-
-When automatic starting-position reset is enabled, this Camera-menu action
-shall be hidden.
-
-The action shall:
+Explicit reset from the Offline recovery dialog shall:
 
 - Immediately make the projector output black and mark black as the
   authoritative projector state before live occupancy verification begins.
@@ -1091,9 +1079,8 @@ Asset diagnostics shall include:
 - Explicit reset uses live occupancy rather than a cached pre-reference result.
 - Explicit reset automatically returns the projector to black before occupancy
   verification.
-- With automatic reset enabled and no active Lichess game, stable standard
+- In Board setup and gameplay, stable standard
   occupancy triggers the same reset from Board setup / diagnostic mode.
-- Disabling automatic reset restores the explicit Camera-menu action.
 - Opening black projector output resumes occupancy processing without requiring
   a separate **Black** action.
 - Failed reset verification preserves the logical position and reference.

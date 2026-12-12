@@ -10,6 +10,7 @@ from PySide6.QtGui import (
     QImage,
     QPaintEvent,
     QPainter,
+    QPainterPath,
     QPen,
     QPolygonF,
     QScreen,
@@ -69,6 +70,9 @@ _TURN_INDICATOR_DISPLAY_MODES: frozenset[DisplayMode] = frozenset(
     }
 )
 _MAX_EDGE_STROKE_COMPENSATION = 1.5
+_EDGE_CLOCK_WIDTH = 256.0
+_EDGE_CLOCK_HEIGHT = 128.0
+_EDGE_CLOCK_GLYPH_HEIGHT = _EDGE_CLOCK_HEIGHT * 0.84
 DEFAULT_BOARD_ILLUMINATION_PERCENT = 20
 MAX_CLOCK_OFFSET_PERCENT = 400
 PROMOTION_GLYPHS: dict[PromotionPiece, str] = {
@@ -183,6 +187,8 @@ class ProjectorWindow(QWidget):
         self._turn_indicator_quarter_turns = 0
         self._white_clock_text: str | None = None
         self._black_clock_text: str | None = None
+        self._show_last_move = False
+        self._last_projected_move: tuple[Literal["white", "black"], str] | None = None
         self._result_text: ProjectedResult | None = None
         self._expired_player: Literal["white", "black"] | None = None
         self._clock_board_quarter_turns = 0
@@ -296,6 +302,15 @@ class ProjectorWindow(QWidget):
             self._clock_offset_percent = percent
             self.update()
 
+    @property
+    def show_last_move(self) -> bool:
+        return self._show_last_move
+
+    def set_show_last_move(self, enabled: bool) -> None:
+        if self._show_last_move != enabled:
+            self._show_last_move = enabled
+            self.update()
+
     def set_edge_clocks(
         self,
         white_clock: str | None,
@@ -304,6 +319,7 @@ class ProjectorWindow(QWidget):
         board_quarter_turns: int,
         result: ProjectedResult | None = None,
         expired_player: Literal["white", "black"] | None = None,
+        last_move: tuple[Literal["white", "black"], str] | None = None,
     ) -> None:
         if (white_clock is None) != (black_clock is None):
             raise ValueError("Both projected clocks must be set or cleared.")
@@ -328,6 +344,7 @@ class ProjectorWindow(QWidget):
             raise ValueError("An expiration flag requires projected results.")
         self._white_clock_text = white_clock
         self._black_clock_text = black_clock
+        self._last_projected_move = last_move
         self._result_text = result
         self._expired_player = expired_player
         self._clock_board_quarter_turns = board_quarter_turns % 4
@@ -820,6 +837,13 @@ class ProjectorWindow(QWidget):
                     self._black_clock_text,
                     stroke_scale=stroke_scales[1],
                 )
+                if self._show_last_move and self._last_projected_move is not None:
+                    mover, text = self._last_projected_move
+                    self._draw_edge_last_move(
+                        painter,
+                        white_clock_polygon if mover == "white" else black_clock_polygon,
+                        text,
+                    )
             if self._result_text is not None:
                 self._draw_edge_result(
                     painter,
@@ -1040,8 +1064,8 @@ class ProjectorWindow(QWidget):
         *,
         stroke_scale: tuple[float, float] = (1.0, 1.0),
     ) -> None:
-        canonical_width = 256.0
-        canonical_height = 128.0
+        canonical_width = _EDGE_CLOCK_WIDTH
+        canonical_height = _EDGE_CLOCK_HEIGHT
         transform = ProjectorWindow._edge_clock_paint_transform(
             polygon,
             canonical_width,
@@ -1083,11 +1107,40 @@ class ProjectorWindow(QWidget):
                     left + cell_width * 0.08,
                     canonical_height * 0.08,
                     cell_width * 0.84,
-                    canonical_height * 0.84,
+                    _EDGE_CLOCK_GLYPH_HEIGHT,
                 ),
                 character,
                 thickness_scale=stroke_scale,
             )
+        painter.restore()
+
+    @staticmethod
+    def _draw_edge_last_move(
+        painter: QPainter,
+        polygon: NDArray[np.float32],
+        text: str,
+    ) -> None:
+        font = QFont(painter.font())
+        font.setBold(True)
+        font.setPixelSize(int(_EDGE_CLOCK_HEIGHT))
+        glyphs = QPainterPath()
+        glyphs.addText(0.0, 0.0, font, text)
+        bounds = glyphs.boundingRect()
+        if bounds.isEmpty():
+            return
+        height_scale = _EDGE_CLOCK_GLYPH_HEIGHT / bounds.height()
+        width_scale = min(height_scale, (_EDGE_CLOCK_WIDTH - 16.0) / bounds.width())
+        fit = QTransform()
+        fit.translate(_EDGE_CLOCK_WIDTH / 2, -_EDGE_CLOCK_HEIGHT / 2)
+        fit.scale(width_scale, height_scale)
+        fit.translate(-bounds.center().x(), -bounds.center().y())
+        transform = ProjectorWindow._edge_clock_paint_transform(
+            polygon, _EDGE_CLOCK_WIDTH, _EDGE_CLOCK_HEIGHT,
+        )
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setWorldTransform(transform, combine=True)
+        painter.fillPath(fit.map(glyphs), PROJECTED_FOREGROUND)
         painter.restore()
 
     @staticmethod

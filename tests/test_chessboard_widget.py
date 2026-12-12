@@ -146,6 +146,17 @@ def test_lichess_layout_switches_panes_and_restores_window(
     CameraWindow._refresh_lichess_layout(window)
     assert window._open_selected_lichess_browser.call_count == 2
 
+    window._latest_lichess_game.state.status = "outoftime"
+    window._latest_lichess_game.state.result = "0-1"
+    selector.clear()
+    selector.addItem("No ongoing games", None)
+    CameraWindow._refresh_lichess_layout(window)
+    assert window._lichess_layout_active
+    window.restoreGeometry.assert_not_called()
+    assert window._open_selected_lichess_browser.call_count == 2
+
+    selector.clear()
+    selector.addItem("Game", "game1")
     window._latest_lichess_game.state.status = "mate"
     CameraWindow._refresh_lichess_layout(window)
     assert not window._lichess_layout_active
@@ -160,6 +171,7 @@ def test_lichess_layout_switches_panes_and_restores_window(
     window.restoreGeometry.assert_called_once_with(geometry)
 
     window._latest_lichess_game.state.status = "started"
+    window._latest_lichess_game.state.result = "*"
     CameraWindow._refresh_lichess_layout(window)
     assert window._lichess_layout_active
     window._lichess_disconnect_requested = True
@@ -720,6 +732,7 @@ def test_multiple_ongoing_games_require_explicit_ui_selection(
             _lichess_status=MagicMock(),
             _rebuild_lichess_games_menu=MagicMock(),
             _preferred_lichess_game_id="",
+            _latest_lichess_game=None,
             _remember_lichess_game_selection=MagicMock(),
             _lichess_game_id=None,
             _clear_lichess_game_information=MagicMock(),
@@ -768,6 +781,7 @@ def test_remembered_lichess_game_is_not_replaced_by_another_game(
             _lichess_game_selector=selector,
             _lichess_worker=worker,
             _preferred_lichess_game_id="remembered",
+            _latest_lichess_game=None,
             _remember_lichess_game_selection=MagicMock(),
             _rebuild_lichess_games_menu=MagicMock(),
             _last_lichess_game_prompt_ids=None,
@@ -870,6 +884,7 @@ def test_multiple_game_popup_selection_is_applied_once(
             _lichess_game_selector=selector,
             _lichess_worker=worker,
             _preferred_lichess_game_id="",
+            _latest_lichess_game=None,
             _remember_lichess_game_selection=remember,
             _rebuild_lichess_games_menu=MagicMock(),
             _last_lichess_game_prompt_ids=None,
@@ -921,7 +936,6 @@ def test_main_commands_are_available_from_menus(
                 "_snapshot_button",
                 "_resume_button",
                 "_live_preview_action",
-                "_reset_pieces_button",
                 "_reconcile_button",
                 "_open_projector_button",
                 "_focus_pattern_button",
@@ -1050,7 +1064,6 @@ def test_main_commands_are_available_from_menus(
         "_snapshot_button",
         "_resume_button",
         "_live_preview_action",
-        "_reset_pieces_button",
         "_reconcile_button",
     } <= camera_actions
     projector_menu = window.menuBar().actions()[3].menu()
@@ -1216,7 +1229,6 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             self._save_diagnostics = QCheckBox()
             self._lichess_status = QLabel("Disconnected")
             self._promotion_mode = "auto-queen"
-            self._automatic_start_reset = True
             self._project_turn_indicator = True
             self._board_illumination_percent = 20
             self._projector_window = ProjectorWindow()
@@ -1279,6 +1291,8 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
         assert board_illumination is not None
         clock_offset = dialog.findChild(QSpinBox, "projectorClockOffsetPercent")
         assert clock_offset is not None
+        show_last_move = dialog.findChild(QCheckBox, "showProjectedLastMove")
+        assert show_last_move is not None
         if invocation == 0:
             assert (
                 level.value(),
@@ -1295,9 +1309,11 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             )
             assert board_illumination.value() == 20
             assert clock_offset.value() == 0
+            assert not show_last_move.isChecked()
             level.setValue(6)
             board_illumination.setValue(35)
             clock_offset.setValue(75)
+            show_last_move.setChecked(True)
             color.setCurrentIndex(color.findData("black"))
             clock_limit.setCurrentIndex(clock_limit.findData(5400))
             clock_increment.setCurrentIndex(
@@ -1313,8 +1329,10 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
         else:
             assert board_illumination.value() == 35
             assert clock_offset.value() == 75
+            assert show_last_move.isChecked()
             board_illumination.setValue(70)
             clock_offset.setValue(125)
+            show_last_move.setChecked(False)
             level.setValue(2)
             color.setCurrentIndex(color.findData("random"))
             clock_enabled.setChecked(False)
@@ -1326,6 +1344,8 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
     window._show_settings_dialog()
     window._show_settings_dialog()
 
+    assert window._projector_window.show_last_move
+    assert window._settings.value("projector/show_last_move", type=bool) is True
     assert window._settings.value("lichess/ai_level", type=int) == 6
     assert window._settings.value("lichess/ai_color") == "black"
     assert (

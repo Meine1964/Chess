@@ -436,6 +436,7 @@ class LichessConnectionWorker(QObject):
         self._stop_requested = Event()
         self._selection_lock = Lock()
         self._selected_game_id: str | None = None
+        self._timed_out_game_id: str | None = None
         self._polling_game_id: str | None = None
         self._polling_initial_fen: str | None = None
         self._polling_fen: str | None = None
@@ -528,6 +529,8 @@ class LichessConnectionWorker(QObject):
                     if self._stop_requested.is_set():
                         break
                     if game_finished:
+                        if self._timed_out_game_id == game_id:
+                            polling_mode = True
                         reconnect_attempt = 0
                         continue
                     raise LichessConnectionError(
@@ -599,22 +602,37 @@ class LichessConnectionWorker(QObject):
         previous_game_id: str | None,
     ) -> str | None:
         games = self._client.get_ongoing_games()
-        if not games:
-            if previous_game_id is not None:
-                snapshot = self._client.get_game_snapshot(previous_game_id)
-                if snapshot.game.state.result == "*":
-                    self.status_changed.emit(
-                        "Lichess game ended; waiting for its final "
-                        "authoritative snapshot."
-                    )
-                    return previous_game_id
-                final_snapshot = self._final_polling_snapshot(
-                    previous_game_id,
-                    snapshot,
+        if previous_game_id is not None and not any(
+            game.game_id == previous_game_id for game in games
+        ):
+            snapshot = self._client.get_game_snapshot(previous_game_id)
+            if snapshot.game.state.result == "*":
+                self.status_changed.emit(
+                    "Lichess game ended; waiting for its final "
+                    "authoritative snapshot."
                 )
-                self.game_event_received.emit(final_snapshot)
+                return previous_game_id
+            final_snapshot = self._final_polling_snapshot(previous_game_id, snapshot)
+            self._remember_time_forfeit(previous_game_id, final_snapshot.game.state)
+            self.game_event_received.emit(final_snapshot)
+            self._reset_polling_cursor()
+            previous_game_id = None
+
+        selected_game_id = self._selected_game()
+        if self._timed_out_game_id is not None:
+            switching = selected_game_id not in (None, self._timed_out_game_id) and any(
+                game.game_id == selected_game_id for game in games
+            )
+            if switching:
+                self._timed_out_game_id = None
+            elif previous_game_id != self._timed_out_game_id or selected_game_id not in (
+                None, self._timed_out_game_id,
+            ):
+                self.ongoing_games_received.emit(games)
+                return previous_game_id
+
+        if not games:
             self.ongoing_games_received.emit(games)
-            self.select_game(None)
             self._reset_polling_cursor()
             self.status_changed.emit(
                 "Connected to Lichess by polling; waiting for a game."
@@ -657,8 +675,13 @@ class LichessConnectionWorker(QObject):
             game,
             self._client.get_game_snapshot(game.game_id),
         )
+        self._remember_time_forfeit(game.game_id, snapshot.game.state)
         self.game_event_received.emit(snapshot)
         return game.game_id
+
+    def _remember_time_forfeit(self, game_id: str, state: LichessGameState) -> None:
+        if state.status == "outoftime" and state.result != "*":
+            self._timed_out_game_id = game_id
 
     def _active_polling_snapshot(
         self,
@@ -672,6 +695,11 @@ class LichessConnectionWorker(QObject):
             raise LichessProtocolError(
                 "The polling clock snapshot belongs to another game."
             )
+        if (
+            authoritative.game.state.status == "outoftime"
+            and authoritative.game.state.result != "*"
+        ):
+            return self._final_polling_snapshot(game.game_id, authoritative)
         try:
             authoritative_board = chess.Board(
                 authoritative.game.state.fen
@@ -1079,10 +1107,9 @@ class LichessConnectionWorker(QObject):
         try:
             for event in events:
                 self.game_event_received.emit(event)
-                if (
-                    isinstance(event, LichessGameState)
-                    and event.status not in ("created", "started")
-                ):
+                state = event.state if isinstance(event, LichessGameFull) else event
+                self._remember_time_forfeit(game_id, state)
+                if state.status not in ("created", "started"):
                     game_finished = True
             return game_finished
         finally:

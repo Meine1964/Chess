@@ -329,6 +329,14 @@ response.
 For an authoritative `outoftime` result, both on-screen and projected clocks
 shall remain visible and stop advancing. The losing player's clock shall be
 shown as `0:00`, while the winner's last reported time shall remain unchanged.
+Keep the finished game displayed in the existing half-screen layout and keep
+the Lichess connection open when the game leaves the ongoing list. Do not
+automatically switch to another game even if it is the only ongoing game.
+Keep the timed-out game selected until an explicit switch, new game, or
+disconnect. A later active snapshot for the same game must not bring back
+live clocks or erase the
+result. A terminal export takes precedence over the ongoing-game clock and
+position, even while the ongoing list still includes that game.
 The projected losing clock shall also show a geometric expiration flag
 immediately beside it on the side toward the middle of the board. The flag
 shall use the same player-relative perspective and rotation as the clock.
@@ -992,13 +1000,13 @@ black, and the independent obstruction gate must clear before measurement.
 Promotion region settling controls when to remove the projected choices and
 does not feed back into obstruction detection. After the regions settle, turn
 the projector black and require fresh frames and the normal mode-specific
-obstruction gate before measuring choices or replacement. The Offline detector
+obstruction gate before measuring choices or replacement. The gameplay board-edge detector
 handles compact stationary changes the same way on all board edges, without
 knowing the promotion regions. A blocked or stale frame shall not change the choice or
 complete the move. After each new provisional choice, allow one settled
 confirmation check even if the player moved during projector arming; an
 unchanged choice shall not trigger repeated blackouts without further activity.
-Ordinary moves and the installed Obstruction AI gate are unchanged. Record all
+Ordinary moves use the same board-edge obstruction gate. Record all
 four choice scores at each blackout measurement so
 an incorrect reading can be distinguished from a missed measurement.
 
@@ -1645,6 +1653,13 @@ automatic-reset recovery request left from startup or mode selection. Those
 Offline requests shall not take priority over Lichess reference tracking or
 leave the camera loop waiting for a standard setup. Cancelling transient
 recovery shall not alter the accepted Lichess position or reference.
+
+A new live confirmation of the standard starting setup is not a transient
+Offline request. It wins over Lichess guidance and reconciliation. If the
+active game and accepted physical position already match the standard start,
+keep the connection. Otherwise stop the local connection and switch the main
+board to the standard start without sending a resign, abort, or move request
+as part of the reset.
 
 ## 19. First-Slice Acceptance Tests
 

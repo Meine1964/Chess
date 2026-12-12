@@ -1809,7 +1809,7 @@ class _ReachFrame:
     timestamp: str
 
 
-class _OfflineObstruction:
+class _GameplayObstruction:
     def __init__(self) -> None:
         self.detector = BoardEdgeActivityDetector(
             quiet_observations=3, ignore_compact_stationary_changes=True,
@@ -1870,7 +1870,7 @@ def _save_reach_frames(
         model = _load_obstruction_test_model()
     except (OSError, ValueError, RuntimeError, cv2.error) as error:
         model = None
-        advisory_error = f"Offline obstruction advisory unavailable: {error}"
+        advisory_error = f"Gameplay obstruction advisory unavailable: {error}"
     entry: ImageArray | None = None
     attempt = uuid4().hex
     for phase, sample in samples:
@@ -1887,12 +1887,12 @@ def _save_reach_frames(
                 decision = model.classify(model.predict(canonical))
             except (ValueError, RuntimeError, cv2.error) as error:
                 decision = "error"
-                advisory_error = f"Offline obstruction advisory failed: {error}"
+                advisory_error = f"Gameplay obstruction advisory failed: {error}"
         dataset.save_obstruction_capture(
             canonical, "unknown", verification_status="unverified", capture_type="gameplay",
             frame_timestamp=sample.timestamp, session_id=session, board_id=board_id,
             piece_set_id=piece_set_id, metadata={
-                "label_provenance": "offline-board-edge",
+                "label_provenance": "gameplay-board-edge",
                 "reach_id": attempt,
                 "reach_phase": phase,
                 "advisory_decision": decision,
@@ -1939,8 +1939,7 @@ class WholeBoardVisionTools:
         )
         self.move_count = 0
         self.session_id = uuid4().hex
-        self.last_obstruction: bool | None = None
-        self.offline_obstruction = _OfflineObstruction()
+        self.gameplay_obstruction = _GameplayObstruction()
         self._reach_write: Future[str | None] | None = None
         self._reach_write_timer = QTimer(self.window)
         self._reach_write_timer.setInterval(100)
@@ -1968,7 +1967,7 @@ class WholeBoardVisionTools:
             task="obstruction",
         ).exec()
 
-    def observe_offline_obstruction(self) -> bool:
+    def observe_gameplay_obstruction(self) -> bool:
         window = self.window
         frame = window._latest_frame
         calibration = window._calibration_result
@@ -1976,18 +1975,18 @@ class WholeBoardVisionTools:
             return True
         grid = calibration.mapping.camera_grid
         try:
-            blocking, samples = self.offline_obstruction.observe(
+            blocking, samples = self.gameplay_obstruction.observe(
                 frame, grid,
                 collect_images=self.collect_gameplay_obstruction,
             )
         except (ValueError, RuntimeError, cv2.error) as error:
-            self.offline_obstruction.reset()
-            window._projector_status.setText(f"Offline physical recognition paused: {error}")
+            self.gameplay_obstruction.reset()
+            window._projector_status.setText(f"Physical recognition paused: {error}")
             return True
         if samples:
             self._finish_reach_write()
             if self._reach_write is not None:
-                self._report_reach_capture("Offline reach capture skipped: the image writer is busy.")
+                self._report_reach_capture("Reach capture skipped: the image writer is busy.")
             else:
                 if self._reach_writer is None:
                     self._reach_writer = ThreadPoolExecutor(max_workers=1)
@@ -2012,7 +2011,7 @@ class WholeBoardVisionTools:
         try:
             advisory_error = pending.result()
         except (DatasetError, OSError, ValueError, cv2.error) as error:
-            self._report_reach_capture(f"Offline reach capture failed: {error}")
+            self._report_reach_capture(f"Reach capture failed: {error}")
         else:
             if advisory_error is not None:
                 self.window._record_runtime_diagnostic(
@@ -2177,9 +2176,8 @@ class WholeBoardVisionTools:
 
     def set_gameplay_obstruction_collection(self, enabled: bool) -> None:
         self.collect_gameplay_obstruction = enabled
-        self.last_obstruction = None
         if not enabled:
-            self.offline_obstruction.discard_capture()
+            self.gameplay_obstruction.discard_capture()
         self.window._settings.setValue(_COLLECT_GAMEPLAY_OBSTRUCTION_SETTING, enabled)
         self.window._settings.sync()
 
@@ -2296,36 +2294,6 @@ class WholeBoardVisionTools:
             return
         window.statusBar().showMessage("Occupation error saved for review.", 5000)
 
-    def capture_obstruction(self, obstructed: bool) -> None:
-        if not self.collect_gameplay_obstruction or obstructed == self.last_obstruction:
-            return
-        frame = self.window._latest_frame
-        calibration = self.window._calibration_result
-        if frame is None or calibration is None:
-            return
-        try:
-            canonical = _training_image(
-                frame,
-                calibration.mapping.camera_grid,
-                self.window._board_quarter_turns,
-            )
-            self.obstruction_dataset.save_obstruction_capture(
-                canonical,
-                "obstructed" if obstructed else "clear",
-                verification_status="unverified",
-                capture_type="gameplay",
-                frame_timestamp=utc_now(),
-                session_id=self.session_id,
-                board_id=self.board_id,
-                piece_set_id=self.piece_set_id,
-                metadata={"label_provenance": "runtime-proposal"},
-            )
-            self.last_obstruction = obstructed
-        except (DatasetError, OSError, ValueError) as error:
-            self.window._projector_status.setText(
-                f"Obstruction capture failed: {error}"
-            )
-
     def close(self) -> None:
         if self._reach_writer is not None:
             self._reach_writer.shutdown(wait=True)
@@ -2393,8 +2361,7 @@ def vision_discontinuity(window: "CameraWindow", _reason: str) -> None:
     if tools is not None:
         tools.session_id = uuid4().hex
         tools.move_count = 0
-        tools.last_obstruction = None
-        tools.offline_obstruction.discard_capture()
+        tools.gameplay_obstruction.discard_capture()
 
 
 def vision_submission(
@@ -2421,15 +2388,6 @@ def vision_move_accepted(
 
 def vision_move_rejected(_window: "CameraWindow") -> None:
     pass
-
-
-def vision_obstruction_observation(
-    window: "CameraWindow",
-    crossing: bool,
-) -> None:
-    tools = getattr(window, "_vision_tools", None)
-    if tools is not None:
-        tools.capture_obstruction(crossing)
 
 
 def close_vision_tools(window: "CameraWindow") -> None:

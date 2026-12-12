@@ -1063,6 +1063,34 @@ def test_authenticated_zero_local_time_emits_time_forfeit() -> None:
     assert snapshot.game.state.result == "0-1"
 
 
+def test_terminal_export_keeps_final_clocks_while_ongoing_list_is_stale() -> None:
+    board = chess.Board()
+    worker = LichessConnectionWorker(
+        cast(LichessReadOnlyClient, PollingFallbackClient())
+    )
+    stale_game = OngoingGame(
+        "timeout1", "timeout1abcd", "black", board.fen(), "White",
+        False, None, 300_000,
+    )
+    terminal = LichessPollingSnapshot(
+        LichessGameFull(
+            stale_game.game_id, board.fen(),
+            LichessPlayer("white", "White", None),
+            LichessPlayer("black", "Black", None),
+            LichessGameState(
+                (), board.fen(), "white", 0, 134_000, 0, 0,
+                "outoftime", "black", "0-1",
+            ),
+        ),
+        True,
+    )
+
+    snapshot = worker._active_polling_snapshot(stale_game, terminal)
+
+    assert snapshot.game.state == terminal.game.state
+    assert snapshot.clocks_available
+
+
 def test_polling_fetches_terminal_move_when_game_disappears() -> None:
     moves = (
         "e2e4",
@@ -1251,6 +1279,10 @@ def test_terminal_timeout_rolls_back_uncommitted_local_move() -> None:
         official_board.push_uci(uci)
     optimistic_board = official_board.copy()
     optimistic_board.push_uci("g1f3")
+    other_game = OngoingGame(
+        "olderGame", "olderGameabcd", "black", chess.STARTING_FEN,
+        "Other opponent", False, None,
+    )
 
     class TimedOutGameClient:
         def __init__(self) -> None:
@@ -1259,7 +1291,7 @@ def test_terminal_timeout_rolls_back_uncommitted_local_move() -> None:
         def get_ongoing_games(self) -> tuple[OngoingGame, ...]:
             self.ongoing_calls += 1
             if self.ongoing_calls > 1:
-                return ()
+                return (other_game,)
             return (
                 OngoingGame(
                     "timeout1",
@@ -1276,6 +1308,19 @@ def test_terminal_timeout_rolls_back_uncommitted_local_move() -> None:
             self,
             game_id: str,
         ) -> LichessPollingSnapshot:
+            if game_id == other_game.game_id:
+                return LichessPollingSnapshot(
+                    LichessGameFull(
+                        game_id, chess.STARTING_FEN,
+                        LichessPlayer("white", "Other opponent", None),
+                        LichessPlayer("black", "Local", None),
+                        LichessGameState(
+                            (), chess.STARTING_FEN, "white", 300_000, 300_000,
+                            0, 0, "started", None, "*",
+                        ),
+                    ),
+                    True,
+                )
             status = "started" if self.ongoing_calls == 1 else "outoftime"
             result = "*" if status == "started" else "0-1"
             winner = None if status == "started" else "black"
@@ -1326,6 +1371,12 @@ def test_terminal_timeout_rolls_back_uncommitted_local_move() -> None:
     assert final_snapshot.game.state.status == "outoftime"
     assert final_snapshot.game.state.winner == "black"
     assert final_snapshot.game.state.result == "0-1"
+    assert final_snapshot.game.state.white_time_ms == 0
+    assert final_snapshot.game.state.black_time_ms == 610_000
+    assert worker._poll_ongoing_game(None) is None
+    assert game_events[-1] is final_snapshot
+    worker.select_game(other_game.game_id)
+    assert worker._poll_ongoing_game(None) == other_game.game_id
 
 
 def test_polling_waits_for_selection_when_multiple_games_are_active() -> None:

@@ -452,7 +452,7 @@ def test_offline_motion_gates_short_reach_independently_of_capture(
     entry, handling = quiet.copy(), quiet.copy()
     entry[115:205, 230:340] = 20
     handling[115:310, 230:340] = 20
-    gate = whole_board_tools._OfflineObstruction()
+    gate = whole_board_tools._GameplayObstruction()
     model = MagicMock()
     model.classify.return_value = "obstructed"
     load_model = MagicMock(return_value=model)
@@ -490,7 +490,7 @@ def test_offline_motion_gates_short_reach_independently_of_capture(
         dataset, samples, grid, 0, "offline-game", 1, 1, 20,
     )
     assert advisory_error == (
-        None if candidate_available else "Offline obstruction advisory unavailable: No test candidate."
+        None if candidate_available else "Gameplay obstruction advisory unavailable: No test candidate."
     )
     load_model.assert_called_once_with()
     captures = dataset.captures("obstruction")
@@ -1840,28 +1840,3 @@ def test_gameplay_collection_reuses_every_tenth_accepted_frame(
     assert call.kwargs["training_mask"][:2] == [colour_threshold == 0.5, False]
     assert all(call.kwargs["training_mask"][2:])
     tools.board_dataset.save_prediction.assert_called_once()
-
-
-def test_normal_obstruction_observations_only_save_when_collection_is_enabled(monkeypatch) -> None:
-    image = object()
-    monkeypatch.setattr(whole_board_tools, "_training_image", MagicMock(return_value=image))
-    tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
-    tools.window = SimpleNamespace(
-        _latest_frame=object(),
-        _calibration_result=SimpleNamespace(mapping=SimpleNamespace(camera_grid=object())),
-        _board_quarter_turns=0,
-    )
-    tools.obstruction_dataset = SimpleNamespace(save_obstruction_capture=MagicMock())
-    tools.last_obstruction = None
-    tools.collect_gameplay_obstruction = False
-    tools.session_id = "game"
-    tools.board_id = 1
-    tools.piece_set_id = 2
-
-    tools.capture_obstruction(True)
-    tools.obstruction_dataset.save_obstruction_capture.assert_not_called()
-    tools.collect_gameplay_obstruction = True
-    tools.capture_obstruction(True)
-    tools.capture_obstruction(True)
-    assert tools.obstruction_dataset.save_obstruction_capture.call_count == 1
-    assert tools.obstruction_dataset.save_obstruction_capture.call_args.args == (image, "obstructed")
