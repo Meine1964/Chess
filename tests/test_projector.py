@@ -22,6 +22,8 @@ from src.chess_camera.projector import (
     board_focus_pattern,
     focus_pattern,
 )
+from src.chess_camera.projector_calibration import square_polygons
+from src.chess_camera.promotion_selection import PromotionEdge, promotion_choice_polygons
 
 
 @pytest.fixture(scope="module")
@@ -295,11 +297,40 @@ def test_guided_occupancy_instruction_is_visible_on_every_white_edge(
     )
 
 
-def test_promotion_icons_rotate_toward_physical_viewer_edge() -> None:
-    assert ProjectorWindow._promotion_rotation("top") == 180.0
-    assert ProjectorWindow._promotion_rotation("right") == -90.0
-    assert ProjectorWindow._promotion_rotation("bottom") == 0.0
-    assert ProjectorWindow._promotion_rotation("left") == 90.0
+@pytest.mark.parametrize(
+    ("edge", "destination", "destination_base", "choice_base"),
+    [
+        ("top", (0, 2), (2, 3), (2, 3)),
+        ("right", (2, 7), (3, 0), (1, 0)),
+        ("bottom", (7, 2), (0, 1), (0, 1)),
+        ("left", (2, 0), (1, 2), (3, 2)),
+    ],
+)
+def test_promotion_glyph_base_faces_board_center(
+    edge: PromotionEdge,
+    destination: tuple[int, int],
+    destination_base: tuple[int, int],
+    choice_base: tuple[int, int],
+) -> None:
+    columns, rows = np.meshgrid(
+        np.arange(9, dtype=np.float32), np.arange(9, dtype=np.float32),
+    )
+    grid = np.stack((30 + 20 * columns + 2 * rows, 30 + 18 * rows + columns), axis=2)
+    row, column = destination
+    destination_polygon = square_polygons(grid)[row * 8 + column]
+    choice_polygon = promotion_choice_polygons(grid, edge)[0]
+    for polygon, choice_region, corners in (
+        (destination_polygon, False, destination_base),
+        (choice_polygon, True, choice_base),
+    ):
+        transform = ProjectorWindow._promotion_glyph_transform(
+            polygon, edge, 100.0, choice_region=choice_region,
+        )
+        for point, corner in zip(
+            (QPointF(100, 100), QPointF(0, 100)), corners, strict=True,
+        ):
+            actual = transform.map(point)
+            assert (actual.x(), actual.y()) == pytest.approx(polygon[corner])
 
 
 def test_promotion_icons_use_bright_filled_silhouettes() -> None:
@@ -342,12 +373,14 @@ def test_turn_indicator_prewarps_board_plane_circle() -> None:
 
     polygon = ProjectorWindow._turn_indicator_polygon(
         grid,
-        "bottom-right",
+        "white",
+        board_quarter_turns=2,
+        offset_squares=0.5,
     )
 
     center = np.mean(polygon, axis=0)
-    assert center[0] == pytest.approx(295.0)
-    assert center[1] == pytest.approx(168.75)
+    assert center[0] == pytest.approx(310.0)
+    assert center[1] == pytest.approx(62.0)
     assert polygon[0, 0] - center[0] == pytest.approx(4.2, abs=0.0001)
     assert polygon[8, 1] - center[1] == pytest.approx(
         2.45,
@@ -355,7 +388,7 @@ def test_turn_indicator_prewarps_board_plane_circle() -> None:
     )
 
 
-def test_edge_activity_dot_is_projected_outside_h4_in_every_mode(
+def test_obstruction_hand_follows_the_clock_midpoint_in_gameplay(
     application: QApplication,
 ) -> None:
     window = ProjectorWindow()
@@ -367,24 +400,25 @@ def test_edge_activity_dot_is_projected_outside_h4_in_every_mode(
     grid = np.stack((x_grid, y_grid), axis=2).astype(np.float32)
     window.set_projector_grid(grid)
 
-    polygon = ProjectorWindow._edge_activity_indicator_polygon(grid)
-    np.testing.assert_allclose(
-        np.mean(polygon, axis=0),
-        (295.0, 98.75),
-        atol=0.0001,
-    )
-
     window.show_black()
     application.processEvents()
-    assert window.grab().toImage().pixelColor(295, 99).red() == 0
+    assert window.grab().toImage().pixelColor(25, 90).red() == 0
 
     window.set_edge_activity_indicator(True)
     application.processEvents()
-    assert window.grab().toImage().pixelColor(295, 99) == PROJECTED_FOREGROUND
+    image = window.grab().toImage()
+    assert image.pixelColor(25, 90) == PROJECTED_FOREGROUND
+    assert image.pixelColor(295, 99).red() == 0
 
     window.show_square(2, 3)
     application.processEvents()
-    assert window.grab().toImage().pixelColor(295, 99) == PROJECTED_FOREGROUND
+    assert window.grab().toImage().pixelColor(25, 90) == PROJECTED_FOREGROUND
+
+    window.set_clock_offset_percent(50)
+    application.processEvents()
+    shifted = window.grab().toImage()
+    assert shifted.pixelColor(10, 90) == PROJECTED_FOREGROUND
+    assert shifted.pixelColor(25, 90).red() == 0
 
 
 def test_edge_clock_polygons_follow_logical_a_file_orientation() -> None:
@@ -414,6 +448,10 @@ def test_edge_clock_polygons_follow_logical_a_file_orientation() -> None:
         black,
         ((280, 170), (280, 130), (305, 130), (305, 170)),
     )
+    offset_black = ProjectorWindow._edge_clock_polygon(
+        grid, 0, 2, board_quarter_turns=2, offset_squares=0.5,
+    )
+    np.testing.assert_allclose(offset_black, black + (12.5, 0))
 
 
 @pytest.mark.parametrize("board_quarter_turns", range(4))
@@ -638,6 +676,18 @@ def test_projector_renders_seven_segment_clocks_outside_board(
     assert white_clock_pixels > 30
     assert image.pixelColor(100, 90).red() == 51
 
+    window.set_clock_offset_percent(100)
+    application.processEvents()
+    offset_image = window.grab().toImage()
+    for top in (10, 130):
+        assert offset_image.copy(30, top, 25, 40) == image.copy(55, top, 25, 40)
+        assert all(
+            offset_image.pixelColor(x, y).red() == 0
+            for x in range(55, 80)
+            for y in range(top, top + 40)
+        )
+    assert offset_image.pixelColor(100, 90).red() == 51
+
 
 def test_calibration_suppresses_clocks_and_activity_indicator(
     application: QApplication,
@@ -664,17 +714,8 @@ def test_calibration_suppresses_clocks_and_activity_indicator(
         application.processEvents()
         suppressed = window.grab().toImage()
 
-    indicator_center = np.rint(
-        np.mean(
-            ProjectorWindow._edge_activity_indicator_polygon(grid),
-            axis=0,
-        )
-    ).astype(int)
     assert draw_edge_clock.call_count == 0
-    assert suppressed.pixelColor(
-        int(indicator_center[0]),
-        int(indicator_center[1]),
-    ).red() == 0
+    assert suppressed.pixelColor(68, 90).red() == 0
 
     with patch.object(
         ProjectorWindow,
@@ -697,7 +738,7 @@ def test_projector_places_timeout_result_between_clocks(
     x_grid, y_grid = np.meshgrid(x_values, y_values)
     grid = np.stack((x_grid, y_grid), axis=2).astype(np.float32)
     window.set_projector_grid(grid)
-    window.set_turn_indicator("bottom-left")
+    window.set_turn_indicator("white", board_quarter_turns=1)
     window.set_edge_clocks(
         "00:00",
         "09:58",
@@ -736,6 +777,9 @@ def test_projector_places_timeout_result_between_clocks(
         for y in range(10, 41)
     )
     assert expiration_flag_pixels > 10
+    window.set_edge_activity_indicator(True)
+    application.processEvents()
+    assert window.grab().toImage() == image
 
 
 def test_guided_collection_suppresses_and_restores_gameplay_overlays(
@@ -753,7 +797,7 @@ def test_guided_collection_suppresses_and_restores_gameplay_overlays(
         )
         candidate.show_black()
         candidate.show()
-    window.set_turn_indicator("bottom-left")
+    window.set_turn_indicator("white", board_quarter_turns=1)
     window.set_edge_clocks(
         "05:14",
         "02:37",
@@ -787,7 +831,7 @@ def test_projector_places_terminal_result_without_clocks(
     x_grid, y_grid = np.meshgrid(x_values, y_values)
     grid = np.stack((x_grid, y_grid), axis=2).astype(np.float32)
     window.set_projector_grid(grid)
-    window.set_turn_indicator("bottom-left")
+    window.set_turn_indicator("white", board_quarter_turns=1)
     window.set_edge_clocks(
         None,
         None,
@@ -831,7 +875,7 @@ def test_projector_places_agreed_draw_result_between_clocks(
     x_grid, y_grid = np.meshgrid(x_values, y_values)
     grid = np.stack((x_grid, y_grid), axis=2).astype(np.float32)
     window.set_projector_grid(grid)
-    window.set_turn_indicator("bottom-left")
+    window.set_turn_indicator("white", board_quarter_turns=1)
     window.set_edge_clocks(
         "05:14",
         "02:37",
@@ -907,7 +951,7 @@ def test_promotion_projection_keeps_edge_clocks_visible(
     with patch.object(
         ProjectorWindow, "_draw_edge_clock"
     ) as draw_edge_clock:
-        window.show_promotion_choices("top", "bottom")
+        window.show_promotion_choices("top")
         application.processEvents()
 
     assert draw_edge_clock.call_count == 2
@@ -947,11 +991,17 @@ def test_projector_renders_patterns_and_calibrated_squares(
     x_grid, y_grid = np.meshgrid(x_values, y_values)
     grid = np.stack((x_grid, y_grid), axis=2).astype(np.float32)
     window.set_projector_grid(grid)
-    window.set_turn_indicator("bottom-right")
+    window.set_turn_indicator("white", board_quarter_turns=2)
     window.show_black()
     application.processEvents()
     turn_image = window.grab().toImage()
-    assert turn_image.pixelColor(295, 169).red() > 150
+    assert turn_image.pixelColor(295, 62).red() > 150
+    assert turn_image.pixelColor(295, 169).red() == 0
+    window.set_turn_indicator("black", board_quarter_turns=2)
+    application.processEvents()
+    black_turn = window.grab().toImage()
+    assert black_turn.pixelColor(295, 118).red() > 150
+    assert black_turn.pixelColor(295, 62).red() == 0
 
     window.show_all_squares()
     application.processEvents()
@@ -997,12 +1047,12 @@ def test_projector_renders_patterns_and_calibrated_squares(
     assert move_image.pixelColor(115, 64) == PROJECTED_LEGAL_MOVE
     assert move_image.pixelColor(205, 99) == PROJECTED_LEGAL_MOVE
     assert move_image.pixelColor(145, 64).red() == 51
-    assert move_image.pixelColor(295, 169).red() > 150
+    assert move_image.pixelColor(295, 118).red() > 150
 
     window.show_black()
     application.processEvents()
     restored_turn_image = window.grab().toImage()
-    assert restored_turn_image.pixelColor(295, 169).red() > 150
+    assert restored_turn_image.pixelColor(295, 118).red() > 150
 
     window.show_move_squares(
         (
@@ -1025,7 +1075,7 @@ def test_projector_renders_patterns_and_calibrated_squares(
     illegal_image = window.grab().toImage()
     assert illegal_image.pixelColor(145, 64) == PROJECTED_ILLEGAL_MOVE
     assert illegal_image.pixelColor(175, 64).red() == 51
-    assert illegal_image.pixelColor(295, 169).red() > 150
+    assert illegal_image.pixelColor(295, 118).red() > 150
 
     window.show_correction((2, 3), (4, 5))
     application.processEvents()
@@ -1033,7 +1083,7 @@ def test_projector_renders_patterns_and_calibrated_squares(
     assert correction_image.pixelColor(145, 64) == PROJECTED_ILLEGAL_MOVE
     assert correction_image.pixelColor(205, 99) == PROJECTED_ILLEGAL_MOVE
     assert correction_image.pixelColor(175, 64).red() == 51
-    assert correction_image.pixelColor(295, 169).red() > 150
+    assert correction_image.pixelColor(295, 118).red() > 150
 
     window.show_reconciliation(((2, 3), (4, 5)))
     application.processEvents()
@@ -1041,26 +1091,29 @@ def test_projector_renders_patterns_and_calibrated_squares(
     assert reconciliation_image.pixelColor(145, 64) == PROJECTED_ILLEGAL_MOVE
     assert reconciliation_image.pixelColor(205, 99) == PROJECTED_ILLEGAL_MOVE
     assert reconciliation_image.pixelColor(175, 64).red() == 51
-    assert reconciliation_image.pixelColor(295, 169).red() > 150
+    assert reconciliation_image.pixelColor(295, 118).red() > 150
 
-    window.show_promotion_choices("top", "bottom")
+    window.show_promotion_choices("top")
     application.processEvents()
     assert window.output_mode == "promotion_choices"
     promotion_choices_image = window.grab().toImage()
-    assert promotion_choices_image.pixelColor(295, 169).red() > 150
+    assert promotion_choices_image.pixelColor(295, 118).red() > 150
 
     with patch.object(
         ProjectorWindow,
         "_draw_promotion_glyph",
     ) as draw_promotion_glyph:
-        window.show_promotion_confirmation("top", "bottom", "n", (0, 0))
+        window.show_promotion_confirmation("top", "n", (0, 0))
         application.processEvents()
         promotion_image = window.grab().toImage()
     assert window.output_mode == "promotion_confirmation"
-    assert promotion_image.pixelColor(295, 169).red() > 150
+    assert promotion_image.pixelColor(295, 118).red() > 150
     assert promotion_image.pixelColor(115, 11) == PROJECTED_FOREGROUND
     rendered_pieces = [
         call.args[2] for call in draw_promotion_glyph.call_args_list
     ]
     assert rendered_pieces[-4:] == ["b", "r", "q", "n"]
+    assert [call.kwargs for call in draw_promotion_glyph.call_args_list[-4:]] == [
+        {"choice_region": True}, {"choice_region": True}, {"choice_region": True}, {},
+    ]
     window.close()

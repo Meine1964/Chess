@@ -649,7 +649,10 @@ def test_detects_board_orientation_from_square_color_parity() -> None:
     assert detect_board_orientation(rotated, detection.grid_points) == 1
 
 
-def test_new_calibration_requires_orientation_redetection() -> None:
+@pytest.mark.parametrize("has_validation", [False, True])
+def test_new_calibration_requires_orientation_redetection(
+    has_validation: bool,
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock, call
 
@@ -663,7 +666,8 @@ def test_new_calibration_requires_orientation_redetection() -> None:
     )
     screen = SimpleNamespace(geometry=lambda: geometry)
     result = SimpleNamespace(
-        mapping=SimpleNamespace(projector_grid=np.zeros((9, 9, 2)))
+        mapping=SimpleNamespace(projector_grid=np.zeros((9, 9, 2))),
+        validation=object() if has_validation else None,
     )
     window = SimpleNamespace(
         _piece_synchronizer=SimpleNamespace(initialized=True),
@@ -704,6 +708,7 @@ def test_new_calibration_requires_orientation_redetection() -> None:
     window._reconcile_button.setEnabled.assert_has_calls(
         [call(False), call(False)]
     )
+    no_validation = "The active mapping has no independent projector validation."
     window._set_calibration_indicator.assert_has_calls(
         [
             call(
@@ -715,8 +720,9 @@ def test_new_calibration_requires_orientation_redetection() -> None:
             call(
                 window._projector_calibration_indicator,
                 "Projector calibration",
-                "unverified",
-                "The active mapping has no independent projector validation.",
+                "ok" if has_validation else "unverified",
+                "The active mapping passed independent projector validation."
+                if has_validation else no_validation,
             ),
             call(
                 window._camera_calibration_indicator,
@@ -729,7 +735,9 @@ def test_new_calibration_requires_orientation_redetection() -> None:
                 window._projector_calibration_indicator,
                 "Projector calibration",
                 "unverified",
-                "The active mapping has no independent projector validation.",
+                "Saved projector validation is not a live check. "
+                "Use Calibration > Validate calibration."
+                if has_validation else no_validation,
             ),
         ]
     )
@@ -769,7 +777,11 @@ def test_parity_detection_does_not_persist_incomplete_orientation() -> None:
     from unittest.mock import MagicMock, patch
 
     from src.chess_camera.camera_app import CameraWindow
+    from src.chess_camera.legal_game import LegalGame
 
+    game = LegalGame()
+    game.apply_move((6, 2), (4, 2))
+    projector = MagicMock()
     window = SimpleNamespace(
         _board_orientation_needs_detection=True,
         _latest_frame=np.zeros((20, 20, 3), dtype=np.uint8),
@@ -778,18 +790,27 @@ def test_parity_detection_does_not_persist_incomplete_orientation() -> None:
                 camera_grid=np.zeros((9, 9, 2), dtype=np.float32)
             )
         ),
-        _board_quarter_turns=2,
+        _board_quarter_turns=0,
+        _game_mode="offline-game",
+        _legal_game=game,
+        _latest_lichess_state=None,
+        _project_turn_indicator=True,
+        _projector_window=projector,
         _settings=MagicMock(),
+    )
+    window._update_projected_turn_indicator = (
+        lambda: CameraWindow._update_projected_turn_indicator(window)
     )
 
     with patch(
         "src.chess_camera.camera_app.detect_board_orientation",
-        return_value=1,
+        return_value=3,
     ):
         CameraWindow._detect_current_board_orientation(window)
 
-    assert window._board_quarter_turns == 1
+    assert window._board_quarter_turns == 3
     assert window._board_orientation_needs_detection is False
+    projector.set_turn_indicator.assert_called_once_with("black", board_quarter_turns=3)
     window._settings.setValue.assert_not_called()
     window._settings.sync.assert_not_called()
 
@@ -1006,6 +1027,7 @@ def test_failed_experimental_calibration_retains_previous_mapping(
         _projector_window=MagicMock(),
         _calibration_result=SimpleNamespace(validation=None),
         _camera_geometry_ready=True,
+        _projector_alignment_verified=False,
         _alignment_monitor=MagicMock(),
         _calibrator=SimpleNamespace(
             quick_verification=False,
@@ -2542,6 +2564,70 @@ def test_projector_screen_refresh_uses_current_enumeration() -> None:
     )
     selector.setCurrentIndex.assert_called_once_with(1)
     restore.assert_called_once_with(window)
+
+
+@pytest.mark.parametrize("close_before_return", [False, True])
+def test_projector_absent_at_startup_waits_for_saved_display(
+    close_before_return: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from src.chess_camera.camera_app import CameraWindow
+
+    geometry = SimpleNamespace(
+        width=lambda: 1280, height=lambda: 720, x=lambda: 0, y=lambda: 0,
+    )
+    primary, projector = (
+        SimpleNamespace(
+            name=lambda name=name: name,
+            geometry=lambda: geometry,
+            manufacturer=lambda: "",
+            model=lambda: "",
+        )
+        for name in ("Primary", "Saved projector")
+    )
+    selector = MagicMock()
+    selector.currentIndex.return_value = -1
+    settings = MagicMock()
+    settings.value.return_value = "Saved projector"
+    output = MagicMock()
+    output.isVisible.return_value = False
+    window = SimpleNamespace(
+        _screens=[primary],
+        _settings=settings,
+        _projector_selector=selector,
+        _projector_lost=False,
+        _projector_status=MagicMock(),
+        _projector_window=output,
+        _black_projector=MagicMock(),
+        _open_projector=MagicMock(return_value=True),
+        _calibration_result=None,
+        _calibrator=SimpleNamespace(active=False),
+        _focus_dialog=None,
+        _invalidate_calibration=MagicMock(),
+        _suspend_selected_square=MagicMock(),
+        _alignment_monitor=MagicMock(),
+    )
+
+    CameraWindow._open_startup_projector(window)
+    window._black_projector.assert_not_called()
+    assert window._projector_lost
+    if close_before_return:
+        CameraWindow._close_projector(window)
+
+    with patch.object(CameraWindow, "_restore_saved_calibration") as restore:
+        CameraWindow._refresh_projector_screens(window, [primary])
+        selector.setCurrentIndex.assert_called_with(-1)
+        window._open_projector.assert_not_called()
+        restore.assert_not_called()
+        CameraWindow._refresh_projector_screens(window, [primary, projector])
+
+    selector.setCurrentIndex.assert_called_with(1)
+    restore.assert_called_once_with(window)
+    assert window._open_projector.call_count == (0 if close_before_return else 1)
+    assert not window._projector_lost
+    settings.setValue.assert_not_called()
 
 
 def test_projector_display_loss_closes_window_and_return_reopens_it() -> None:
@@ -4123,7 +4209,57 @@ def test_calibration_store_backs_up_mapping_before_replacement(
     assert source.exists()
 
 
-def test_failed_alignment_recovery_is_reported_without_dialog() -> None:
+@pytest.mark.parametrize("mapping_changed", [False, True])
+def test_startup_alignment_saves_only_a_verified_correction(
+    mapping_changed: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.camera_app import CameraWindow
+
+    coordinates = np.linspace(30, 70, 9, dtype=np.float32)
+    grid = np.stack(np.meshgrid(coordinates, coordinates), axis=2)
+    result = SimpleNamespace(mapping=SimpleNamespace(camera_grid=grid))
+    screen = MagicMock()
+    window = SimpleNamespace(
+        _projector_window=MagicMock(),
+        _activate_calibration_result=MagicMock(),
+        _projector_selector=SimpleNamespace(currentIndex=lambda: 0),
+        _projector_status=MagicMock(),
+        _record_runtime_diagnostic=MagicMock(),
+        _calibration_store=MagicMock(),
+        _screens=[screen],
+        _devices=[MagicMock()],
+        _active_device_index=0,
+        _device_key=MagicMock(),
+        _latest_frame=np.zeros((100, 100, 3), dtype=np.uint8),
+        _camera_framing_indicator=MagicMock(),
+        _set_calibration_indicator=MagicMock(),
+    )
+    details = {
+        "reason": "startup-projector-check",
+        "mapping_changed": mapping_changed,
+    }
+
+    CameraWindow._alignment_recovery_completed(window, result, "Verified.", details, {})
+
+    window._activate_calibration_result.assert_called_once_with(
+        result, projector_alignment_verified=True,
+    )
+    if mapping_changed:
+        window._calibration_store.backup.assert_called_once_with("before-recovery")
+        assert window._calibration_store.save.call_args.args == (result,)
+    else:
+        window._calibration_store.backup.assert_not_called()
+        window._calibration_store.save.assert_not_called()
+        window._projector_status.setText.assert_called_once_with("Verified.")
+
+
+@pytest.mark.parametrize("projector_only", [False, True])
+def test_failed_alignment_recovery_is_reported_without_dialog(
+    projector_only: bool,
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock, patch
 
@@ -4134,27 +4270,39 @@ def test_failed_alignment_recovery_is_reported_without_dialog() -> None:
         _invalidate_calibration=MagicMock(),
         _set_calibration_indicator=MagicMock(),
         _camera_calibration_indicator=object(),
+        _projector_calibration_indicator=object(),
         _projector_status=MagicMock(),
         _record_runtime_diagnostic=MagicMock(),
     )
     window._projector_status.text.return_value = "status"
     images = {"recovery-black": np.zeros((4, 4), dtype=np.uint8)}
+    details = {
+        "attempts": 5,
+        "reason": "startup-projector-check" if projector_only else "camera-grid-displaced",
+    }
 
     with patch("src.chess_camera.camera_app.QMessageBox") as message_box:
         CameraWindow._alignment_recovery_failed(
             window,
             "No match.",
-            {"attempts": 5},
+            details,
             images,
         )
 
     assert not message_box.mock_calls
     window._projector_window.show_black.assert_called_once_with()
     window._invalidate_calibration.assert_called_once_with()
+    window._set_calibration_indicator.assert_called_once_with(
+        window._projector_calibration_indicator
+        if projector_only else window._camera_calibration_indicator,
+        "Projector calibration" if projector_only else "Camera calibration",
+        "error",
+        "No match.",
+    )
     window._record_runtime_diagnostic.assert_called_once_with(
         "alignment-recovery-failed",
         "status",
-        details={"attempts": 5},
+        details=details,
         include_images=True,
         additional_images=images,
     )

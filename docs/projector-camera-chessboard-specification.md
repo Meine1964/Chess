@@ -418,19 +418,25 @@ all-64 stepping remain planned test modes.
 
 #### Board-edge activity indicator
 
-- After camera and projector calibration, render a small white circular
-  indicator beside h4 with its center half a square outside the h-file.
+- After camera and projector calibration, render a small white hand silhouette
+  at the midpoint between the projected clocks, outside the logical a-file.
+  Follow the clock layout's board rotation and extra clock offset, even when
+  the clocks are hidden. A displayed game result takes priority over the hand
+  during gameplay.
 - Make the indicator available as an overlay in every projector display mode,
   including an otherwise black frame.
 - The indicator means "a hand is over the board; moves are not registered".
   It shows the sensor that actually gates move registration in the current
   phase:
   - While the reference move tracker observes the black board, illuminate
-    the indicator while the board-edge hand gate described below blocks
-    registration, or while the tracker reports `activity` (frame-to-frame
-    motion) or `waiting-for-clear` (a hand or object obscures the board or the
-    moved piece). Clear it on any other tracker result, including settling,
-    candidate confirmation, accepted moves, and an unavailable tracker.
+    the indicator for an `obstructed` AI decision, a detected crossing in
+    the Offline obstruction trial, or a tracker result of `activity`
+    (frame-to-frame motion) or `waiting-for-clear` (a hand or object obscures
+    the board or the moved piece). Clear it on other tracker results. An
+    unavailable or uncertain AI decision, initial arming, and quiet settling
+    after a trial crossing may block registration, but shall not light the
+    indicator by themselves. Keep the corresponding pause status visible in
+    the control window.
   - While Lichess move guidance or an illegal-move correction is projected,
     the tracker cannot observe the board, so illuminate the indicator from the
     board-edge crossing detector described below.

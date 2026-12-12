@@ -263,6 +263,8 @@ class ManipulationSettlingDetector:
         self,
         frame: ImageArray,
         polygons: PromotionPolygons,
+        *,
+        allow_quiet_probe: bool = False,
     ) -> bool:
         if frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError("Promotion activity requires BGR frames.")
@@ -301,7 +303,7 @@ class ManipulationSettlingDetector:
             self._quiet_count = 0
             return False
         self._activity_count = 0
-        if not self._activity_seen:
+        if not self._activity_seen and not allow_quiet_probe:
             return False
         self._quiet_count += 1
         return self._quiet_count >= self._quiet_observations

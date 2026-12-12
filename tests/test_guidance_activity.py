@@ -11,6 +11,7 @@ from src.chess_camera.guidance_activity import (
     BoardEdgeActivityDetector,
 )
 from src.chess_camera.legal_game import LegalGame
+from src.chess_camera.promotion_selection import promotion_choice_polygons
 from src.chess_camera.reference_move_tracker import ReferenceTrackerUpdate
 
 
@@ -96,6 +97,33 @@ def test_board_edge_indicator_requires_activity_across_boundary() -> None:
 
     assert not detector.observe(completed_edge_change, _camera_grid())
     assert detector.largest_component_pixels == 0
+
+
+def test_promotion_choice_releases_stationary_boundary_change_but_not_reach() -> None:
+    frame = _frame()
+    grid = _camera_grid()
+    regions = promotion_choice_polygons(grid, "top")
+    detector = BoardEdgeActivityDetector(
+        arming_observations=1, confirmation_observations=1,
+        quiet_observations=2, minimum_square_fraction=0.01,
+    )
+    assert not detector.observe(frame, grid, promotion_regions=regions)
+    reach = frame.copy()
+    cv2.rectangle(reach, (415, 55), (510, 270), (20, 20, 20), -1)
+    assert detector.observe(reach, grid, promotion_regions=regions)
+    assert detector.observe(reach, grid, promotion_regions=regions)
+    piece = frame.copy()
+    cv2.rectangle(piece, (427, 100), (462, 200), (20, 20, 20), -1)
+    assert detector.observe(piece, grid, promotion_regions=regions)
+    assert detector.crossing_detected
+    assert detector.observe(piece, grid, promotion_regions=regions)
+    assert not detector.crossing_detected
+    assert not detector.observe(piece, grid, promotion_regions=regions)
+
+    detector.reset()
+    assert not detector.observe(frame, grid)
+    assert detector.observe(piece, grid)
+    assert detector.observe(piece, grid)
 
 
 def test_board_edge_indicator_is_independent_of_board_position_in_frame() -> None:
@@ -729,6 +757,7 @@ def _obstruction_indicator_window(**overrides: object) -> SimpleNamespace:
         "_illegal_correction_projection_active": False,
         "_board_edge_indicator_active": False,
         "_obstruction_blocking": False,
+        "_obstruction_detected": False,
         "_obstruction_indicator_active": False,
         "_projector_window": SimpleNamespace(
             set_edge_activity_indicator=MagicMock()
@@ -788,7 +817,9 @@ def test_obstruction_indicator_uses_edge_detector_during_projection() -> None:
 
 
 def test_obstruction_indicator_shows_obstruction_on_black_board() -> None:
-    window = _obstruction_indicator_window(_obstruction_blocking=True)
+    window = _obstruction_indicator_window(
+        _obstruction_blocking=True, _obstruction_detected=True,
+    )
 
     CameraWindow._update_obstruction_indicator(
         window, None, tracker_ran=False

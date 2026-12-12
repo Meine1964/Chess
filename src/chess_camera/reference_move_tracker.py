@@ -20,6 +20,7 @@ from .legal_signature_matcher import (
     match_pending_capture,
     match_pending_en_passant,
     prefilter_complete_signatures,
+    unavailable_castling_footprints,
 )
 from .board_recognition import (
     BoardPredictor,
@@ -403,7 +404,48 @@ class ReferenceMoveTracker:
             *physical_signatures,
             *compound_signatures,
         )
-        if complete_candidate_signatures:
+        illegal_castling_squares: tuple[Square, ...] = ()
+        single_legal_move = required_signature is None and not compound_signatures
+        if physical_signatures and single_legal_move:
+            footprints = unavailable_castling_footprints(
+                scores,
+                position,
+                physical_signatures,
+                minimum_square_change=self._minimum_square_change,
+            )
+            occupied = settled_occupied_squares
+            possible_castles = tuple(
+                (king_source, king_destination, rook_source, rook_destination)
+                for king_source, king_destination, rook_source, rook_destination in footprints
+                if occupied is None or (
+                    king_destination in occupied or rook_source not in occupied
+                )
+            )
+            if possible_castles:
+                king_source, king_destination, rook_source, rook_destination = (
+                    possible_castles[0]
+                )
+                if (
+                    len(possible_castles) != 1
+                    or occupied is None
+                    or king_source in occupied
+                    or rook_source in occupied
+                    or king_destination not in occupied
+                    or rook_destination not in occupied
+                ):
+                    self._candidate_move = None
+                    self._candidate_count = 0
+                    return ReferenceTrackerUpdate(
+                        "ambiguous",
+                        None,
+                        "Possible illegal castling; the four changed squares "
+                        "could not be verified.",
+                        scores,
+                    )
+                move = (king_source, king_destination)
+                illegal_relocation = True
+                illegal_castling_squares = possible_castles[0]
+        if complete_candidate_signatures and move is None:
             geometric_signatures = prefilter_complete_signatures(
                 scores,
                 complete_candidate_signatures,
@@ -644,14 +686,16 @@ class ReferenceMoveTracker:
                 and pending_capture_destination is None
                 and piece_colors is not None
             ):
-                relocation = match_illegal_castling_relocation(
-                    scores,
-                    position,
-                    physical_signatures,
-                    piece_colors,
-                    occupied_squares=settled_occupied_squares,
-                    minimum_square_change=self._minimum_square_change,
-                )
+                relocation = None
+                if not single_legal_move:
+                    relocation = match_illegal_castling_relocation(
+                        scores,
+                        position,
+                        physical_signatures,
+                        piece_colors,
+                        occupied_squares=settled_occupied_squares,
+                        minimum_square_change=self._minimum_square_change,
+                    )
                 if relocation is not None:
                     move = relocation
                     illegal_relocation = True
@@ -817,7 +861,7 @@ class ReferenceMoveTracker:
         if _has_large_obstruction(
             self._reference,
             normalized,
-            ignored_squares=(
+            ignored_squares=illegal_castling_squares or (
                 move
                 if matched_signature is None
                 else tuple(

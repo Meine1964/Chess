@@ -49,12 +49,6 @@ DisplayMode = Literal[
     "occupation_test",
     "obstruction_test",
 ]
-TurnIndicatorCorner = Literal[
-    "top-left",
-    "top-right",
-    "bottom-right",
-    "bottom-left",
-]
 ProjectedResult = Literal["1-0", "0-1", "1/2-1/2"]
 PROJECTED_ON_LIGHT_SQUARE = QColor("#007fff")
 PROJECTED_ON_DARK_SQUARE = QColor("#00ffff")
@@ -76,6 +70,7 @@ _TURN_INDICATOR_DISPLAY_MODES: frozenset[DisplayMode] = frozenset(
 )
 _MAX_EDGE_STROKE_COMPENSATION = 1.5
 DEFAULT_BOARD_ILLUMINATION_PERCENT = 20
+MAX_CLOCK_OFFSET_PERCENT = 400
 PROMOTION_GLYPHS: dict[PromotionPiece, str] = {
     "n": "♞",
     "b": "♝",
@@ -160,6 +155,7 @@ class ProjectorWindow(QWidget):
         self._board_illumination_percent = (
             DEFAULT_BOARD_ILLUMINATION_PERCENT
         )
+        self._clock_offset_percent = 0
         self._pattern: QImage | None = None
         self._projector_grid: NDArray[np.float32] | None = None
         self._selected_square: tuple[int, int] | None = None
@@ -172,10 +168,9 @@ class ProjectorWindow(QWidget):
         self._reconciliation_squares: tuple[tuple[int, int], ...] = ()
         self._move_squares: tuple[tuple[int, int, bool], ...] = ()
         self._test_occupation_squares: tuple[tuple[int, int, bool], ...] = ()
-        self._test_obstruction_dot = False
+        self._test_obstruction_active = False
         self._test_obstruction_turns = 0
         self._promotion_edge: PromotionEdge | None = None
-        self._promotion_viewer_edge: PromotionEdge | None = None
         self._promotion_piece: PromotionPiece | None = None
         self._promotion_destination: tuple[int, int] | None = None
         self._collection_instruction: str | None = None
@@ -184,7 +179,8 @@ class ProjectorWindow(QWidget):
         self._collection_place = True
         self._guided_collection_active = False
         self._training_position: tuple[tuple[int, int, str], ...] = ()
-        self._turn_indicator_corner: TurnIndicatorCorner | None = None
+        self._turn_indicator_player: Literal["white", "black"] | None = None
+        self._turn_indicator_quarter_turns = 0
         self._white_clock_text: str | None = None
         self._black_clock_text: str | None = None
         self._result_text: ProjectedResult | None = None
@@ -281,10 +277,24 @@ class ProjectorWindow(QWidget):
 
     def set_turn_indicator(
         self,
-        corner: TurnIndicatorCorner | None,
+        player: Literal["white", "black"] | None,
+        *,
+        board_quarter_turns: int = 0,
     ) -> None:
-        self._turn_indicator_corner = corner
+        self._turn_indicator_player = player
+        self._turn_indicator_quarter_turns = board_quarter_turns
         self.update()
+
+    @property
+    def clock_offset_percent(self) -> int:
+        return self._clock_offset_percent
+
+    def set_clock_offset_percent(self, percent: int) -> None:
+        if not 0 <= percent <= MAX_CLOCK_OFFSET_PERCENT:
+            raise ValueError("Clock offset must be between 0% and 400% of a square.")
+        if self._clock_offset_percent != percent:
+            self._clock_offset_percent = percent
+            self.update()
 
     def set_edge_clocks(
         self,
@@ -373,7 +383,7 @@ class ProjectorWindow(QWidget):
     def show_test_obstruction(self, obstructed: bool, board_quarter_turns: int) -> None:
         if self._projector_grid is None:
             raise RuntimeError("No calibrated projector grid is available.")
-        self._test_obstruction_dot = obstructed
+        self._test_obstruction_active = obstructed
         self._test_obstruction_turns = board_quarter_turns
         self._show_mode("obstruction_test")
 
@@ -474,7 +484,6 @@ class ProjectorWindow(QWidget):
     def show_promotion_choices(
         self,
         edge: PromotionEdge,
-        viewer_edge: PromotionEdge,
     ) -> None:
         polygons = self._promotion_polygons(edge)
         validate_promotion_polygons(
@@ -483,7 +492,6 @@ class ProjectorWindow(QWidget):
             max(1, self.height()),
         )
         self._promotion_edge = edge
-        self._promotion_viewer_edge = viewer_edge
         self._promotion_piece = None
         self._promotion_destination = None
         self._show_mode("promotion_choices")
@@ -491,7 +499,6 @@ class ProjectorWindow(QWidget):
     def show_promotion_confirmation(
         self,
         edge: PromotionEdge,
-        viewer_edge: PromotionEdge,
         piece: PromotionPiece,
         destination: tuple[int, int],
     ) -> None:
@@ -505,7 +512,6 @@ class ProjectorWindow(QWidget):
         if not 0 <= row < 8 or not 0 <= column < 8:
             raise ValueError("Promotion destination must be on the board.")
         self._promotion_edge = edge
-        self._promotion_viewer_edge = viewer_edge
         self._promotion_piece = piece
         self._promotion_destination = destination
         self._show_mode("promotion_confirmation")
@@ -667,7 +673,6 @@ class ProjectorWindow(QWidget):
             in ("promotion_choices", "promotion_confirmation")
             and self._projector_grid is not None
             and self._promotion_edge is not None
-            and self._promotion_viewer_edge is not None
         ):
             choice_polygons = promotion_choice_polygons(
                 self._projector_grid,
@@ -685,7 +690,7 @@ class ProjectorWindow(QWidget):
                         polygon,
                         piece,
                         self._promotion_edge,
-                        self._promotion_viewer_edge,
+                        choice_region=True,
                     )
             elif (
                 self._promotion_piece is not None
@@ -711,7 +716,7 @@ class ProjectorWindow(QWidget):
                             polygon,
                             piece,
                             self._promotion_edge,
-                            self._promotion_viewer_edge,
+                            choice_region=True,
                         )
                 row, column = self._promotion_destination
                 destination = square_polygons(self._projector_grid)[
@@ -722,7 +727,6 @@ class ProjectorWindow(QWidget):
                     destination,
                     self._promotion_piece,
                     self._promotion_edge,
-                    self._promotion_viewer_edge,
                 )
         elif (
             self._display_mode == "occupancy_collection_instruction"
@@ -774,17 +778,20 @@ class ProjectorWindow(QWidget):
                 or self._result_text is not None
             )
         ):
+            offset_squares = self._clock_offset_percent / 100
             white_clock_polygon = self._edge_clock_polygon(
                 self._projector_grid,
                 6,
                 8,
                 board_quarter_turns=self._clock_board_quarter_turns,
+                offset_squares=offset_squares,
             )
             black_clock_polygon = self._edge_clock_polygon(
                 self._projector_grid,
                 0,
                 2,
                 board_quarter_turns=self._clock_board_quarter_turns,
+                offset_squares=offset_squares,
             )
             result_polygon = self._edge_result_polygon(
                 self._projector_grid,
@@ -835,6 +842,7 @@ class ProjectorWindow(QWidget):
                             board_quarter_turns=(
                                 self._clock_board_quarter_turns
                             ),
+                            offset_squares=offset_squares,
                         ),
                     )
         if (
@@ -842,47 +850,49 @@ class ProjectorWindow(QWidget):
             and not self._guided_collection_active
             and self._display_mode in _TURN_INDICATOR_DISPLAY_MODES
             and self._projector_grid is not None
-            and self._turn_indicator_corner is not None
+            and self._turn_indicator_player is not None
             and self._result_text is None
         ):
             polygon = self._turn_indicator_polygon(
                 self._projector_grid,
-                self._turn_indicator_corner,
+                self._turn_indicator_player,
+                board_quarter_turns=self._turn_indicator_quarter_turns,
+                offset_squares=self._clock_offset_percent / 100,
             )
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(PROJECTED_FOREGROUND)
             painter.drawPolygon(self._polygon(polygon))
+        testing_obstruction = self._display_mode == "obstruction_test"
+        show_obstruction = (
+            self._test_obstruction_active
+            if testing_obstruction
+            else self._edge_activity_indicator_active
+            and not (
+                self._result_text is not None
+                and self._display_mode in _TURN_INDICATOR_DISPLAY_MODES
+            )
+        )
         if (
             not self._calibration_overlays_suppressed
             and not self._guided_collection_active
-            and self._display_mode != "obstruction_test"
-            and self._edge_activity_indicator_active
+            and show_obstruction
             and self._projector_grid is not None
         ):
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(PROJECTED_FOREGROUND)
-            painter.drawPolygon(
-                self._polygon(
-                    self._edge_activity_indicator_polygon(
-                        self._projector_grid
-                    )
-                )
+            self._draw_obstruction_hand(
+                painter,
+                self._edge_clock_polygon(
+                    self._projector_grid,
+                    3,
+                    5,
+                    board_quarter_turns=(
+                        self._test_obstruction_turns
+                        if testing_obstruction
+                        else self._clock_board_quarter_turns
+                    ),
+                    offset_squares=self._clock_offset_percent / 100,
+                ),
             )
-        if (
-            not self._calibration_overlays_suppressed
-            and self._display_mode == "obstruction_test"
-            and self._test_obstruction_dot
-            and self._projector_grid is not None
-        ):
-            x, y = 8.5, 4.0
-            for _ in range(self._test_obstruction_turns % 4):
-                x, y = 8.0 - y, x
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(PROJECTED_FOREGROUND)
-            painter.drawPolygon(self._polygon(board_circle_polygon(self._projector_grid, x, y, 0.14)))
         if (
             self._display_mode == "training_position"
             and self._projector_grid is not None
@@ -922,31 +932,20 @@ class ProjectorWindow(QWidget):
     @staticmethod
     def _turn_indicator_polygon(
         grid: NDArray[np.float32],
-        corner: TurnIndicatorCorner,
+        player: Literal["white", "black"],
+        *,
+        board_quarter_turns: int,
+        offset_squares: float = 0.0,
     ) -> NDArray[np.float32]:
-        centers = {
-            "top-left": (-0.5, -0.5),
-            "top-right": (8.5, -0.5),
-            "bottom-right": (8.5, 8.5),
-            "bottom-left": (-0.5, 8.5),
-        }
-        x, y = centers[corner]
+        x = -0.5 - offset_squares
+        y = 5.6 if player == "white" else 2.4
+        for _ in range(board_quarter_turns % 4):
+            x, y = 8.0 - y, x
         return board_circle_polygon(
             grid,
             x,
             y,
             0.14,
-        )
-
-    @staticmethod
-    def _edge_activity_indicator_polygon(
-        grid: NDArray[np.float32],
-    ) -> NDArray[np.float32]:
-        return board_circle_polygon(
-            grid,
-            8.5,
-            4.5,
-            0.08,
         )
 
     @staticmethod
@@ -956,6 +955,7 @@ class ProjectorWindow(QWidget):
         end_row: int,
         *,
         board_quarter_turns: int,
+        offset_squares: float = 0.0,
     ) -> NDArray[np.float32]:
         if grid.shape != (9, 9, 2):
             raise ValueError("The projector grid must have shape (9, 9, 2).")
@@ -969,16 +969,14 @@ class ProjectorWindow(QWidget):
 
         start_boundary = grid_point(start_row, 0)
         end_boundary = grid_point(end_row, 0)
-        start_inward = grid_point(start_row, 1)
-        end_inward = grid_point(end_row, 1)
-        end_outward = end_boundary + end_boundary - end_inward
-        start_outward = start_boundary + start_boundary - start_inward
+        start_step = start_boundary - grid_point(start_row, 1)
+        end_step = end_boundary - grid_point(end_row, 1)
         return np.asarray(
             (
-                start_boundary,
-                end_boundary,
-                end_outward,
-                start_outward,
+                start_boundary + offset_squares * start_step,
+                end_boundary + offset_squares * end_step,
+                end_boundary + (offset_squares + 1) * end_step,
+                start_boundary + (offset_squares + 1) * start_step,
             ),
             dtype=np.float32,
         )
@@ -1009,6 +1007,30 @@ class ProjectorWindow(QWidget):
                 rotated_points[3],
             ),
         )
+
+    @staticmethod
+    def _draw_obstruction_hand(
+        painter: QPainter,
+        polygon: NDArray[np.float32],
+    ) -> None:
+        outline = QPolygonF(
+            [
+                QPointF(x, y)
+                for x, y in (
+                    (41, 80), (41, 72), (30, 58), (30, 54), (33, 51),
+                    (36, 52), (41, 59), (41, 29), (44, 26), (47, 28),
+                    (47, 44), (49, 21), (52, 19), (54, 21), (54, 42),
+                    (56, 24), (59, 22), (62, 25), (62, 44), (64, 32),
+                    (67, 30), (70, 33), (70, 56), (66, 68), (62, 73),
+                    (62, 80),
+                )
+            ]
+        )
+        transform = ProjectorWindow._edge_clock_paint_transform(polygon, 100.0, 100.0)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(PROJECTED_FOREGROUND)
+        painter.drawPolygon(transform.map(outline))
 
     @staticmethod
     def _draw_edge_clock(
@@ -1320,15 +1342,6 @@ class ProjectorWindow(QWidget):
             )
 
     @staticmethod
-    def _promotion_rotation(viewer_edge: PromotionEdge) -> float:
-        return {
-            "top": 180.0,
-            "right": -90.0,
-            "bottom": 0.0,
-            "left": 90.0,
-        }[viewer_edge]
-
-    @staticmethod
     def _draw_training_label(
         painter: QPainter,
         polygon: NDArray[np.float32],
@@ -1353,13 +1366,15 @@ class ProjectorWindow(QWidget):
         polygon: NDArray[np.float32],
         piece: PromotionPiece,
         edge: PromotionEdge,
-        viewer_edge: PromotionEdge,
+        *,
+        choice_region: bool = False,
     ) -> None:
         canonical_size = 256.0
         transform = ProjectorWindow._promotion_glyph_transform(
             polygon,
             edge,
             canonical_size,
+            choice_region=choice_region,
         )
         font = QFont(painter.font())
         font.setBold(True)
@@ -1369,7 +1384,6 @@ class ProjectorWindow(QWidget):
         painter.setFont(font)
         painter.setWorldTransform(transform, combine=True)
         painter.translate(canonical_size / 2, canonical_size / 2)
-        painter.rotate(ProjectorWindow._promotion_rotation(viewer_edge))
         painter.drawText(
             QRectF(
                 -canonical_size / 2,
@@ -1448,6 +1462,8 @@ class ProjectorWindow(QWidget):
         polygon: NDArray[np.float32],
         edge: PromotionEdge,
         canonical_size: float = 256.0,
+        *,
+        choice_region: bool = False,
     ) -> QTransform:
         source = QPolygonF(
             [
@@ -1457,11 +1473,11 @@ class ProjectorWindow(QWidget):
                 QPointF(0.0, canonical_size),
             ]
         )
-        ordered_polygon = (
-            polygon[[0, 3, 2, 1]]
-            if edge in ("left", "right")
-            else polygon
-        )
+        if choice_region and edge in ("left", "right"):
+            polygon = polygon[[0, 3, 2, 1]]
+        # The last two corners receive the bottom of the upright glyph.
+        first_corner = {"top": 0, "right": 1, "bottom": 2, "left": 3}[edge]
+        ordered_polygon = np.roll(polygon, -first_corner, axis=0)
         return QTransform.quadToQuad(
             source,
             ProjectorWindow._polygon(ordered_polygon),

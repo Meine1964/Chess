@@ -245,8 +245,8 @@ Restored settings are provisional until the startup checks below succeed.
    The saved calibration is loaded when its projector display
    name and resolution match the selected projector. Camera-only operation is
    not supported. A loaded saved calibration keeps occupancy, startup checks,
-   and move tracking paused until the alignment monitor reports a live
-   camera-grid check with the projector black. A fresh explicit calibration
+   and move tracking paused until the alignment monitor verifies both the
+   live camera grid and the projected pattern. A fresh explicit calibration
    counts as live verified. Load failures and hardware mismatches are shown
    in the projector status and runtime diagnostics, never in a dialog.
 
@@ -261,12 +261,16 @@ Restored settings are provisional until the startup checks below succeed.
      calibration. Monitoring continues from that mapping and automatically
      follows the board once it returns to projectable coverage.
 
-   - When the saved camera identity and resolution also match and the stable
-     live camera grid is within 1.5 camera pixels of the saved grid, the
-     saved calibration is accepted directly.
-   - When the live grid differs by more than that, or the saved record
-     belongs to a different camera identity or resolution, the application
-     shall not assume what moved. With the projector black it captures a
+   - At startup a matching camera grid does not prove projector alignment.
+     Use the optical recovery sequence even when the saved camera identity
+     and resolution match and the stable grid differs by at most 1.5 camera
+     pixels. If the measured residual is at most 5% of a square, retain the
+     saved mapping without rewriting it; otherwise verify the correction
+     before adopting and saving it.
+   - When the live grid differs by more than 1.5 camera pixels, or the saved
+     record belongs to a different camera identity or resolution, the
+     application shall not assume what moved. In both startup cases, with the
+     projector black it captures a
      black reference, then projects a verification pattern cropped to the
      saved projector board grid, followed by its inverse. The pattern lights
      a fixed set of 32 of the 64 board squares. Unlike a plain checkerboard,
@@ -935,11 +939,14 @@ alignment, occupancy, and correction messages shall not change it. Its tooltip
 and accessible name shall state the same turn or game-over information.
 
 When the persistent physical turn-indicator setting is enabled, an active game
-shall also project one white dot on the logical a-file side beside the clocks:
-half a square beyond a1 for White's turn and half a square beyond a8 for
-Black's turn. The dot's location, rather than its color, identifies White or
-Black. Calibrated board orientation shall rotate the logical corners to the
-physical board. The dot shall be defined as a circle in calibrated board-plane
+shall also project one white dot on the logical a-file side, just toward the
+middle of the board from the active player's clock. Its center is 0.4 squares
+from that clock region's inner end and follows the clock offset and calibrated
+board orientation, even when the clocks are hidden. If live verification
+changes the restored orientation, refresh the projection without waiting for
+the next move or changing the side to move. The dot's location, rather
+than its color, identifies White or Black. It stays separate from the
+obstruction hand at the midpoint. The dot shall be defined as a circle in calibrated board-plane
 coordinates and pre-warped into projector pixels so projector perspective does
 not turn it into a physical ellipse. It shall remain outside the 8x8
 camera-evidence area and remain steadily visible through accepted-move

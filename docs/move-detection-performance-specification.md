@@ -298,7 +298,12 @@ another on-demand occupancy request resets this countdown. A non-starting
 stable result restarts the ten-tick interval instead of continuing inference.
 An expired Offline clock still blocks move tracking, but eligible gameplay
 ticks count toward the same starting-position probe without a tracker
-observation. A verified new starting position replaces the finished game,
+observation. An illegal-correction blackout in Offline play also requests a
+fresh stabilization cycle when it finishes, before the tracker can reproject
+the same correction. If the result does not qualify as a starting position,
+normal correction verification resumes without resetting the accepted game.
+With automatic reset disabled, correction verification does not request this
+probe. A verified new starting position replaces the current game,
 resets its Offline clock, and saves the new game and reference. Until then,
 the timeout and accepted position remain unchanged. The probe still requires
 settled black projector output, verified geometry, and a clear obstruction
@@ -312,9 +317,8 @@ verified orientation for the new reference. If the game and board are already
 at the starting position and the confirmed orientation did not change, retain
 the game, reference, and clock rather than resetting them repeatedly.
 
-Obstruction AI, projector safety states, accepted-reference commits, illegal
-correction, move legality, and existing full-board occupancy consumers remain
-unchanged.
+Obstruction AI, projector safety states, accepted-reference commits, move
+legality, and existing full-board occupancy consumers remain unchanged.
 
 ### Direct Offline board play
 
@@ -348,6 +352,17 @@ occupancy instead resumes that game without resetting it. Any other mismatch,
 uncertain frame, or unavailable recognition keeps tracking paused.
 A new UI move restarts verification against the new position. An explicit
 verified new-game reset also clears the pause.
+
+The **Undo last move** button beside **Turn** is available only for Offline
+play and requires an accepted move in the current game and app session.
+Each click rolls back one accepted move, whether played on the physical board
+or on the UI, restoring the complete legal state and updating the displayed
+position and turn immediately. It clears obsolete move and correction
+markings, persists the rolled-back game, and invalidates the physical reference
+without saving gameplay images. The camera resumes using the same matching
+and confirmation rules as for a UI move. An active setup, restoration,
+reconciliation, or promotion must finish before undo can run. Undo does not
+affect Lichess or require a working camera; no history is loaded on restart.
 
 If occupancy keeps disagreeing, **Game > Confirm physical board matches**
 allows the operator to confirm that every piece matches the current UI
@@ -411,6 +426,10 @@ occupancy-backed and occupancy-free observations.
 9. After an Offline timeout, automatic reset continues probing at the bounded
    interval without accepting moves. The new game and reset clock are saved
    only after starting occupancy and the White side are verified.
+10. When returning a moved pawn to its home square triggers illegal correction,
+    a complete starting setup is recognized after the correction blackout.
+    A partial setup or disabled automatic reset leaves the accepted game
+    intact and allows correction verification to continue.
 ### 7.2 Implementation status
 
 Implemented. Reference-first scheduling performs no neural inference for an
@@ -418,3 +437,7 @@ exact ordinary move. Colour-dependent ambiguous or pending results request
 stable Board Recognition output, then consume the occupancy and colour heads
 from one complete-board inference. The dedicated starting-position model and
 all crop-based inference paths have been removed.
+
+The Offline correction-blackout path is covered by automated regressions for
+a complete starting setup, a partial setup, and automatic reset disabled.
+Physical camera/projector verification remains pending.

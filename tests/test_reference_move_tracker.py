@@ -1161,6 +1161,87 @@ def test_complete_castling_without_rights_rejects_king_move() -> None:
     assert rejected.move == ((7, 4), (7, 2))
 
 
+@pytest.mark.parametrize("castled", [True, False])
+def test_castling_out_of_check_is_not_mistaken_for_kf1(
+    monkeypatch: pytest.MonkeyPatch, castled: bool,
+) -> None:
+    game = LegalGame("4k3/8/8/8/1b6/8/8/4K2R w K - 0 1")
+    king_source, rook_destination, king_destination, rook_source = (
+        (7, 4), (7, 5), (7, 6), (7, 7)
+    )
+    reference = _empty_board()
+    for square, piece in game.position.items():
+        _draw_piece(reference, square, (225, 225, 225) if piece.isupper() else (20, 20, 20))
+    observed = _empty_board()
+    for square in ((0, 4), (4, 1)):
+        _draw_piece(observed, square, (20, 20, 20))
+    _draw_piece(observed, rook_destination, (225, 225, 225))
+    _draw_piece(observed, king_destination if castled else rook_source, (225, 225, 225))
+
+    scores = np.zeros((8, 8), dtype=np.float32)
+    scores[king_source], scores[rook_destination] = 0.110, 0.153
+    scores[king_destination], scores[rook_source] = 0.091, 0.110
+    monkeypatch.setattr(
+        "src.chess_camera.reference_move_tracker.square_change_scores",
+        lambda *_args: scores,
+    )
+    monkeypatch.setattr(
+        "src.chess_camera.reference_move_tracker._has_large_obstruction",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        "src.chess_camera.reference_move_tracker._has_released_piece_footprint",
+        lambda *_args, **_kwargs: True,
+    )
+    tracker = ReferenceMoveTracker()
+    tracker.set_reference(reference, _camera_grid(), 0)
+    misleading_colors = {
+        king_source: PieceColorClassification("empty", 0.01, 0.2),
+        rook_destination: PieceColorClassification("white", 0.01, 0.2),
+        king_destination: PieceColorClassification("empty", 0.01, 0.2),
+        rook_source: PieceColorClassification("white", 0.01, 0.2),
+    }
+    monkeypatch.setattr(tracker, "classify_piece_colors", lambda *_args: misleading_colors)
+
+    for _ in range(4):
+        pending = tracker.observe(
+            observed, _camera_grid(), 0, game.position, game.physical_move_signatures,
+            allow_destination_inference=True,
+        )
+    assert pending.state == "ambiguous"
+    assert pending.move is None
+
+    if castled:
+        partial = tracker.observe(
+            observed, _camera_grid(), 0, game.position, game.physical_move_signatures,
+            allow_destination_inference=True,
+            settled_occupied_squares=frozenset({(0, 4), (4, 1), rook_destination}),
+        )
+        assert partial.state == "ambiguous"
+        assert partial.move is None
+
+    result = _accepted_update(
+        tracker, observed, game.position, game.physical_move_signatures,
+        allow_destination_inference=True,
+        settled_occupied_squares=frozenset(_synthetic_occupied_squares(observed)),
+    )
+    if castled:
+        assert result.state == "illegal-relocation"
+        assert result.move == (king_source, king_destination)
+        scores.fill(0)
+        for _ in range(6):
+            restored = tracker.observe(
+                reference, _camera_grid(), 0, game.position, game.physical_move_signatures,
+            )
+            if restored.state == "watching":
+                break
+        assert restored.state == "watching"
+        assert tracker.rejected_move_is_restored(restored, result.move)
+    else:
+        assert result.state == "accepted"
+        assert result.move == (king_source, rook_destination)
+
+
 def test_board_colour_head_classifies_only_occupied_squares() -> None:
     reference = _empty_board()
     inference_calls = 0

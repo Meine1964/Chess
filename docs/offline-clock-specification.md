@@ -52,6 +52,12 @@ advances the authoritative Offline `LegalGame`.
   the same switch rule.
 - Candidate, ambiguous, obstructed, incomplete, illegal, and correction
   observations shall not switch clocks.
+- **Undo last move** restores both clock values recorded immediately before
+  the undone move's clock update, including elapsed time already spent but
+  excluding that move's increment. If enabled, the clock immediately runs
+  for the restored side to move, even while physical tracking is paused.
+  If disabled, the restored clock remains stopped. These snapshots are held
+  only for the current game in the current app session.
 
 ## Display and projection
 

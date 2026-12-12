@@ -921,10 +921,10 @@ report the actual recognition state.
 candidate, a calibrated live camera, and the selected calibrated projector.
 It pauses gameplay and alignment in Board setup, runs inference on fresh
 full-view frames without the projected marker, and displays the model's
-decision and probability in the dialog. Only `obstructed` shows a white dot:
-its centre is half a square outside the h-file edge, between h4 and h5,
-using the configured White-side orientation. `clear` and `unknown` show no
-dot. The dot is briefly cleared before each new inference so it cannot
+decision and probability in the dialog. Only `obstructed` shows a white hand
+silhouette at the same a-file midpoint as the gameplay indicator, using the
+configured board orientation and extra clock offset. `clear` and `unknown` show
+no hand. The hand is briefly cleared before each new inference so it cannot
 affect the model's input. Normal board lighting is unchanged. Stopping,
 losing the camera/projector, or encountering an inference error clears the
 marker. The test does not save captures, register moves, or install a model.

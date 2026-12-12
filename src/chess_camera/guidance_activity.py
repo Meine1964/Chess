@@ -206,6 +206,7 @@ class BoardEdgeActivityDetector:
         self._pixel_difference_threshold = pixel_difference_threshold
         self._minimum_square_fraction = minimum_square_fraction
         self._baseline: np.ndarray | None = None
+        self._previous_promotion_image: np.ndarray | None = None
         self._arming_count = 0
         self._crossing_count = 0
         self._quiet_count = 0
@@ -264,6 +265,7 @@ class BoardEdgeActivityDetector:
 
     def reset(self) -> None:
         self._baseline = None
+        self._previous_promotion_image = None
         self._arming_count = 0
         self._crossing_count = 0
         self._quiet_count = 0
@@ -279,10 +281,12 @@ class BoardEdgeActivityDetector:
         self,
         frame: ImageArray,
         camera_grid: FloatArray,
+        *,
+        promotion_regions: FloatArray | None = None,
     ) -> bool:
         started = perf_counter()
         try:
-            return self._observe(frame, camera_grid)
+            return self._observe(frame, camera_grid, promotion_regions)
         finally:
             self._observation_count += 1
             self._last_observation_seconds = perf_counter() - started
@@ -291,8 +295,11 @@ class BoardEdgeActivityDetector:
         self,
         frame: ImageArray,
         camera_grid: FloatArray,
+        promotion_regions: FloatArray | None,
     ) -> bool:
         geometry, gray = self._prepare(frame, camera_grid)
+        previous = self._previous_promotion_image
+        self._previous_promotion_image = gray if promotion_regions is not None else None
         if self._arming_count < self._arming_observations:
             self._baseline = gray
             self._arming_count += 1
@@ -301,7 +308,7 @@ class BoardEdgeActivityDetector:
         if self._baseline is None:
             raise RuntimeError("Board-edge activity baseline is unavailable.")
 
-        crossing = self._measure_crossing(gray, geometry)
+        crossing = self._measure_crossing(gray, geometry, promotion_regions, previous)
         self._crossing_detected = crossing
         if crossing:
             self._crossing_count += 1
@@ -351,9 +358,41 @@ class BoardEdgeActivityDetector:
         self,
         gray: np.ndarray,
         geometry: "_EdgeGeometry",
+        promotion_regions: FloatArray | None,
+        previous: np.ndarray | None,
     ) -> bool:
-        _labels, components = self._changed_components(gray, geometry)
+        labels, components = self._changed_components(gray, geometry)
         minimum_component = geometry.square_area * self._minimum_square_fraction
+        if (
+            promotion_regions is not None
+            and previous is not None
+            and previous.shape == gray.shape
+            and self._baseline is not None
+            and components
+        ):
+            left, top, _, _ = geometry.crop
+            moving = cv2.absdiff(gray, previous) >= self._pixel_difference_threshold
+            changed = cv2.absdiff(gray, self._baseline) >= self._pixel_difference_threshold
+            masks = []
+            # Include the blur and dilation fringe around each calibrated square.
+            kernel = np.ones((9, 9), dtype=np.uint8)
+            for region in promotion_regions:
+                mask = np.zeros(gray.shape, dtype=np.uint8)
+                polygon = np.rint(region - (left, top)).astype(np.int32)
+                cv2.fillConvexPoly(mask, polygon, 1)
+                masks.append(cv2.dilate(mask, kernel).astype(bool))
+            retained = []
+            for index, component in enumerate(components, 1):
+                pixels = labels == index
+                core = pixels & changed
+                if (
+                    0 < np.count_nonzero(core) <= geometry.square_area * 0.5
+                    and np.count_nonzero(moving & pixels) < minimum_component * 0.1
+                    and any(not np.any(pixels & ~mask) for mask in masks)
+                ):
+                    continue
+                retained.append(component)
+            components = retained
         self._record_component(
             max(
                 components,

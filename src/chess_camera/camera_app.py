@@ -140,12 +140,13 @@ from .whole_board_tools import (
     vision_submission,
 )
 from .projector import (
+    MAX_CLOCK_OFFSET_PERCENT,
     ProjectorWindow,
-    TurnIndicatorCorner,
     board_focus_pattern,
     focus_pattern,
 )
 from .promotion_selection import (
+    PROMOTION_CHOICES,
     ManipulationSettlingDetector,
     PromotionEdge,
     PromotionPolygons,
@@ -178,6 +179,7 @@ _CAMERA_NAME_SETTING = "camera/device_name"
 _PROJECTOR_SETTING = "projector/screen_name"
 _PROJECTOR_LABEL_SETTING = "projector/screen_label"
 _BOARD_ILLUMINATION_SETTING = "projector/board_illumination_percent"
+_CLOCK_OFFSET_SETTING = "projector/clock_offset_percent"
 _SAVE_DIAGNOSTICS_SETTING = "diagnostics/save_snapshots"
 _LIVE_PREVIEW_SETTING = "camera/live_preview"
 _LIVE_PREVIEW_INTERVAL_MILLISECONDS = 100
@@ -289,10 +291,13 @@ class _PendingPromotionSelection:
     edge: PromotionEdge
     camera_polygons: PromotionPolygons
     reference_frame: ImageArray
-    viewer_edge: PromotionEdge = "bottom"
     stage: str = "choices"
     piece: PromotionPiece | None = None
     generation: int = 0
+    quiet_probe_available: bool = False
+    last_manipulation_frame: ImageArray | None = None
+    blackout_frame: ImageArray | None = None
+    blackout_ready: bool = False
 
 
 @dataclass
@@ -647,24 +652,16 @@ def _physical_promotion_edge(
     board_quarter_turns: int,
 ) -> PromotionEdge:
     destination_row = move[1][0]
-    if destination_row == 0:
-        player_color: PlayerColor = "white"
-    elif destination_row == 7:
-        player_color = "black"
-    else:
+    if destination_row not in (0, 7):
         raise ValueError(
             "Promotion destination is not on a promotion rank."
         )
-    return _physical_player_edge(player_color, board_quarter_turns)
+    return _physical_rank_edge(destination_row, board_quarter_turns)
 
 
-def _physical_player_edge(
-    player_color: PlayerColor,
-    board_quarter_turns: int,
-) -> PromotionEdge:
-    player_row = 7 if player_color == "white" else 0
+def _physical_rank_edge(row: int, board_quarter_turns: int) -> PromotionEdge:
     physical_row, physical_column = rotate_square(
-        player_row,
+        row,
         4,
         board_quarter_turns,
     )
@@ -677,37 +674,22 @@ def _physical_player_edge(
     return "right"
 
 
-def _projected_turn_corner(
+def _projected_turn_player(
     enabled: bool,
     game_mode: GameMode,
     offline_game: LegalGame,
     lichess_state: LichessGameState | None,
-    board_quarter_turns: int,
     lichess_physical_turn: PlayerColor | None = None,
-) -> TurnIndicatorCorner | None:
+) -> PlayerColor | None:
     if not enabled:
         return None
     if lichess_state is not None:
         if lichess_state.result != "*":
             return None
-        turn = lichess_physical_turn or lichess_state.turn
-    else:
-        if game_mode != "offline-game" or offline_game.status.result != "*":
-            return None
-        turn = offline_game.status.turn
-    if turn == "white":
-        return (
-            "bottom-left",
-            "top-left",
-            "top-right",
-            "bottom-right",
-        )[board_quarter_turns % 4]
-    return (
-        "top-left",
-        "top-right",
-        "bottom-right",
-        "bottom-left",
-    )[board_quarter_turns % 4]
+        return lichess_physical_turn or lichess_state.turn
+    if game_mode != "offline-game" or offline_game.status.result != "*":
+        return None
+    return offline_game.status.turn
 
 
 def _lichess_game_state_message(state: LichessGameState) -> str:
@@ -1433,6 +1415,12 @@ class CameraWindow(QMainWindow):
         self._projector_window.set_board_illumination_percent(
             self._board_illumination_percent
         )
+        self._projector_window.set_clock_offset_percent(
+            min(
+                MAX_CLOCK_OFFSET_PERCENT,
+                max(0, _stored_integer(self._settings.value(_CLOCK_OFFSET_SETTING, 0), 0)),
+            )
+        )
         self._calibrator = ProjectorCalibrationController(
             self._projector_window,
             self._detector,
@@ -1483,6 +1471,7 @@ class CameraWindow(QMainWindow):
         self._board_edge_activity_detector = BoardEdgeActivityDetector()
         self._obstruction_detector = ObstructionDetector()
         self._obstruction_blocking = False
+        self._obstruction_detected = False
         self._board_edge_indicator_active = False
         self._obstruction_indicator_active = False
         self._board_edge_activity_suspended = False
@@ -1508,6 +1497,8 @@ class CameraWindow(QMainWindow):
         self._detection_timing = DetectionTimingMonitor()
         self._piece_synchronizer = PiecePositionSynchronizer()
         self._legal_game = LegalGame()
+        self._offline_undo_game: LegalGame | None = None
+        self._offline_undo_clocks: list[OfflineClockSnapshot] = []
         self._offline_clock_enabled = _stored_boolean(
             self._settings.value(_OFFLINE_CLOCK_ENABLED_SETTING, False),
             False,
@@ -1649,6 +1640,8 @@ class CameraWindow(QMainWindow):
             tuple[tuple[int, int], tuple[int, int]] | None
         ) = None
         self._camera_geometry_ready = False
+        self._projector_validation_live = False
+        self._projector_alignment_verified = False
         self._calibration_result: CalibrationResult | None = None
         self._verified_calibration_result: CalibrationResult | None = None
         self._pending_alignment_mapping: (
@@ -1756,11 +1749,14 @@ class CameraWindow(QMainWindow):
         self._turn_indicator = QLabel()
         self._turn_indicator.setFixedSize(22, 22)
         self._turn_text = QLabel()
+        self._undo_last_move_button = QPushButton("Undo last move")
+        self._undo_last_move_button.clicked.connect(self._undo_last_offline_move)
 
         camera_layout = QHBoxLayout()
         camera_layout.addWidget(QLabel("Turn:"))
         camera_layout.addWidget(self._turn_indicator)
         camera_layout.addWidget(self._turn_text)
+        camera_layout.addWidget(self._undo_last_move_button)
         camera_layout.addStretch(1)
         self._update_turn_indicator()
 
@@ -2335,7 +2331,7 @@ class CameraWindow(QMainWindow):
         )
         self._lichess_clock_timer.start()
         self._refresh_offline_clock_display()
-        QTimer.singleShot(0, self._black_projector)
+        QTimer.singleShot(0, self._open_startup_projector)
         if selected_index is None:
             self._wait_for_external_camera()
         else:
@@ -2693,6 +2689,13 @@ class CameraWindow(QMainWindow):
             "Board illumination:",
             board_illumination,
         )
+        clock_offset = QSpinBox()
+        clock_offset.setObjectName("projectorClockOffsetPercent")
+        clock_offset.setRange(0, MAX_CLOCK_OFFSET_PERCENT)
+        clock_offset.setSuffix("% of a square")
+        clock_offset.setToolTip("Extra distance outward from the default clock position.")
+        clock_offset.setValue(self._projector_window.clock_offset_percent)
+        projector_layout.addRow("Extra clock offset:", clock_offset)
         projector_tab.setLayout(projector_layout)
         tabs.addTab(projector_tab, "Projector")
 
@@ -2885,6 +2888,9 @@ class CameraWindow(QMainWindow):
                 self._set_board_illumination_percent(
                     board_illumination.value()
                 )
+            if clock_offset.value() != self._projector_window.clock_offset_percent:
+                self._projector_window.set_clock_offset_percent(clock_offset.value())
+                self._settings.setValue(_CLOCK_OFFSET_SETTING, clock_offset.value())
             offline_clock_values = (
                 offline_clock_enabled.isChecked(),
                 offline_clock_initial_minutes.value(),
@@ -3347,6 +3353,18 @@ class CameraWindow(QMainWindow):
         self._suspend_selected_square()
         self._alignment_monitor.set_black()
 
+    def _open_startup_projector(self) -> None:
+        selected_index = self._projector_selector.currentIndex()
+        if not 0 <= selected_index < len(self._screens):
+            self._projector_lost = bool(self._settings.value(_PROJECTOR_SETTING, ""))
+            self._projector_status.setText(
+                "Waiting for the saved projector display."
+                if self._projector_lost
+                else "No projector display is selected. Choose one in Settings."
+            )
+            return
+        self._black_projector()
+
     def _open_projector(self) -> bool:
         selected_index = self._projector_selector.currentIndex()
         if not 0 <= selected_index < len(self._screens):
@@ -3652,6 +3670,7 @@ class CameraWindow(QMainWindow):
         )
 
     def _close_projector(self) -> None:
+        self._projector_lost = False
         if self._calibrator.active:
             self._calibrator.cancel()
         self._projector_window.show_black()
@@ -4186,11 +4205,16 @@ class CameraWindow(QMainWindow):
         result: CalibrationResult,
         *,
         live_verified: bool = True,
+        projector_alignment_verified: bool = False,
         camera_changed: bool = False,
         recovery_occupied_squares: frozenset[tuple[int, int]] = frozenset(),
     ) -> None:
         CameraWindow._cancel_pending_alignment_mapping(self)
         self._camera_geometry_ready = live_verified
+        self._projector_validation_live = (
+            live_verified and result.validation is not None
+        )
+        self._projector_alignment_verified = projector_alignment_verified
         self._calibration_result = result
         self._verified_calibration_result = result
         self._board_orientation_needs_detection = True
@@ -4233,6 +4257,8 @@ class CameraWindow(QMainWindow):
     def _invalidate_calibration(self) -> None:
         CameraWindow._cancel_pending_alignment_mapping(self)
         self._camera_geometry_ready = False
+        self._projector_validation_live = False
+        self._projector_alignment_verified = False
         self._calibration_result = None
         self._verified_calibration_result = None
         self._suspend_selected_square()
@@ -4305,8 +4331,15 @@ class CameraWindow(QMainWindow):
                 "is pending."
             ),
         )
-        projector_verified = live_verified and validation is not None
-        if projector_verified:
+        projector_verified = (
+            validation is not None and self._projector_validation_live
+        )
+        alignment_verified = self._projector_alignment_verified
+        if alignment_verified:
+            projector_detail = (
+                "The active mapping passed live optical alignment verification."
+            )
+        elif projector_verified:
             projector_detail = (
                 "The active mapping passed independent projector validation."
             )
@@ -4316,13 +4349,13 @@ class CameraWindow(QMainWindow):
             )
         else:
             projector_detail = (
-                "The mapping passed projector validation previously; live "
-                "camera-grid verification is pending."
+                "Saved projector validation is not a live check. "
+                "Use Calibration > Validate calibration."
             )
         self._set_calibration_indicator(
             self._projector_calibration_indicator,
             "Projector calibration",
-            "ok" if projector_verified else "unverified",
+            "ok" if alignment_verified or projector_verified else "unverified",
             projector_detail,
         )
 
@@ -4620,7 +4653,7 @@ class CameraWindow(QMainWindow):
         ):
             active = self._board_edge_indicator_active
         elif self._obstruction_blocking:
-            active = True
+            active = self._obstruction_detected
         elif tracker_ran:
             active = tracker_state in _OBSTRUCTION_INDICATOR_TRACKER_STATES
         else:
@@ -4628,7 +4661,8 @@ class CameraWindow(QMainWindow):
         self._obstruction_indicator_active = active
         self._projector_window.set_edge_activity_indicator(active)
 
-    def _obstruction_blocks(self) -> bool:
+    def _obstruction_blocks(self, *, promotion_regions: FloatArray | None = None) -> bool:
+        self._obstruction_detected = False
         if self._latest_frame is None or self._calibration_result is None:
             return True
         tools = getattr(self, "_vision_tools", None)
@@ -4639,8 +4673,9 @@ class CameraWindow(QMainWindow):
             and self._game_mode == "offline-game"
             and self._lichess_game_controller is None
         ):
-            blocking = tools.observe_offline_trial(trial)
+            blocking = tools.observe_offline_trial(trial, promotion_regions=promotion_regions)
             self._obstruction_blocking = blocking
+            self._obstruction_detected = trial.detector.crossing_detected
             if blocking:
                 self._occupancy_detector.reset_observations()
                 self._reference_move_tracker.reset_activity()
@@ -4663,6 +4698,7 @@ class CameraWindow(QMainWindow):
             )
             return True
         blocking = result.decision != "clear"
+        self._obstruction_detected = result.decision == "obstructed"
         if blocking:
             self._occupancy_detector.reset_observations()
         self._obstruction_blocking = blocking
@@ -5736,15 +5772,6 @@ class CameraWindow(QMainWindow):
             edge,
             polygons,
             self._latest_frame.copy(),
-            viewer_edge=_physical_player_edge(
-                (
-                    self._lichess_player_color
-                    if self._lichess_game_controller is not None
-                    and self._lichess_player_color is not None
-                    else "white"
-                ),
-                self._board_quarter_turns,
-            ),
         )
         self._show_promotion_choices()
 
@@ -5763,13 +5790,19 @@ class CameraWindow(QMainWindow):
             self._occupancy_status.setText(
                 "Promotion projector is black; waiting for clean evidence."
             )
+            if selection.blackout_ready:
+                self._finish_promotion_blackout(selection.generation)
             return
-        if self._obstruction_blocks():
+        promotion_regions = CameraWindow._promotion_obstruction_regions(self, selection)
+        if promotion_regions is None and self._obstruction_blocks():
             self._promotion_activity_detector.mark_activity()
             self._occupancy_status.setText(
                 "Promotion choices remain projected during manipulation."
             )
             return
+        if self._latest_frame is selection.last_manipulation_frame:
+            return
+        selection.last_manipulation_frame = self._latest_frame
         activity_polygons = selection.camera_polygons
         if selection.piece is not None:
             physical_destination = self._physical_board_square(
@@ -5792,6 +5825,9 @@ class CameraWindow(QMainWindow):
             settled = self._promotion_activity_detector.observe(
                 self._latest_frame,
                 activity_polygons,
+                allow_quiet_probe=(
+                    promotion_regions is not None and selection.quiet_probe_available
+                ),
             )
         except (ValueError, cv2.error) as error:
             self._fail_promotion_selection(
@@ -5806,6 +5842,9 @@ class CameraWindow(QMainWindow):
         selection.generation += 1
         generation = selection.generation
         selection.stage = f"{selection.stage}-blackout"
+        selection.quiet_probe_available = False
+        selection.blackout_frame = self._latest_frame
+        selection.blackout_ready = False
         self._projector_window.show_black()
         self._alignment_monitor.set_black()
         self._projector_status.setText(
@@ -5816,6 +5855,24 @@ class CameraWindow(QMainWindow):
             lambda: self._finish_promotion_blackout(generation),
         )
 
+    def _promotion_obstruction_regions(
+        self, selection: _PendingPromotionSelection,
+    ) -> FloatArray | None:
+        tools = getattr(self, "_vision_tools", None)
+        if (
+            getattr(tools, "offline_trial", None) is None
+            or self._game_mode != "offline-game"
+            or self._lichess_game_controller is not None
+            or self._calibration_result is None
+        ):
+            return None
+        row, column = self._physical_board_square(*selection.move[1])
+        polygons = square_polygons(self._calibration_result.mapping.camera_grid)
+        return np.concatenate(
+            (selection.camera_polygons, polygons[row * 8 + column][np.newaxis, :, :]),
+            axis=0,
+        )
+
     def _finish_promotion_blackout(self, generation: int) -> None:
         selection = self._pending_promotion_selection
         if (
@@ -5824,7 +5881,15 @@ class CameraWindow(QMainWindow):
             or self._latest_frame is None
         ):
             return
-        if selection.stage == "choices-blackout":
+        selection.blackout_ready = True
+        if self._latest_frame is selection.blackout_frame:
+            return
+        selection.blackout_frame = self._latest_frame
+        promotion_regions = CameraWindow._promotion_obstruction_regions(self, selection)
+        if promotion_regions is not None and self._obstruction_blocks(promotion_regions=promotion_regions):
+            return
+        selection.blackout_ready = False
+        if selection.stage in ("choices-blackout", "confirmation-blackout"):
             try:
                 observation = observe_promotion_choices(
                     selection.reference_frame,
@@ -5836,6 +5901,18 @@ class CameraWindow(QMainWindow):
                     f"Promotion choice detection failed: {error}"
                 )
                 return
+            self._record_runtime_diagnostic(
+                "promotion-choice-measured",
+                "Measured the four promotion choice regions.",
+                details={
+                    "stage": selection.stage,
+                    "scores": dict(zip(PROMOTION_CHOICES, observation.changed_fractions, strict=True)),
+                    "occupied_choices": observation.occupied_choices,
+                },
+            )
+        else:
+            return
+        if selection.stage == "choices-blackout":
             piece = observation.selected_piece
             if piece is None:
                 self._show_promotion_choices(
@@ -5843,21 +5920,12 @@ class CameraWindow(QMainWindow):
                 )
                 return
             selection.piece = piece
+            selection.quiet_probe_available = True
             self._show_promotion_confirmation()
             return
         if selection.stage == "confirmation-blackout":
-            try:
-                observation = observe_promotion_choices(
-                    selection.reference_frame,
-                    self._latest_frame,
-                    selection.camera_polygons,
-                )
-            except (ValueError, cv2.error) as error:
-                self._fail_promotion_selection(
-                    f"Promotion choice detection failed: {error}"
-                )
-                return
             if observation.selected_piece is not None:
+                selection.quiet_probe_available = observation.selected_piece != selection.piece
                 selection.piece = observation.selected_piece
                 self._show_promotion_confirmation()
                 return
@@ -5883,10 +5951,7 @@ class CameraWindow(QMainWindow):
             )
             return
         try:
-            self._projector_window.show_promotion_choices(
-                selection.edge,
-                selection.viewer_edge,
-            )
+            self._projector_window.show_promotion_choices(selection.edge)
         except (RuntimeError, ValueError) as error:
             self._fail_promotion_selection(
                 f"Promotion choices cannot be projected: {error}"
@@ -5920,7 +5985,6 @@ class CameraWindow(QMainWindow):
         try:
             self._projector_window.show_promotion_confirmation(
                 selection.edge,
-                selection.viewer_edge,
                 selection.piece,
                 destination,
             )
@@ -5982,7 +6046,9 @@ class CameraWindow(QMainWindow):
             if controller is not None
             else self._legal_game.legal_move_signatures
         )
-        if self._obstruction_blocks():
+        if self._obstruction_blocks(
+            promotion_regions=CameraWindow._promotion_obstruction_regions(self, selection),
+        ):
             return
         try:
             update = self._reference_move_tracker.observe(
@@ -6020,8 +6086,8 @@ class CameraWindow(QMainWindow):
         if update.state in ("watching", "ambiguous", "illegal-removal"):
             self._show_promotion_confirmation()
 
-    def _offline_board_move_error(self) -> str | None:
-        if (
+    def _offline_board_action_blocked(self) -> bool:
+        return (
             self._game_mode != "offline-game"
             or self._lichess_game_controller is not None
             or self._exclusive_board_diagnostic_active
@@ -6032,7 +6098,10 @@ class CameraWindow(QMainWindow):
             or self._reconciliation_requested
             or self._reconciliation_blackout_pending
             or self._offline_turn_inference_pending
-        ):
+        )
+
+    def _offline_board_move_error(self) -> str | None:
+        if CameraWindow._offline_board_action_blocked(self):
             return "Finish setting up or restoring the Offline game before playing on the UI board."
         if CameraWindow._offline_clock_has_expired(self):
             return "The Offline clock has expired."
@@ -6101,8 +6170,14 @@ class CameraWindow(QMainWindow):
         except ValueError as error:
             self._piece_status.setText(f"Offline move could not be played: {error}")
             return
+        CameraWindow._pause_offline_camera_tracking(self, "UI move paused physical tracking.")
+        CameraWindow._finish_offline_move(
+            self, move, previous_position, accepted, camera_confirmed=False,
+        )
+
+    def _pause_offline_camera_tracking(self, reason: str) -> None:
         if not self._offline_camera_paused:
-            vision_discontinuity(self, "UI move paused physical tracking.")
+            vision_discontinuity(self, reason)
         self._offline_camera_paused = True
         self._offline_resync_last_frame = self._latest_frame
         self._offline_resync_confirmation = None
@@ -6114,8 +6189,47 @@ class CameraWindow(QMainWindow):
             self._black_projector()
         self._board_widget.set_reconciliation_squares(())
         self._occupancy_status.setText(_OFFLINE_CAMERA_PAUSED_MESSAGE)
-        CameraWindow._finish_offline_move(
-            self, move, previous_position, accepted, camera_confirmed=False,
+
+    def _can_undo_offline_move(self) -> bool:
+        return (
+            self._game_mode == "offline-game"
+            and self._lichess_game_controller is None
+            and self._legal_game is self._offline_undo_game
+            and bool(self._offline_undo_clocks)
+            and self._legal_game.can_rollback
+        )
+
+    def _undo_last_offline_move(self) -> None:
+        if not CameraWindow._can_undo_offline_move(self):
+            self._piece_status.setText("No Offline move can be undone in this session.")
+            return
+        if CameraWindow._offline_board_action_blocked(self) or self._calibrator.active:
+            self._piece_status.setText("Finish the current board operation before undoing a move.")
+            return
+        restored = self._legal_game.rollback()
+        clock = self._offline_undo_clocks.pop()
+        turn = restored.status.turn
+        self._offline_clock.restore(
+            clock.white_time_ms, clock.black_time_ms, turn,
+            has_started=clock.has_started,
+        )
+        if self._offline_clock_enabled:
+            self._offline_clock.start(turn)
+        CameraWindow._clear_offline_board_selection(self)
+        CameraWindow._pause_offline_camera_tracking(self, "Undo paused physical tracking.")
+        self._last_rejected_move = None
+        self._illegal_correction_last_projected_move = None
+        self._board_widget.set_illegal_source(None)
+        self._board_widget.set_guidance_move(None)
+        self._board_widget.set_last_move(None)
+        self._board_widget.set_pieces(restored.position)
+        self._board_widget.set_occupied_squares(restored.position)
+        self._persist_game_state()
+        self._update_turn_indicator()
+        self._refresh_offline_clock_display()
+        self._piece_status.setText(
+            f"Undid {restored.san}; {turn} to move. "
+            "Match the physical board to the displayed position."
         )
 
     def _accept_offline_promotion(
@@ -6537,6 +6651,9 @@ class CameraWindow(QMainWindow):
         self._board_widget.set_reconciliation_squares(())
         self._piece_synchronizer.reset()
         self._legal_game.reset()
+        undo_clocks = getattr(self, "_offline_undo_clocks", None)
+        if undo_clocks is not None:
+            undo_clocks.clear()
         offline_clock = getattr(self, "_offline_clock", None)
         if offline_clock is not None:
             offline_clock.reset(self._legal_game.status.turn)
@@ -7227,6 +7344,10 @@ class CameraWindow(QMainWindow):
             return
         self._illegal_correction_blackout_pending = False
         self._reference_move_tracker.reset_activity()
+        if CameraWindow._automatic_start_probe_required(self):
+            self._occupancy_detector.reset_observations()
+            self._gameplay_confirmation_occupied_ui = None
+            self._gameplay_occupancy_refresh_pending = True
         status_message = (
             "Projector black settled; verifying the physical correction."
         )
@@ -9245,6 +9366,10 @@ class CameraWindow(QMainWindow):
         self._refresh_offline_clock_display()
 
     def _offline_clock_move_accepted(self) -> None:
+        if self._offline_undo_game is not self._legal_game:
+            self._offline_undo_game = self._legal_game
+            self._offline_undo_clocks.clear()
+        self._offline_undo_clocks.append(self._offline_clock.snapshot())
         if not self._offline_clock_enabled:
             return
         if self._legal_game.status.is_game_over:
@@ -9966,6 +10091,14 @@ class CameraWindow(QMainWindow):
             if lichess_controller is None
             else lichess_controller.physical_turn
         )
+        undo_button = getattr(self, "_undo_last_move_button", None)
+        if undo_button is not None:
+            undo_button.setVisible(
+                self._game_mode == "offline-game"
+                and lichess_controller is None
+                and self._latest_lichess_state is None
+            )
+            undo_button.setEnabled(CameraWindow._can_undo_offline_move(self))
         state = (
             _lichess_turn_indicator_state(
                 self._latest_lichess_state,
@@ -9999,18 +10132,17 @@ class CameraWindow(QMainWindow):
             "_lichess_game_controller",
             None,
         )
-        corner = (
+        player = (
             None
             if (
                 getattr(self, "_offline_turn_inference_pending", False)
                 and self._latest_lichess_state is None
             )
-            else _projected_turn_corner(
+            else _projected_turn_player(
                 self._project_turn_indicator,
                 self._game_mode,
                 self._legal_game,
                 self._latest_lichess_state,
-                self._board_quarter_turns,
                 (
                     None
                     if lichess_controller is None
@@ -10018,7 +10150,9 @@ class CameraWindow(QMainWindow):
                 ),
             )
         )
-        self._projector_window.set_turn_indicator(corner)
+        self._projector_window.set_turn_indicator(
+            player, board_quarter_turns=self._board_quarter_turns,
+        )
         if self._latest_lichess_state is not None:
             return
         if (
@@ -10127,6 +10261,8 @@ class CameraWindow(QMainWindow):
         if not complete_orientation_retained:
             self._board_quarter_turns = detected_turns
         self._board_orientation_needs_detection = False
+        if not complete_orientation_retained:
+            self._update_projected_turn_indicator()
         if (
             complete_orientation_retained
             and self._piece_side_orientation_needs_detection
@@ -10317,7 +10453,7 @@ class CameraWindow(QMainWindow):
         )
         self._projector_status.setText(
             "Loaded the saved calibration; verifying the live camera grid "
-            "before startup checks."
+            "and projector alignment."
             if saved.camera_matches
             else "Loaded the saved projector calibration for a different "
             "camera; recovering the camera grid before startup checks."
@@ -10612,12 +10748,15 @@ class CameraWindow(QMainWindow):
     ) -> None:
         self._projector_window.show_black()
         self._projector_window.set_calibration_overlays_suppressed(False)
-        self._activate_calibration_result(result)
+        self._activate_calibration_result(result, projector_alignment_verified=True)
+        mapping_changed = details["mapping_changed"]
         save_error: str | None = None
         saved_name: str | None = None
         backup_name: str | None = None
         selected_index = self._projector_selector.currentIndex()
-        if (
+        if not mapping_changed:
+            self._projector_status.setText(message)
+        elif (
             0 <= selected_index < len(self._screens)
             and self._latest_frame is not None
         ):
@@ -10649,12 +10788,13 @@ class CameraWindow(QMainWindow):
                 saved_name = saved_path.name
         else:
             save_error = "No camera frame or projector is available."
-        self._projector_status.setText(
-            f"{message} Saved to calibrations/{saved_name}."
-            if save_error is None
-            else f"{message} Saving the recovered calibration failed: "
-            f"{save_error}"
-        )
+        if mapping_changed:
+            self._projector_status.setText(
+                f"{message} Saved to calibrations/{saved_name}."
+                if save_error is None
+                else f"{message} Saving the recovered calibration failed: "
+                f"{save_error}"
+            )
         if self._latest_frame is not None:
             CameraWindow._warn_camera_framing(
                 self,
@@ -10665,22 +10805,23 @@ class CameraWindow(QMainWindow):
         hypothesis = (
             selected.get("hypothesis") if isinstance(selected, dict) else None
         )
-        self._set_calibration_indicator(
-            self._camera_calibration_indicator,
-            "Camera calibration (recovered: "
-            + (
-                "re-measured"
-                if details.get("refined")
-                else (
-                    "board moved"
-                    if hypothesis == "board_moved"
-                    else "camera moved"
+        if mapping_changed and details.get("reason") != "startup-projector-check":
+            self._set_calibration_indicator(
+                self._camera_calibration_indicator,
+                "Camera calibration (recovered: "
+                + (
+                    "re-measured"
+                    if details.get("refined")
+                    else (
+                        "board moved"
+                        if hypothesis == "board_moved"
+                        else "camera moved"
+                    )
                 )
+                + ")",
+                "ok",
+                self._projector_status.text(),
             )
-            + ")",
-            "ok",
-            self._projector_status.text(),
-        )
         self._record_runtime_diagnostic(
             "alignment-recovery-completed",
             self._projector_status.text(),
@@ -10702,12 +10843,20 @@ class CameraWindow(QMainWindow):
         self._projector_window.show_black()
         self._projector_window.set_calibration_overlays_suppressed(False)
         self._invalidate_calibration()
-        self._set_calibration_indicator(
-            self._camera_calibration_indicator,
-            "Camera calibration",
-            "error",
-            message,
-        )
+        if details.get("reason") == "startup-projector-check":
+            self._set_calibration_indicator(
+                self._projector_calibration_indicator,
+                "Projector calibration",
+                "error",
+                message,
+            )
+        else:
+            self._set_calibration_indicator(
+                self._camera_calibration_indicator,
+                "Camera calibration",
+                "error",
+                message,
+            )
         self._projector_status.setText(
             f"Automatic alignment recovery failed: {message} The saved "
             "calibration was kept; start a calibration to continue."

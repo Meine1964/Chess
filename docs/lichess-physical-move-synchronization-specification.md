@@ -939,11 +939,12 @@ than commit or submit a queen. The authoritative game position, accepted
 physical position, and accepted camera reference shall remain unchanged until
 selection and physical replacement are complete.
 
-The projector shall display icons for queen, rook, bishop, and knight in four
-virtual squares outside the promoting player's home rank: beyond rank 1 for
-White and beyond rank 8 for Black. Capture-promotion source and destination
-files shall not move the choices to an a-file or h-file side edge. These
-virtual squares shall:
+In Offline and Lichess games, the projector shall display icons for queen,
+rook, bishop, and knight in four virtual squares outside the pawn's destination
+rank: beyond rank 8 for White and beyond rank 1 for Black. The camera shall
+observe the same rotated board edge for selection and confirmation.
+Capture-promotion source and destination files shall not move the choices to
+an a-file or h-file side edge. These virtual squares shall:
 
 - Form one extra rank immediately beyond the calibrated playing grid.
 - Use the calibrated square width and height at that edge.
@@ -952,13 +953,12 @@ virtual squares shall:
   therefore not independently significant.
 - Scale each icon to fit completely inside its virtual square without crossing
   an edge.
-- Orient every icon toward the physical player's viewing side, independently
-  of which home-rank edge contains the virtual rank. In Offline legal game
-  mode, the viewing side is White's calibrated starting side. In a Lichess
-  game, the viewing side is the configured local player's calibrated starting
-  side. An icon projected on the opposite edge shall therefore have the same
-  player-facing orientation as an icon projected on the player's own edge,
-  rather than being rotated toward the edge that contains it.
+- Orient each piece with its base toward the middle of the playing board
+  and its top toward the outside, for both colours and all four physical
+  promotion edges. Use the same orientation for the choice icons and
+  the selected-piece icon on the promotion destination, in Offline and
+  Lichess games. Choice locations and their camera occupancy regions do
+  not change.
 - Render the piece as a bright white filled silhouette. The glyph shall use
   substantially more illuminated area than a thin outlined chess symbol while
   remaining fully inside its virtual square.
@@ -991,6 +991,22 @@ the normal quiet-observation requirement shall still be satisfied before the
 projector turns black. This prevents an immediate choice or replacement from
 leaving promotion confirmation waiting indefinitely without allowing
 projector startup alone to trigger an evidence measurement.
+
+During Offline obstruction trial promotion, the board-edge gate shall stop
+counting a compact, stationary component contained in a single calibrated
+choice region or the promotion destination as a crossing. Motion and components
+extending beyond those regions still use the normal crossing rules. The
+ordinary quiet interval, black-frame choice measurement, and replacement
+verification still apply. During the Offline trial, projected-frame crossing
+evidence shall not indefinitely prevent a blackout: once the promotion regions
+settle, turn the projector black and require fresh frames and a clear edge gate
+before measuring. A blocked or stale frame shall not change the choice or
+complete the move. After each new provisional choice, allow one settled
+confirmation check even if the player moved during projector arming; an
+unchanged choice shall not trigger repeated blackouts without further activity.
+Ordinary moves and the installed Obstruction AI gate are unchanged. Record all
+four choice scores at each blackout measurement so
+an incorrect reading can be distinguished from a missed measurement.
 
 When authoritative game clocks are available, both edge clocks shall remain
 visible during promotion choices and promotion confirmation. Promotion

@@ -1278,6 +1278,8 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             "boardIlluminationPercent",
         )
         assert board_illumination is not None
+        clock_offset = dialog.findChild(QSpinBox, "projectorClockOffsetPercent")
+        assert clock_offset is not None
         if invocation == 0:
             assert (
                 level.value(),
@@ -1293,8 +1295,10 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
                 5,
             )
             assert board_illumination.value() == 20
+            assert clock_offset.value() == 0
             level.setValue(6)
             board_illumination.setValue(35)
+            clock_offset.setValue(75)
             color.setCurrentIndex(color.findData("black"))
             clock_limit.setCurrentIndex(clock_limit.findData(5400))
             clock_increment.setCurrentIndex(
@@ -1309,7 +1313,9 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             apply_button.click()
         else:
             assert board_illumination.value() == 35
+            assert clock_offset.value() == 75
             board_illumination.setValue(70)
+            clock_offset.setValue(125)
             level.setValue(2)
             color.setCurrentIndex(color.findData("random"))
             clock_enabled.setChecked(False)
@@ -1331,6 +1337,8 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
         == 35
     )
     assert window._board_illumination_percent == 35
+    assert window._settings.value("projector/clock_offset_percent", type=int) == 75
+    assert window._projector_window.clock_offset_percent == 75
     assert (
         window._settings.value("lichess/ai_clock_enabled", type=bool) is True
     )

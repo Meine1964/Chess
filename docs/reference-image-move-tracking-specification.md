@@ -208,6 +208,16 @@ normal relaxed castling threshold, and no unexplained strong residual. It
 shall then mark the king source and destination for red correction. This rule
 shall not classify an available legal castling signature as illegal, and
 incomplete or ambiguous multi-square changes shall remain unaccepted.
+In single-move legal tracking, this four-square pattern takes precedence over
+ordinary move matching (including destination inference). When a pattern for
+unavailable castling is present, wait for stable occupancy before resolving it:
+reject the king relocation if occupancy confirms both pieces moved; otherwise
+permit an ordinary king move to the rook's castling destination only if
+occupancy shows the rook still on its source and the king's castling
+destination empty. This keeps a completed illegal castle from being recorded
+as a legal adjacent king move, while allowing a genuine adjacent king move
+despite noisy scores on the other squares. Rejection must not advance the
+game or replace the accepted reference.
 
 ## 7. Runtime State Machine
 

@@ -186,12 +186,16 @@ def test_monitor_verifies_remapped_board_after_it_settles() -> None:
         stable_checks_after_remap=5,
     )
     verified_mappings: list[object] = []
+    status_messages: list[str] = []
     monitor.mapping_verified.connect(verified_mappings.append)
+    monitor.status_changed.connect(status_messages.append)
     monitor.configure(_result(), (200, 200))
     detection = _detection()
     black = np.full((100, 100, 3), 20, dtype=np.uint8)
     monitor.set_black()
     monitor._check_completed(monitor._generation, detection, black)
+    assert status_messages[-1].startswith("Camera grid verified;")
+    assert "Projector alignment was not checked" in status_messages[-1]
     monitor.set_selected_square(3, 3)
 
     moved = _detection(offset_x=8)
@@ -204,6 +208,7 @@ def test_monitor_verifies_remapped_board_after_it_settles() -> None:
     monitor._check_completed(monitor._generation, moved, aligned)
 
     assert len(verified_mappings) == 1
+    assert status_messages[-1].startswith("Camera grid and selected square verified;")
     np.testing.assert_allclose(
         verified_mappings[0].camera_grid,
         moved.grid_points,
@@ -429,6 +434,47 @@ _FRINGES = [f"fringe-{axis}-{step}" for axis in (0, 1) for step in range(4)]
 _STARTING_POSITION = frozenset(
     (row, column) for row in (0, 1, 6, 7) for column in range(8)
 )
+
+
+@pytest.mark.parametrize("projector_shift", [0.0, 4.0, None])
+def test_startup_checks_projector_even_when_camera_grid_matches(
+    projector_shift: float | None,
+) -> None:
+    original = _result()
+    live = _detection()
+    monitor, events, clock = _recovering_monitor(live, saved_result=original)
+
+    assert monitor.startup_verification_pending
+    assert _requested_patterns(events) == ["pattern"]
+    assert not events["checked"]
+    _drive_recovery(monitor, events, clock, live, live.grid_points, projector_shift)
+
+    assert not monitor.startup_verification_pending
+    assert not events["checked"]
+    if projector_shift is None:
+        assert not events["completed"]
+        assert events["failed"]
+        return
+    assert not events["failed"], events["failed"]
+    result, message, details, _images = events["completed"][0]
+    assert details["displacement_pixels"] == 0.0
+    if projector_shift == 0.0:
+        assert _requested_patterns(events) == [
+            "pattern", "inverse", "measure-pattern", "measure-inverse",
+        ]
+        assert result is original
+        assert details["mapping_changed"] is False
+        assert "saved mapping unchanged" in message
+    else:
+        assert _requested_patterns(events)[-2:] == ["verify-pattern", "verify-inverse"]
+        assert details["mapping_changed"] is True
+        assert "projector drift corrected" in message
+        assert details["verification"]["residual_square_fraction"] <= 0.1
+        np.testing.assert_allclose(
+            result.mapping.projector_grid,
+            _detection(offset_x=-projector_shift).grid_points,
+            atol=0.3,
+        )
 
 
 @pytest.mark.parametrize(
@@ -700,10 +746,3 @@ def test_recovery_scores_only_empty_squares_unless_too_few() -> None:
     many = frozenset((row, column) for row in range(7) for column in range(8))
     _monitor, events, _clock = _recovering_monitor(moved, occupied=many)
     assert events["requested"][0][1]["scored_squares"] == 64
-
-
-def test_small_startup_drift_is_accepted_without_recovery() -> None:
-    _monitor, events, _clock = _recovering_monitor(_detection(offset_x=1))
-
-    assert not events["requested"]
-    assert events["checked"] == [True]

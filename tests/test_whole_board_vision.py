@@ -147,7 +147,7 @@ def test_occupation_test_uses_post_settle_frames_and_projects_mapped_squares() -
         projector.close()
 
 
-def test_obstruction_test_projects_dot_at_the_oriented_h_file_midpoint() -> None:
+def test_obstruction_test_projects_hand_at_the_oriented_clock_midpoint() -> None:
     app = QApplication.instance() or QApplication([])
     frame, grid = camera_frame_and_grid()
     projector = ProjectorWindow()
@@ -168,10 +168,10 @@ def test_obstruction_test_projects_dot_at_the_oriented_h_file_midpoint() -> None
     try:
         dialog.start()
         baseline = projector.grab().toImage()
-        assert baseline.pixelColor(500, 340) != PROJECTED_FOREGROUND
+        assert baseline.pixelColor(140, 320) != PROJECTED_FOREGROUND
         dialog._step()
         model.predict.assert_not_called()
-        centres = ((500, 320), (320, 500), (140, 320), (320, 140))
+        centres = ((140, 320), (320, 140), (500, 320), (320, 500))
         for turns, centre in enumerate(centres):
             parent._board_quarter_turns = turns
             parent._latest_frame = frame.copy()

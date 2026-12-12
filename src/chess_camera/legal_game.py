@@ -164,8 +164,12 @@ class LegalGame:
             self.status,
         )
 
+    @property
+    def can_rollback(self) -> bool:
+        return bool(self._board.move_stack)
+
     def rollback(self) -> LegalMoveResult:
-        if not self._board.move_stack:
+        if not self.can_rollback:
             raise ValueError("No legal move is available to roll back.")
         move = self._board.pop()
         self._invalidate_signature_caches()

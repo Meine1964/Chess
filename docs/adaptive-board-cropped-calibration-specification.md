@@ -387,11 +387,21 @@ Every board-cropped failure shows an instruction that matches its category
   projector selection changes, the application loads the saved calibration
   for the selected projector and verifies it live with the alignment
   monitor, as described in `chess-piece-ui-tracking-specification.md`. While
-  that initial camera-grid check is pending, the configured idle board
+  the startup camera-grid and optical checks are pending, the idle board
   illumination is suppressed so levels up to 100% cannot erase the physical
   square contrast required for board detection. The configured illumination
-  is restored immediately after the live grid is verified or recovery
-  completes.
+  is restored when startup verification completes.
+- A matching live camera grid verifies the camera only. Startup also
+  projects the existing optical recovery patterns, even when the camera
+  grid matches. Previous dot validation does not count as a live check.
+  Mark projector alignment OK and resume gameplay only after optical
+  verification succeeds. An aligned mapping is not rewritten; a verified
+  correction replaces it through the normal recovery save path. If the
+  check fails, leave projection black and keep the saved calibration for
+  later recovery; report the failure without automatically starting Full
+  calibration. A selected-square check during gameplay reports only local
+  alignment. **Calibration > Validate calibration** still runs independent
+  dot validation.
 - Without a usable saved calibration, the application stays uncalibrated and
   the projector status says: "Not calibrated. Use Calibration > Full
   calibration." Board features stay disabled until a calibration succeeds.
@@ -468,9 +478,10 @@ fabricated validation measurements or zero-error metrics.
    a grid within one projector pixel of the true grid.
 9. Too few plane-consistent squares produce a calibration error that names
    the retained-square count.
-10. Startup loads and verifies the saved calibration and never starts a
-    calibration. Its initial camera-grid check suppresses idle board
-    illumination until verification succeeds. Without a saved calibration it
+10. Startup loads and optically verifies the saved calibration, even if the
+    camera grid matches, and never starts Full calibration. Startup suppresses
+    idle board illumination until verification succeeds. Without a saved
+    calibration it
     stays uncalibrated and points the player to Calibration > Full calibration.
 11. A Gray-code pair whose predicted-pattern agreement or contrast is too low
     is recaptured at most twice, and then fails with a message naming the
@@ -558,11 +569,11 @@ On the field image of the failed 35-piece startup, the fit verified 41 of the
 49 interior corners at 0.65 camera-pixel RMS. A hardware rerun of the
 complete calibration with that position confirmed it.
 
-Automatic startup calibration has been removed. Startup loads and verifies
-the saved calibration, or reports the "Not calibrated" status without a
-dialog. Automated tests confirm that a saved calibration is activated without
-live verification and with the occupied squares for camera-grid recovery,
-and that its absence leaves the app uncalibrated with no pop-up.
+Startup never runs Full calibration. It loads the saved mapping and starts
+optical verification using the saved occupied squares, or reports "Not
+calibrated" without a dialog. Automated tests cover an unchanged camera grid
+with an aligned, shifted, or missing optical response. Physical startup
+verification of these cases remains pending.
 
 The **Calibration > Focus and point camera** submenu (**Cropped to previous
 calibration...** and **Full screen (not cropped)...**) is implemented and

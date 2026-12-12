@@ -1829,10 +1829,11 @@ class _OfflineObstructionTrial:
 
     def observe(
         self, frame: ImageArray, grid: FloatArray, turns: int, *, collect_images: bool,
+        promotion_regions: FloatArray | None = None,
     ) -> tuple[bool, str, tuple[tuple[str, _TrialFrame], ...]]:
         if frame is self._previous_frame:
             return self._blocking, "", ()
-        active = self.detector.observe(frame, grid)
+        active = self.detector.observe(frame, grid, promotion_regions=promotion_regions)
         self._previous_frame = frame
         self._blocking = active or not self.detector.armed
         if self.model is None:
@@ -1982,7 +1983,9 @@ class WholeBoardVisionTools:
         else:
             self.window._projector_status.setText("Offline obstruction trial on; select Offline legal game.")
 
-    def observe_offline_trial(self, trial: _OfflineObstructionTrial) -> bool:
+    def observe_offline_trial(
+        self, trial: _OfflineObstructionTrial, *, promotion_regions: FloatArray | None = None,
+    ) -> bool:
         window = self.window
         frame = window._latest_frame
         calibration = window._calibration_result
@@ -1993,6 +1996,7 @@ class WholeBoardVisionTools:
             blocking, advisory, samples = trial.observe(
                 frame, grid, window._board_quarter_turns,
                 collect_images=self.collect_gameplay_obstruction,
+                promotion_regions=promotion_regions,
             )
         except (ValueError, RuntimeError, cv2.error) as error:
             trial.reset()

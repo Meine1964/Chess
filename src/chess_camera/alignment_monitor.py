@@ -1032,15 +1032,9 @@ class AlignmentMonitor(QObject):
         )
         displacement = float(np.max(displacements))
         if self._startup_verification_pending:
-            if (
-                displacement <= self._board_remap_threshold
-                and not self._camera_changed
-            ):
-                self._startup_verification_pending = False
-            else:
-                if self._output_mode == "black":
-                    self._begin_recovery(detection, frame, displacement)
-                return
+            if self._output_mode == "black":
+                self._begin_recovery(detection, frame, displacement)
+            return
         if displacement > self._board_remap_threshold:
             old_camera_grid = self._result.mapping.camera_grid
             try:
@@ -1093,14 +1087,14 @@ class AlignmentMonitor(QObject):
             self._geometry_failure_source = None
             self.camera_grid_checked.emit()
             self.status_changed.emit(
-                f"Alignment OK; board drift {displacement:.1f} px. "
-                "Projector drift will be checked on the next selected square."
+                f"Camera grid verified; board drift {displacement:.1f} px. "
+                "Projector alignment was not checked with output black."
             )
             return
 
         if self._selected_square is None or self._black_reference is None:
             self.status_changed.emit(
-                "Board alignment OK; waiting for a black reference before "
+                "Camera grid verified; waiting for a black reference before "
                 "projector verification."
             )
             return
@@ -1108,7 +1102,7 @@ class AlignmentMonitor(QObject):
             self._geometry_failure_count = 0
             self._geometry_failure_source = None
             self.status_changed.emit(
-                f"Alignment OK; board drift {displacement:.1f} px. "
+                f"Camera grid verified; board drift {displacement:.1f} px. "
                 "Projected-square verification skipped because the selected "
                 "square is occupied."
             )
@@ -1172,7 +1166,8 @@ class AlignmentMonitor(QObject):
         if was_remapped:
             self.mapping_verified.emit(self._result.mapping)
         self.status_changed.emit(
-            f"Alignment OK; board drift {displacement:.1f} px, projected "
+            f"Camera grid and selected square verified; "
+            f"board drift {displacement:.1f} px, projected "
             f"square error {error:.1f} px ({error_fraction:.1%})."
         )
 
@@ -1187,7 +1182,11 @@ class AlignmentMonitor(QObject):
         reason = (
             "camera-hardware-changed"
             if self._camera_changed
-            else "camera-grid-displaced"
+            else (
+                "camera-grid-displaced"
+                if displacement > self._board_remap_threshold
+                else "startup-projector-check"
+            )
         )
         self._recovery = _RecoveryState(
             detection=detection,
@@ -1228,6 +1227,11 @@ class AlignmentMonitor(QObject):
             return (
                 "The saved calibration belongs to a different camera; "
                 "projecting a verification pattern to recover the camera grid."
+            )
+        if state is not None and state.reason == "startup-projector-check":
+            return (
+                "The live camera grid matches; projecting a verification "
+                "pattern to check projector alignment."
             )
         displacement = 0.0 if state is None else state.displacement
         return (
@@ -1386,7 +1390,12 @@ class AlignmentMonitor(QObject):
         state.selected = selected
 
         try:
-            if selected.name == "camera_moved":
+            if state.reason == "startup-projector-check":
+                detection = state.detection
+                mapping = camera_moved_mapping(
+                    self._result.mapping, detection.grid_points,
+                )
+            elif selected.name == "camera_moved":
                 mapping = camera_moved_mapping(
                     self._result.mapping,
                     selected.camera_grid,
@@ -1586,11 +1595,16 @@ class AlignmentMonitor(QObject):
         refined: bool,
     ) -> None:
         state = self._recovery
-        if state is None or state.selected is None:
+        if state is None or state.selected is None or self._result is None:
             return
         selected = state.selected
         details = self._recovery_details(state, selected)
         details["refined"] = refined
+        startup_check = state.reason == "startup-projector-check"
+        mapping_changed = refined or not startup_check
+        details["mapping_changed"] = mapping_changed
+        if not mapping_changed:
+            result = self._result
         images = self._recovery_images(state)
         self._result = result
         self._tracker.reset(result.board_detection)
@@ -1610,7 +1624,14 @@ class AlignmentMonitor(QObject):
             if selected.name == "camera_moved"
             else "the board moved"
         )
-        if refined and state.verification is not None:
+        if startup_check and not mapping_changed:
+            message = "Startup projector alignment verified; saved mapping unchanged."
+        elif startup_check and state.verification is not None:
+            message = (
+                "Startup projector drift corrected; "
+                f"final check score {state.verification['score']:.2f}."
+            )
+        elif refined and state.verification is not None:
             message = (
                 f"Alignment recovered: re-measured after {description}; "
                 f"final check score {state.verification['score']:.2f}."

@@ -37,8 +37,8 @@ main window.
   if it passes the independent-session rollout checks. Restart the app to
   use a newly installed model. Failed checks leave gameplay unchanged.
 - **Test obstruction AI** runs the latest obstruction candidate against the
-  live camera and projects a white dot outside the midpoint of the h-file
-  edge when the model reports an obstruction.
+  live camera and projects a white hand between the projected clock positions
+  when the model reports an obstruction.
 - **Offline obstruction trial** uses board-edge motion instead of the AI
   veto in Offline legal game. It saves unlabelled reach images only if
   **Collect gameplay obstruction images** is on. The trial is off on
@@ -232,6 +232,12 @@ no message icon; Windows plays its alert sound according to that icon.
 **File > Settings...** shall open a modal settings dialog with:
 
 - **Devices:** camera and projector display selectors.
+- **Projector:** **Board illumination** and **Extra clock offset**. The
+  offset is measured outward from the default clock placement, from 0% to
+  400% of one local square width. It defaults to 0%, applies immediately on
+  Apply or OK, and persists across restarts. The projected clocks, timeout
+  flag, obstruction hand, and turn dot move together; the result keeps its
+  position. The offset does not expand the projector's visible area.
 - **Chess:** promotion mode with **Auto-queen** and
   **Select promoted piece** choices, plus **Automatically reset a detected
   starting position** and
@@ -280,10 +286,9 @@ after the user explicitly selects Offline mode to resolve the mismatch.
 
 The physical turn-indicator setting shall persist and default to enabled. When
 enabled during an active Offline or Lichess game, the projector shall show one
-white dot on the continuation of the h1-a8 diagonal: half a square beyond h1
-for White's turn and half a square beyond a8 for Black's turn. Board
-orientation shall transform those logical corners to their calibrated physical
-corners. The dot shall remain outside the calibrated 8x8 evidence area, shall
+white dot beside the active player's clock position, on its side toward the
+board midpoint. It shall follow the clock offset and board orientation.
+The dot shall remain outside the calibrated 8x8 evidence area, shall
 not block camera move processing, and shall remain steadily visible through
 move guidance, correction, reconciliation, promotion, blackout, settling, and
 other temporary gameplay projection modes. Those transitions shall never blink
@@ -305,7 +310,11 @@ live selector shall have no active replacement, and dependent operations shall
 remain unavailable. If that same device returns, the application may reattach
 to it automatically because the selected identity has not changed. Only an
 explicit user choice in Settings or an explicit camera command-line selector
-may replace the persisted identity.
+may replace the persisted identity. If the remembered projector is absent at
+startup, defer opening its output without showing a modal error. When Qt
+reports that same display, open the output in its normal black mode and load
+and verify the saved calibration without running calibration. Do not open any
+substitute display. Explicitly closing the projector cancels the deferred open.
 
 The Devices tab shall list the remembered camera and projector even while they
 are unavailable, label them as unavailable, and keep those entries selected.
