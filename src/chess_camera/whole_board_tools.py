@@ -60,6 +60,10 @@ from .obstruction_comparison import (
     describe_comparison,
     score_comparison,
 )
+from .obstruction_evaluation import (
+    OBSTRUCTION_CANDIDATES,
+    load_obstruction_workspace,
+)
 from .projector import DisplayMode
 from .projector_calibration import (
     CalibrationError,
@@ -91,6 +95,7 @@ _OBSTRUCTION_TEST_MODELS = OBSTRUCTION_MODEL_PATH.parent / "obstruction-detectio
 _CANDIDATE_FILENAME = "board-recognition.onnx"
 _EXPLORER_GEOMETRY = "vision/image_explorer_geometry"
 _BOARD_EVALUATION_WORKSPACE_SETTING = "vision/board_evaluation_workspace"
+_OBSTRUCTION_EVALUATION_WORKSPACE_SETTING = "vision/obstruction_evaluation_workspace"
 _BOARD_EVALUATION_MODELS = {
     "current-512": "Current CNN (512 x 512)",
     "residual": "Higher-resolution residual CNN",
@@ -98,6 +103,23 @@ _BOARD_EVALUATION_MODELS = {
     "mobilenet-v3-small": "MobileNetV3-Small",
     "current-384": "Current CNN (384 x 384)",
 }
+
+
+def evaluated_obstruction_model_options(settings: QSettings) -> dict[str, tuple[str, str]]:
+    selected = str(settings.value(_OBSTRUCTION_EVALUATION_WORKSPACE_SETTING, ""))
+    if not selected:
+        return {}
+    workspace = Path(selected)
+    if not workspace.is_dir():
+        raise ValueError("The Obstruction AI evaluation workspace is unavailable.")
+    _, rows = load_obstruction_workspace(workspace)
+    options = {}
+    for candidate, (report, row) in rows.items():
+        artifact = report.with_name(f"{candidate}.onnx")
+        if artifact.is_file() and artifact.with_suffix(".json").is_file():
+            label, jitter = OBSTRUCTION_CANDIDATES[candidate]
+            options[str(artifact.resolve())] = (f"{label} - {jitter} jitter", row["model_digest"])
+    return options
 _REVIEW_FILTERS = ("All images", "Unverified AI disagreements", "All AI disagreements")
 _REVIEW_PIECES: tuple[tuple[str, PieceCode, PieceCode], ...] = (
     ("King", "K", "k"),
@@ -2341,6 +2363,162 @@ class _ReachFrame:
     timestamp: str
 
 
+class _ObstructionEvaluationDialog(QDialog):
+    def __init__(self, tools: WholeBoardVisionTools) -> None:
+        super().__init__(tools.window)
+        self._tools = tools
+        self._settings = tools.window._settings
+        self._workspace: Path | None = None
+        self._reference: tuple[Path, dict[str, Any]] | None = None
+        self.setWindowTitle("Obstruction AI evaluation")
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
+        self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+        self.resize(1100, 480)
+        self._status = QLabel()
+        self._status.setWordWrap(True)
+        self._table = QTableWidget()
+        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._table.setWordWrap(True)
+        self._table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._table.verticalHeader().hide()
+        columns = (
+            ("Model", "Architecture and its evaluation status."),
+            ("Training jitter", "Small shifts and rotations added during training."),
+            ("False clears", "Called clear / labeled obstructed. Lower is better."),
+            ("False blocks", "Called obstructed or unknown / labeled clear. Lower is better."),
+            ("Unknown", "Uncertain results, on clear / obstructed images."),
+            ("Median / p95 (ms)", "Resize, normalization and inference. Camera rectification excluded."),
+            ("Action", "Train and score this row."),
+            ("Live test", "Run this evaluated model against the camera without installing it."),
+        )
+        self._table.setColumnCount(len(columns))
+        self._table.setRowCount(len(OBSTRUCTION_CANDIDATES) + 1)
+        for index, (title, definition) in enumerate(columns):
+            self._table.setHorizontalHeaderItem(index, QTableWidgetItem(title))
+            self._table.setItem(0, index, QTableWidgetItem(definition))
+        self._resize_rows_timer = QTimer(self)
+        self._resize_rows_timer.setSingleShot(True)
+        self._resize_rows_timer.timeout.connect(self._table.resizeRowsToContents)
+        self._table.horizontalHeader().sectionResized.connect(lambda *_: self._resize_rows_timer.start(0))
+        choose = QPushButton("Choose experiment workspace...")
+        choose.clicked.connect(self._choose_workspace)
+        self._evaluate_all = QPushButton("Evaluate all")
+        self._evaluate_all.clicked.connect(lambda: self._evaluate())
+        latest = QPushButton("Live test latest training candidate")
+        latest.clicked.connect(lambda: self._tools.test_obstruction())
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        controls = QHBoxLayout()
+        controls.addWidget(choose)
+        controls.addWidget(self._evaluate_all)
+        controls.addWidget(latest)
+        controls.addStretch()
+        controls.addWidget(close)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._status)
+        layout.addWidget(self._table)
+        layout.addLayout(controls)
+        stored = str(self._settings.value(_OBSTRUCTION_EVALUATION_WORKSPACE_SETTING, ""))
+        if stored:
+            self._workspace = Path(stored)
+        self._refresh()
+
+    def _choose_workspace(self) -> None:
+        selected = QFileDialog.getExistingDirectory(
+            self, "Choose an empty folder or an existing obstruction workspace",
+            str(self._workspace or Path.home()),
+        )
+        if not selected:
+            return
+        try:
+            directory = Path(selected).resolve()
+            if directory.is_relative_to(_PROJECT_ROOT):
+                raise ValueError("Choose a workspace outside the checkout.")
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, self.windowTitle(), str(error))
+            return
+        self._workspace = directory
+        self._settings.setValue(_OBSTRUCTION_EVALUATION_WORKSPACE_SETTING, str(directory))
+        self._refresh()
+
+    def _refresh(self) -> None:
+        workspace = self._workspace
+        self._reference = None
+        rows: dict[str, tuple[Path, dict[str, Any]]] = {}
+        available = False
+        status = "Choose an empty folder or a completed obstruction experiment workspace."
+        if workspace is not None:
+            try:
+                if not workspace.is_dir() or workspace.resolve().is_relative_to(_PROJECT_ROOT):
+                    raise ValueError("Choose an existing folder outside the checkout.")
+                self._reference, rows = load_obstruction_workspace(workspace)
+                available = True
+                status = str(workspace)
+                if self._reference is not None:
+                    settings = self._reference[1]
+                    status += (
+                        f"\nSeed {settings['seed']}; {settings['epochs']} epochs; batch {settings['batch_size']}; "
+                        f"{settings['device']}. Held-out labeled images, not a blind deployment test."
+                    )
+                if len({path for path, _ in rows.values()}) > 1:
+                    status += "\nTimings from separate runs are not directly comparable. Use Evaluate all for shared timing."
+            except (OSError, ValueError) as error:
+                self._reference = None
+                rows.clear()
+                status = f"Cannot open obstruction workspace: {error}"
+        self._status.setText(status)
+        self._evaluate_all.setEnabled(available)
+        for index, (candidate, (label, jitter)) in enumerate(OBSTRUCTION_CANDIDATES.items(), start=1):
+            result = rows.get(candidate)
+            if result is None:
+                values = (f"{label}\nNot evaluated", jitter.capitalize(), "-", "-", "-", "-")
+            else:
+                _, row = result
+                values = (
+                    label, jitter.capitalize(), f"{row['false_clears']} / {row['obstructed_images']}",
+                    f"{row['false_blocks']} / {row['clear_images']}",
+                    f"{row['unknown_clear']} / {row['unknown_obstructed']}",
+                    f"{row['median_ms']:.2f} / {row['p95_ms']:.2f}",
+                )
+            for column, value in enumerate(values):
+                self._table.setItem(index, column, QTableWidgetItem(value))
+            button = QPushButton("Evaluate")
+            button.setEnabled(available)
+            button.clicked.connect(lambda checked=False, name=candidate: self._evaluate(name))
+            self._table.setCellWidget(index, len(values), button)
+            live_test = QPushButton("Live test")
+            live_test.setEnabled(result is not None)
+            if result is not None:
+                report_path, row = result
+                artifact = report_path.with_name(f"{candidate}.onnx")
+                live_test.clicked.connect(
+                    lambda checked=False, path=artifact, digest=row["model_digest"]:
+                    self._tools.test_obstruction(path, expected_digest=digest)
+                )
+            self._table.setCellWidget(index, len(values) + 1, live_test)
+        self._table.resizeRowsToContents()
+
+    def _evaluate(self, candidate: str | None = None) -> None:
+        workspace = self._workspace
+        if workspace is None or not self._tools.board_experiment_ready(self.windowTitle(), automatic_setup=True):
+            return
+        directory = workspace / f"run-{time_ns()}-{uuid4().hex[:8]}"
+        args = ["-m", "scripts.experiment_obstruction_architectures", "--workspace", str(directory)]
+        if candidate is not None:
+            args.extend(("--candidate", candidate))
+        if self._reference is not None:
+            path, report = self._reference
+            args.extend(("--reference-report", str(path)))
+            for key, option in (
+                ("seed", "--seed"), ("epochs", "--epochs"), ("batch_size", "--batch-size"), ("device", "--device"),
+            ):
+                args.extend((option, str(report[key])))
+        job = _ExperimentProcess(self._tools.window, self.windowTitle(), args, directory / "report.json")
+        self._tools._run_board_experiment(job, automatic_setup=True)
+        self._refresh()
+
+
 class _GameplayObstruction:
     def __init__(self) -> None:
         self.detector = BoardEdgeActivityDetector(
@@ -2445,6 +2623,10 @@ class WholeBoardVisionTools:
     window: "CameraWindow"
     _reach_writer: ThreadPoolExecutor | None = None
     _obstruction_comparison: ObstructionComparison | None = None
+
+    @property
+    def obstruction_comparison_active(self) -> bool:
+        return self._obstruction_comparison is not None
 
     def __post_init__(self) -> None:
         self._diagnostic_dialog: QDialog | None = None
@@ -2557,6 +2739,9 @@ class WholeBoardVisionTools:
     def record_obstruction_comparison(self) -> None:
         window = self.window
         title = "Record obstruction comparison"
+        if window._obstruction_model_path:
+            QMessageBox.information(window, title, "Select Board-edge motion (legacy) in Settings first.")
+            return
         if self._obstruction_comparison is not None:
             window.statusBar().showMessage("An obstruction comparison is already recording.", 5000)
             return
@@ -2728,6 +2913,13 @@ class WholeBoardVisionTools:
         finally:
             dialog.deleteLater()
 
+    def show_obstruction_evaluation(self) -> None:
+        dialog = _ObstructionEvaluationDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _run_board_experiment(
         self, dialog: _ExperimentProcess, *, automatic_setup: bool = False,
     ) -> None:
@@ -2783,14 +2975,16 @@ class WholeBoardVisionTools:
             return
         self._run_live_test(title, lambda: OccupationTest(window, model))
 
-    def test_obstruction(self) -> None:
+    def test_obstruction(self, artifact: Path | None = None, *, expected_digest: str | None = None) -> None:
         title = "Test obstruction AI"
         window = self.window
         if window._calibration_result is None or window._latest_frame is None:
             QMessageBox.warning(window, title, "A live camera and active calibration are required.")
             return
         try:
-            model = _load_obstruction_test_model()
+            model = _load_obstruction_test_model() if artifact is None else ObstructionAiModel(artifact)
+            if expected_digest is not None and model.model_digest != expected_digest:
+                raise ValueError("The obstruction model no longer matches the evaluated result.")
         except (OSError, ValueError) as error:
             QMessageBox.warning(window, title, str(error))
             return
@@ -3035,7 +3229,7 @@ def install_vision_tools(window: "CameraWindow") -> WholeBoardVisionTools:
         tools.show_obstruction_explorer
     )
     menu.addAction("Train obstruction AI").triggered.connect(tools.train_obstruction)
-    menu.addAction("Test obstruction AI").triggered.connect(tools.test_obstruction)
+    menu.addAction("Obstruction AI evaluation...").triggered.connect(tools.show_obstruction_evaluation)
     menu.addAction("Record obstruction comparison...").triggered.connect(tools.record_obstruction_comparison)
     menu.addAction("Review obstruction comparison...").triggered.connect(tools.review_obstruction_comparison)
     menu.addSeparator()

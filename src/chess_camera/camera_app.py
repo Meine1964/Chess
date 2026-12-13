@@ -132,9 +132,16 @@ from .board_recognition import (
     load_playable_model,
 )
 from .offline_clock import OfflineClock, OfflineClockSnapshot
+from .obstruction_ai import (
+    OBSTRUCTION_MAX_OBSERVATION_GAP_MS,
+    ObstructionClearGate,
+    ObstructionDetector,
+    load_evaluated_obstruction_model,
+)
 from .whole_board_tools import (
     close_vision_tools,
     evaluated_board_model_options,
+    evaluated_obstruction_model_options,
     install_vision_tools,
     vision_discontinuity,
     vision_move_accepted,
@@ -179,6 +186,8 @@ _SETTINGS_APPLICATION = "ChessboardCamera"
 _CAMERA_SETTING = "camera/device_id"
 _BOARD_MODEL_PATH_SETTING = "vision/active_board_model_path"
 _BOARD_MODEL_DIGEST_SETTING = "vision/active_board_model_digest"
+_OBSTRUCTION_MODEL_PATH_SETTING = "vision/active_obstruction_model_path"
+_OBSTRUCTION_MODEL_DIGEST_SETTING = "vision/active_obstruction_model_digest"
 _CAMERA_NAME_SETTING = "camera/device_name"
 _PROJECTOR_SETTING = "projector/screen_name"
 _PROJECTOR_LABEL_SETTING = "projector/screen_label"
@@ -1564,6 +1573,20 @@ class CameraWindow(QMainWindow):
                 )
                 self._board_model_path = self._board_model_digest = ""
         self._occupancy_detector = BoardRecognitionDetector(model=selected_board_model)
+        self._obstruction_model_path = str(self._settings.value(_OBSTRUCTION_MODEL_PATH_SETTING, ""))
+        self._obstruction_ai: ObstructionDetector | None = None
+        self._obstruction_ai_gate = ObstructionClearGate()
+        self._obstruction_ai_observed_at: float | None = None
+        if self._obstruction_model_path:
+            try:
+                digest = str(self._settings.value(_OBSTRUCTION_MODEL_DIGEST_SETTING, ""))
+                model = load_evaluated_obstruction_model(Path(self._obstruction_model_path), digest)
+                self._obstruction_ai = ObstructionDetector(model)
+            except ValueError as error:
+                QTimer.singleShot(0, lambda message=str(error): _show_message(
+                    self, "Obstruction recognition model",
+                    f"{message}\n\nPhysical recognition is paused. Select a valid model or Board-edge motion in Settings.",
+                ))
         self._board_edge_activity_detector = BoardEdgeActivityDetector()
         self._obstruction_blocking = True
         self._obstruction_detected = False
@@ -2829,6 +2852,23 @@ class CameraWindow(QMainWindow):
             model_selector.addItem(f"Current model ({Path(active_model_path).stem})", active_model_path)
         model_selector.setCurrentIndex(model_selector.findData(active_model_path))
         chess_layout.addRow("Board Recognition model:", model_selector)
+        obstruction_selector = QComboBox()
+        obstruction_selector.setObjectName("obstructionRecognitionModel")
+        obstruction_selector.addItem("Board-edge motion (legacy)", "")
+        active_obstruction_path = getattr(self, "_obstruction_model_path", "")
+        try:
+            obstruction_options = evaluated_obstruction_model_options(self._settings)
+        except (OSError, ValueError) as error:
+            obstruction_options = {}
+            chess_layout.addRow(QLabel(f"Could not read evaluated obstruction models: {error}"))
+        if not obstruction_options:
+            obstruction_selector.setToolTip("Choose a completed workspace in Tools > Obstruction AI evaluation.")
+        for path, (label, _) in obstruction_options.items():
+            obstruction_selector.addItem(label, path)
+        if active_obstruction_path and obstruction_selector.findData(active_obstruction_path) < 0:
+            obstruction_selector.addItem(f"Saved model ({Path(active_obstruction_path).stem})", active_obstruction_path)
+        obstruction_selector.setCurrentIndex(obstruction_selector.findData(active_obstruction_path))
+        chess_layout.addRow("Obstruction recognition model:", obstruction_selector)
         promotion_mode = QComboBox()
         promotion_mode.addItem("Auto-queen", "auto-queen")
         promotion_mode.addItem(
@@ -2977,6 +3017,14 @@ class CameraWindow(QMainWindow):
                     self._select_board_recognition_model(model_path, digest)
                 except (OSError, ValueError) as error:
                     _show_message(self, "Board Recognition model", str(error))
+                    return False
+            obstruction_path = obstruction_selector.currentData()
+            if obstruction_path != getattr(self, "_obstruction_model_path", ""):
+                digest = obstruction_options[obstruction_path][1] if obstruction_path else ""
+                try:
+                    self._select_obstruction_model(obstruction_path, digest)
+                except (OSError, ValueError) as error:
+                    _show_message(self, "Obstruction recognition model", str(error))
                     return False
             selected_camera = camera_selector.currentData()
             camera_keys = [
@@ -3164,6 +3212,45 @@ class CameraWindow(QMainWindow):
         self._offline_resync_confirmation = None
         self._board_model_path = path
         self._board_model_digest = digest
+
+    def _select_obstruction_model(self, path: str, digest: str) -> None:
+        if (
+            self._vision_tools.board_operation_in_progress()
+            or self._vision_tools.obstruction_comparison_active
+            or self._pending_lichess_local_move is not None
+            or self._reconciliation_requested
+            or self._offline_restore_requested
+        ):
+            raise ValueError("Finish pending game, calibration, or diagnostic work, then apply again.")
+        detector = (
+            ObstructionDetector(load_evaluated_obstruction_model(Path(path), digest)) if path else None
+        )
+        previous_path = self._settings.value(_OBSTRUCTION_MODEL_PATH_SETTING, "")
+        previous_digest = self._settings.value(_OBSTRUCTION_MODEL_DIGEST_SETTING, "")
+        self._settings.setValue(_OBSTRUCTION_MODEL_PATH_SETTING, path)
+        self._settings.setValue(_OBSTRUCTION_MODEL_DIGEST_SETTING, digest)
+        self._settings.sync()
+        if self._settings.status() != QSettings.Status.NoError:
+            self._settings.setValue(_OBSTRUCTION_MODEL_PATH_SETTING, previous_path)
+            self._settings.setValue(_OBSTRUCTION_MODEL_DIGEST_SETTING, previous_digest)
+            raise OSError("Could not save the Obstruction recognition model selection.")
+        self._obstruction_model_path = path
+        self._obstruction_ai = detector
+        self._obstruction_ai_gate.reset()
+        self._obstruction_ai_observed_at = None
+        self._obstruction_baseline_deadline = None
+        self._obstruction_frame = self._latest_frame
+        self._obstruction_blocking = True
+        self._obstruction_detected = False
+        self._obstruction_crossing_started = None
+        self._obstruction_crossing_reported = False
+        self._vision_tools.gameplay_obstruction.reset()
+        self._occupancy_detector.reset_observations()
+        self._reference_move_tracker.reset_activity()
+        self._gameplay_confirmation_occupied_ui = None
+        self._latest_stable_occupied_ui = None
+        self._offline_resync_confirmation = None
+        self._update_obstruction_indicator()
 
     def _set_promotion_mode(self, mode: str) -> None:
         if mode not in ("auto-queen", "select-promoted-piece"):
@@ -4791,6 +4878,9 @@ class CameraWindow(QMainWindow):
         )
 
     def _request_obstruction_baseline_reset(self) -> None:
+        if self._obstruction_model_path:
+            self._projector_status.setText("The selected Obstruction AI has no baseline to reset.")
+            return
         self._obstruction_baseline_settling.reset()
         self._obstruction_baseline_deadline = monotonic() + _OBSTRUCTION_BASELINE_RESET_SECONDS
         self._obstruction_frame = self._latest_frame
@@ -4804,6 +4894,7 @@ class CameraWindow(QMainWindow):
         frame = self._latest_frame
         calibration = self._calibration_result
         deadline = self._obstruction_baseline_deadline
+        ai_selected = bool(self._obstruction_model_path)
         if (
             frame is None
             or calibration is None
@@ -4818,13 +4909,19 @@ class CameraWindow(QMainWindow):
                     "Obstruction baseline not reset: requires a calibrated live camera "
                     "and normal projector output."
                 )
-            if frame is None or calibration is None or not self._camera_geometry_ready:
+            if ai_selected:
+                self._obstruction_ai_gate.reset()
+                self._obstruction_ai_observed_at = None
+            elif frame is None or calibration is None or not self._camera_geometry_ready:
                 tools.gameplay_obstruction.reset()
             self._obstruction_frame = frame
             self._obstruction_blocking = True
             self._obstruction_detected = False
             self._obstruction_crossing_started = None
             self._obstruction_crossing_reported = False
+            return
+        if ai_selected:
+            CameraWindow._sample_obstruction_ai(self, frame, calibration.mapping.camera_grid)
             return
         if deadline is not None and monotonic() >= deadline:
             self._obstruction_baseline_deadline = None
@@ -4879,6 +4976,38 @@ class CameraWindow(QMainWindow):
                 },
                 include_images=True,
             )
+
+    def _sample_obstruction_ai(self, frame: ImageArray, grid: FloatArray) -> None:
+        gate = self._obstruction_ai_gate
+        now = monotonic()
+        previous = self._obstruction_ai_observed_at
+        if self._board_orientation_needs_detection or (
+            previous is not None and (now - previous) * 1000 > OBSTRUCTION_MAX_OBSERVATION_GAP_MS
+        ):
+            gate.reset()
+            self._obstruction_ai_observed_at = None
+            self._obstruction_blocking = True
+            self._obstruction_detected = False
+        if self._board_orientation_needs_detection:
+            self._obstruction_frame = frame
+            return
+        if frame is self._obstruction_frame:
+            return
+        self._obstruction_frame = frame
+        self._obstruction_ai_observed_at = now
+        detector = self._obstruction_ai
+        try:
+            if detector is None:
+                raise ValueError("Select an available Obstruction AI or Board-edge motion in Settings.")
+            result = detector.observe(frame, grid, self._board_quarter_turns)
+        except (ValueError, RuntimeError, cv2.error) as error:
+            gate.reset()
+            self._obstruction_blocking = True
+            self._obstruction_detected = False
+            self._projector_status.setText(f"Physical recognition paused: {error}")
+            return
+        self._obstruction_detected = result.decision == "obstructed"
+        self._obstruction_blocking = gate.observe(result.decision)
 
     def _timed_occupancy_tick(self) -> None:
         if self._exclusive_board_diagnostic_active:

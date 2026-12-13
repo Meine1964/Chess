@@ -675,10 +675,10 @@ The model:
 The initial model compares practical full-view resolutions and lightweight CNN
 backbones. Reducing the model input does not reduce the stored source asset.
 
-Obstruction AI controls whether board recognition is safe only after
-independent held-out evaluation meets the false-clear, false-obstructed, and
-latency thresholds. A failure, unavailable artifact, or uncertain result is
-not reported as confidently clear.
+Obstruction AI is not the default gate. The explicit evaluated-model
+selection in section 12.1 permits a live opt-in trial; default rollout still
+requires independent held-out evaluation. A failure, unavailable artifact,
+or uncertain result is not reported as confidently clear.
 
 ## 11. Training and evaluation
 
@@ -867,16 +867,45 @@ for a missing gameplay model.
 
 ### 12.1 Gameplay obstruction detection and collection
 
-Offline legal games and active Lichess games use board-edge motion
-automatically, including after restart, without an installed model.
-Board setup also uses the board-edge gate so its automatic starting-position
-reset does not depend on an installed Obstruction AI model.
+By default, Offline legal games, active Lichess games and Board setup
+use board-edge motion, including after restart, without an installed
+model. This default is listed as **Board-edge motion (legacy)**.
 Physical move recognition waits for the
 board-edge detector to arm, blocks during crossings and
 until three fresh no-crossing observations have elapsed, and otherwise retain the
 existing camera, orientation, projector, reference-settling and legal-move checks.
 Motion-detector failure pauses physical recognition rather than allowing
-it. Missing or failed advisory AI never blocks a move in either game mode.
+it. Missing or failed advisory AI never blocks a move when the legacy gate
+is selected.
+
+**Settings > Chess > Obstruction recognition model**, directly below Board
+Recognition, explicitly selects an evaluated Obstruction AI variant from the
+workspace selected in **Tools > Obstruction AI evaluation...**, or restores
+the legacy gate. Applying the setting persists the exact artifact path and
+digest and takes effect without a restart, mode change or Lichess disconnect.
+Pending game/calibration/diagnostic work can block the switch; a load or save
+failure leaves the previous selection active. An unavailable saved artifact
+is reported at startup and blocks physical recognition until the user picks a
+valid model or restores the legacy gate. Never silently fall back.
+
+When AI is selected, it is the sole obstruction gate in Offline, Lichess and
+Board setup, including starting-position and promotion checks. Use only
+fresh eligible calibrated images with resolved board orientation; piece-side
+inference can still follow the gate. `obstructed` and
+`unknown` block immediately. Reopen after three consecutive `clear`
+observations, resetting the streak on a gap over 150 ms, on ineligible
+observations, on an inference error, or when changing models. The projected
+hand reflects positive obstruction evidence, not uncertainty. Existing
+projection and legal-move verification still apply. The separate edge motion
+signals used for projection gestures are not a second gameplay gate.
+The evaluation table and live test never change the selected gate.
+
+Legacy baseline reset, edge-triggered reach capture, and recording an
+edge-versus-AI comparison use the legacy gate and are unavailable while the
+AI gate is selected. An in-progress comparison must finish before switching.
+Acceptance: selecting an AI never consults the legacy gate to accept a move;
+three fresh clear observations reopen it; uncertainty, stale observations,
+an invalid artifact and inference failure cannot authorize recognition.
 
 Sample obstruction independently of the move tracker on the camera update
 tick, before gameplay consumes the result. Only fresh calibrated frames in
@@ -1009,8 +1038,10 @@ report the actual recognition state.
 
 ### 12.3 Live obstruction test
 
-**Tools > Test obstruction AI** uses the latest published obstruction
-candidate, a calibrated live camera, and the selected calibrated projector.
+**Tools > Obstruction AI evaluation... > Live test** uses the chosen
+evaluated model, a calibrated live camera, and the selected calibrated
+projector. The dialog also offers **Live test latest training candidate**
+for the most recent manually trained candidate.
 It pauses gameplay and alignment in Board setup, runs inference on fresh
 full-view frames without the projected marker, and displays the model's
 decision and probability in the dialog. Only `obstructed` shows a white hand

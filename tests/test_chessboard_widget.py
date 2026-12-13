@@ -1037,7 +1037,7 @@ def test_main_commands_are_available_from_menus(
         "Collect obstruction images...",
         "Obstruction Image Explorer...",
         "Train obstruction AI",
-        "Test obstruction AI",
+        "Obstruction AI evaluation...",
         "Record obstruction comparison...",
         "Review obstruction comparison...",
         None,
@@ -1310,6 +1310,12 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
     )
     select_model = MagicMock()
     monkeypatch.setattr(window, "_select_board_recognition_model", select_model)
+    monkeypatch.setattr(
+        camera_app, "evaluated_obstruction_model_options",
+        lambda settings: {"obstruction.onnx": ("Obstruction trial", "obstruction-digest")},
+    )
+    select_obstruction = MagicMock()
+    monkeypatch.setattr(window, "_select_obstruction_model", select_obstruction)
     vision_tools = MagicMock()
     vision_tools.board_experiment_ready.return_value = False
     window._vision_tools = vision_tools
@@ -1385,6 +1391,10 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             model = dialog.findChild(QComboBox, "boardRecognitionModel")
             assert model is not None
             model.setCurrentIndex(model.findData("trial.onnx"))
+            obstruction_model = dialog.findChild(QComboBox, "obstructionRecognitionModel")
+            assert obstruction_model is not None
+            assert obstruction_model.currentText() == "Board-edge motion (legacy)"
+            obstruction_model.setCurrentIndex(obstruction_model.findData("obstruction.onnx"))
             buttons = dialog.findChild(QDialogButtonBox)
             assert buttons is not None
             apply_button = buttons.button(
@@ -1393,6 +1403,7 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             assert apply_button is not None
             apply_button.click()
             select_model.assert_called_once_with("trial.onnx", "digest")
+            select_obstruction.assert_called_once_with("obstruction.onnx", "obstruction-digest")
         else:
             assert board_illumination.value() == 35
             assert clock_offset.value() == 75

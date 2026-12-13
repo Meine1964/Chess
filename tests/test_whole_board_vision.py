@@ -2013,6 +2013,112 @@ def test_board_model_selection_updates_both_consumers_only_after_load(
     assert settings.value(camera_app._BOARD_MODEL_DIGEST_SETTING) == "digest"
 
 
+def test_obstruction_evaluation_loads_batch_report_and_runs_only_selected_arm(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    parent._settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    parent._settings.setValue(whole_board_tools._OBSTRUCTION_EVALUATION_WORKSPACE_SETTING, str(tmp_path))
+    report = tmp_path / "report.json"
+    report.write_text(json.dumps({
+        "schema_version": 1, "seed": 17, "epochs": 20, "batch_size": 8, "device": "directml",
+        "split": {"train": [], "validation": [], "test": []},
+        "results": [{
+            "candidate": "current-none", "false_clears": 1, "obstructed_images": 45,
+            "false_blocks": 2, "clear_images": 30, "unknown_clear": 1, "unknown_obstructed": 3,
+            "median_ms": 3.2, "p95_ms": 4.5, "model_digest": "a" * 64,
+        }],
+    }), encoding="utf-8")
+    (tmp_path / "current-none.onnx").touch()
+    (tmp_path / "current-none.json").touch()
+    assert whole_board_tools.evaluated_obstruction_model_options(parent._settings) == {
+        str((tmp_path / "current-none.onnx").resolve()): ("Current CNN - none jitter", "a" * 64),
+    }
+    tools = SimpleNamespace(
+        window=parent, board_experiment_ready=MagicMock(return_value=True), _run_board_experiment=MagicMock(),
+        test_obstruction=MagicMock(),
+    )
+    dialog = whole_board_tools._ObstructionEvaluationDialog(tools)
+    try:
+        assert dialog._table.item(1, 2).text() == "1 / 45"
+        assert "Not evaluated" in dialog._table.item(2, 0).text()
+        tools._run_board_experiment.assert_not_called()
+        tested = dialog._table.cellWidget(1, 7)
+        untested = dialog._table.cellWidget(2, 7)
+        assert isinstance(tested, QPushButton) and tested.isEnabled()
+        assert isinstance(untested, QPushButton) and not untested.isEnabled()
+        tested.click()
+        tools.test_obstruction.assert_called_once_with(tmp_path / "current-none.onnx", expected_digest="a" * 64)
+        button = dialog._table.cellWidget(2, 6)
+        assert isinstance(button, QPushButton)
+        button.click()
+        tools.board_experiment_ready.assert_called_once_with("Obstruction AI evaluation", automatic_setup=True)
+        call = tools._run_board_experiment.call_args
+        job = call.args[0]
+        assert call.kwargs == {"automatic_setup": True}
+        assert job._args[:3] == ["-m", "scripts.experiment_obstruction_architectures", "--workspace"]
+        assert job._args[4:8] == ["--candidate", "current-mild", "--reference-report", str(report)]
+        assert dialog._table.item(1, 2).text() == "1 / 45"
+    finally:
+        dialog.close()
+        app.processEvents()
+
+
+def test_obstruction_live_test_refuses_artifact_that_does_not_match_result(tmp_path, monkeypatch) -> None:
+    window = SimpleNamespace(_calibration_result=object(), _latest_frame=object())
+    tools = whole_board_tools.WholeBoardVisionTools.__new__(whole_board_tools.WholeBoardVisionTools)
+    tools.window = window
+    live_test = MagicMock()
+    model = MagicMock(model_digest="actual")
+    loader = MagicMock(return_value=model)
+    warning = MagicMock()
+    monkeypatch.setattr(tools, "_run_live_test", live_test)
+    monkeypatch.setattr(whole_board_tools, "ObstructionAiModel", loader)
+    monkeypatch.setattr(QMessageBox, "warning", warning)
+    artifact = tmp_path / "variant.onnx"
+
+    tools.test_obstruction(artifact, expected_digest="wrong")
+    warning.assert_called_once()
+    live_test.assert_not_called()
+    tools.test_obstruction(artifact, expected_digest="actual")
+    loader.assert_called_with(artifact)
+    live_test.assert_called_once()
+
+
+def test_obstruction_model_selection_persists_only_after_loading(tmp_path, monkeypatch) -> None:
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MagicMock()
+    window._settings = settings
+    window._vision_tools.board_operation_in_progress.return_value = False
+    window._vision_tools.obstruction_comparison_active = False
+    window._pending_lichess_local_move = None
+    window._reconciliation_requested = False
+    window._offline_restore_requested = False
+    window._obstruction_model_path = ""
+    model = object()
+    loader = MagicMock(side_effect=[ValueError("incompatible artifact"), model])
+    monkeypatch.setattr(camera_app, "load_evaluated_obstruction_model", loader)
+    path = str(tmp_path / "candidate.onnx")
+
+    with pytest.raises(ValueError, match="incompatible artifact"):
+        camera_app.CameraWindow._select_obstruction_model(window, path, "digest")
+    assert window._obstruction_model_path == ""
+    assert not settings.contains(camera_app._OBSTRUCTION_MODEL_PATH_SETTING)
+
+    camera_app.CameraWindow._select_obstruction_model(window, path, "digest")
+    assert window._obstruction_ai.model is model
+    assert window._obstruction_blocking
+    assert window._obstruction_frame is window._latest_frame
+    assert settings.value(camera_app._OBSTRUCTION_MODEL_PATH_SETTING) == path
+    assert settings.value(camera_app._OBSTRUCTION_MODEL_DIGEST_SETTING) == "digest"
+
+    camera_app.CameraWindow._select_obstruction_model(window, "", "")
+    assert window._obstruction_ai is None
+    assert settings.value(camera_app._OBSTRUCTION_MODEL_PATH_SETTING) == ""
+    assert loader.call_count == 2
+    window._toggle_lichess_connection.assert_not_called()
+    window._activate_board_setup_mode.assert_not_called()
+
+
 def test_board_evaluation_retains_pilot_results_without_installing_models(tmp_path) -> None:
     app = QApplication.instance() or QApplication([])
     parent = QWidget()

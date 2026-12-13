@@ -23,6 +23,29 @@ DEFAULT_MODEL_PATH = (
     Path(__file__).resolve().parents[2] / "models" / "obstruction-detection.onnx"
 )
 ObstructionDecision = Literal["clear", "obstructed", "unknown"]
+OBSTRUCTION_MAX_OBSERVATION_GAP_MS = 150
+
+
+class ObstructionClearGate:
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._clear_count = 0
+
+    def observe(self, decision: ObstructionDecision) -> bool:
+        if decision == "clear":
+            self._clear_count = min(self._clear_count + 1, 3)
+        else:
+            self.reset()
+        return self._clear_count < 3
+
+
+def load_evaluated_obstruction_model(path: Path, expected_digest: str) -> "ObstructionAiModel":
+    model = ObstructionAiModel(path)
+    if model.model_digest != expected_digest:
+        raise ValueError("The obstruction model no longer matches the evaluated result.")
+    return model
 
 
 @dataclass(frozen=True)

@@ -2273,6 +2273,7 @@ def test_obstruction_hand_requires_positive_detection(crossing: bool) -> None:
     from unittest.mock import MagicMock
 
     window = MagicMock()
+    window._obstruction_model_path = ""
     window._game_mode = "diagnostic"
     window._lichess_game_controller = None
     window._alignment_monitor.output_mode = "black"
@@ -2300,6 +2301,7 @@ def test_board_setup_obstruction_uses_edge_observations_without_ai(monkeypatch) 
     from unittest.mock import MagicMock
 
     window = MagicMock()
+    window._obstruction_model_path = ""
     window._game_mode = "diagnostic"
     window._lichess_game_controller = None
     window._alignment_monitor.output_mode = "black"
@@ -2342,6 +2344,61 @@ def test_board_setup_obstruction_uses_edge_observations_without_ai(monkeypatch) 
     assert observation.call_count == 5
 
 
+@pytest.mark.parametrize(
+    ("mode", "lichess"), [("offline-game", False), ("diagnostic", True), ("diagnostic", False)],
+)
+def test_selected_obstruction_ai_controls_gate_without_edge_veto(monkeypatch, mode, lichess) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.obstruction_ai import ObstructionClearGate, ObstructionResult
+
+    now = 0.0
+    monkeypatch.setattr("src.chess_camera.camera_app.monotonic", lambda: now)
+    window = MagicMock()
+    window._game_mode = mode
+    window._lichess_game_controller = object() if lichess else None
+    window._alignment_monitor.output_mode = "black"
+    window._calibrator.active = False
+    window._exclusive_board_diagnostic_active = False
+    window._board_orientation_needs_detection = False
+    window._calibration_result = SimpleNamespace(mapping=SimpleNamespace(camera_grid=object()))
+    window._obstruction_baseline_deadline = None
+    window._obstruction_model_path = "trial.onnx"
+    window._obstruction_frame = None
+    window._obstruction_ai_observed_at = None
+    window._obstruction_ai_gate = ObstructionClearGate()
+    window._vision_tools.observe_gameplay_obstruction.return_value = True
+    detector = window._obstruction_ai
+
+    def observe(decision, delay=0.1):
+        nonlocal now
+        now += delay
+        window._latest_frame = object()
+        detector.observe.return_value = ObstructionResult(decision, 0.5)
+        CameraWindow._sample_obstruction(window)
+        CameraWindow._sample_obstruction(window)
+        return CameraWindow._obstruction_blocks(window)
+
+    assert observe("clear")
+    assert observe("clear")
+    assert not observe("clear")
+    assert detector.observe.call_count == 3
+    assert observe("obstructed")
+    assert window._obstruction_detected
+    assert observe("unknown")
+    assert not window._obstruction_detected
+    assert observe("clear")
+    assert observe("clear")
+    assert observe("clear", delay=0.2)
+    assert observe("clear")
+    assert not observe("clear")
+    detector.observe.side_effect = ValueError("model failed")
+    assert observe("clear")
+    window._projector_status.setText.assert_called_with("Physical recognition paused: model failed")
+    window._vision_tools.observe_gameplay_obstruction.assert_not_called()
+
+
 @pytest.mark.parametrize("timeout", [False, True])
 def test_obstruction_baseline_reset_requires_fresh_stable_frames(
     monkeypatch: pytest.MonkeyPatch, timeout: bool,
@@ -2352,6 +2409,7 @@ def test_obstruction_baseline_reset_requires_fresh_stable_frames(
     now = 0.0
     monkeypatch.setattr("src.chess_camera.camera_app.monotonic", lambda: now)
     window = MagicMock()
+    window._obstruction_model_path = ""
     window._calibrator.active = False
     window._exclusive_board_diagnostic_active = False
     window._alignment_monitor.output_mode = "black"

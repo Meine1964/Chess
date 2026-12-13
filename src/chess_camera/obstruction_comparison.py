@@ -15,12 +15,15 @@ from typing import Literal, Sequence
 import cv2
 
 from .board_detector import FloatArray, ImageArray
-from .obstruction_ai import ObstructionAiModel, ObstructionDecision
+from .obstruction_ai import (
+    OBSTRUCTION_MAX_OBSERVATION_GAP_MS,
+    ObstructionAiModel,
+    ObstructionClearGate,
+    ObstructionDecision,
+)
 from .whole_board_data import canonical_board_image
 
 ReviewLabel = Literal["clear", "obstructed", "uncertain"]
-_MAX_CONTIGUOUS_MS = 150
-_AI_CLEAR_OBSERVATIONS = 3
 
 
 @dataclass(frozen=True)
@@ -35,7 +38,7 @@ class ComparisonFrame:
     def follows(self, previous: "ComparisonFrame") -> bool:
         return (
             self.number == previous.number + 1
-            and self.offset_ms - previous.offset_ms <= _MAX_CONTIGUOUS_MS
+            and self.offset_ms - previous.offset_ms <= OBSTRUCTION_MAX_OBSERVATION_GAP_MS
         )
 
 
@@ -179,14 +182,13 @@ def score_comparison(clip: ComparisonClip, labels: Sequence[ReviewLabel | None])
     if len(labels) != len(frames):
         raise ValueError("The review does not have one label per recorded frame.")
     ai_blocking: list[bool] = []
-    clear_streak = 0
+    gate = ObstructionClearGate()
     assessed_clear_ms = 0.0
     for index, frame in enumerate(frames):
         contiguous = index > 0 and frame.follows(frames[index - 1])
         if not contiguous:
-            clear_streak = 0
-        clear_streak = clear_streak + 1 if frame.ai_decision == "clear" else 0
-        ai_blocking.append(clear_streak < _AI_CLEAR_OBSERVATIONS)
+            gate.reset()
+        ai_blocking.append(gate.observe(frame.ai_decision))
         if contiguous and labels[index - 1] == labels[index] == "clear":
             assessed_clear_ms += frame.offset_ms - frames[index - 1].offset_ms
     processing = sorted(frame.processing_ms for frame in frames)

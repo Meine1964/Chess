@@ -25,7 +25,9 @@ main window.
   Evaluation does not select a gameplay model. **File > Settings > Chess >
   Board Recognition model** selects a loadable evaluated variant explicitly
   or restores the existing default, without leaving the current mode or
-  disconnecting Lichess. If pending game, calibration, or training work
+  disconnecting Lichess. **Obstruction recognition model**, directly below it,
+  uses an evaluated AI variant in all gameplay modes or restores the default
+  **Board-edge motion (legacy)** gate. If pending game, calibration, or training work
   blocks the switch, finish it and apply the selection again.
 - **Occupation Image Explorer...** is available only under Tools and opens the whole-board review window. It shows the
   canonical camera image beside the FEN-rendered board, permits FEN correction,
@@ -36,6 +38,9 @@ main window.
 - **Obstruction Image Explorer...** reviews and corrects stored obstruction
   labels. **Collect obstruction images...** captures operator-labelled clear
   or obstructed views without requiring a trained model.
+- **Obstruction AI evaluation...** compares architectures on the existing
+  reviewed still images. Evaluate one row or all rows; evaluation does not
+  activate a gameplay model. Opening the table does not start training.
 - **Record obstruction comparison...** records live edge and shadow AI
   decisions on the same board images. **Review obstruction comparison...**
   opens a saved clip to label individual frames or ranges and compare gate
@@ -54,10 +59,11 @@ main window.
   background and automatically install their respective model for gameplay
   if it passes the independent-session rollout checks. Restart the app to
   use a newly installed model. Failed checks leave gameplay unchanged.
-- **Test obstruction AI** runs the latest obstruction candidate against the
-  live camera and projects a white hand between the projected clock positions
-  when the model reports an obstruction.
-- Offline legal games and active Lichess games use board-edge motion for
+- **Live test** in **Obstruction AI evaluation...** runs the selected
+  evaluated model against the live camera. The dialog also offers
+  **Live test latest training candidate**. A white hand is projected between
+  the clocks when the tested model reports an obstruction.
+- By default, Offline legal games and active Lichess games use board-edge motion for
   obstruction detection without requiring a model. Gameplay reach images
   are saved only if **Collect gameplay obstruction images** is on.
 - Board-recognition data is stored in
