@@ -3095,7 +3095,7 @@ def test_browser_clocks_are_projected_without_changing_server_state(
 
     window._projector_window.set_edge_clocks.assert_called_once_with(
         "00:59.4", "1.02:03", board_quarter_turns=0,
-        result=None, expired_player=None, last_move=("black", notation),
+        result=None, expired_player=None, last_move=("black", notation), illegal_player=None,
     )
     reader.snapshot.assert_called_once()
     assert game.state is state
@@ -3279,6 +3279,7 @@ def test_time_forfeit_keeps_projected_clocks_and_replaces_turn_dots(
         result=projected_result,
         expired_player=expired_player,
         last_move=None,
+        illegal_player=None,
     )
 
 
@@ -3324,6 +3325,7 @@ def test_agreed_draw_keeps_stopped_projected_clocks_and_replaces_turn_dot(
         result="1/2-1/2",
         expired_player=None,
         last_move=None,
+        illegal_player=None,
     )
 
 
@@ -3368,6 +3370,7 @@ def test_resignation_keeps_stopped_projected_clocks_and_shows_result() -> None:
         result="0-1",
         expired_player=None,
         last_move=None,
+        illegal_player=None,
     )
 
 
@@ -4263,6 +4266,7 @@ def test_offline_clock_timeout_projects_result_and_expired_player() -> None:
         result="0-1",
         expired_player="white",
         last_move=None,
+        illegal_player=None,
     )
 
     game = window._legal_game
@@ -4442,6 +4446,22 @@ def test_illegal_relocation_projects_source_and_destination_red() -> None:
     window._board_widget.set_illegal_source.assert_called_once_with(move[0])
     window._project_illegal_move_correction.assert_called_once_with(move)
     assert window._last_rejected_move == move
+    assert CameraWindow._projected_illegal_move_player(window) == "black"
+    window._last_rejected_move = None
+    assert CameraWindow._projected_illegal_move_player(window) is None
+
+
+def test_lichess_illegal_move_label_only_applies_to_local_turn() -> None:
+    controller = LichessGameController("game1234", "startpos", "white", "Opponent")
+    controller.accept_server_history(())
+    illegal = ((6, 4), (3, 4))
+    legal = ((6, 4), (4, 4))
+
+    assert CameraWindow._illegal_lichess_move_player(controller, illegal) == "white"
+    assert CameraWindow._illegal_lichess_move_player(controller, legal) is None
+
+    controller.accept_server_history(("e2e4", "e7e5"))
+    assert CameraWindow._illegal_lichess_move_player(controller, illegal) is None
 
 
 def test_first_accepted_black_move_determines_offline_turn() -> None:

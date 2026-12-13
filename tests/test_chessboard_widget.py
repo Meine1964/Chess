@@ -1038,6 +1038,8 @@ def test_main_commands_are_available_from_menus(
         "Obstruction Image Explorer...",
         "Train obstruction AI",
         "Test obstruction AI",
+        "Record obstruction comparison...",
+        "Review obstruction comparison...",
         None,
         "Select board and piece set...",
         "Collect gameplay occupation images",
@@ -1263,6 +1265,7 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
         QSpinBox,
     )
 
+    from src.chess_camera import camera_app
     from src.chess_camera.camera_app import CameraWindow
     from src.chess_camera.projector import ProjectorWindow
 
@@ -1301,6 +1304,15 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             )
 
     window = SettingsTestWindow()
+    monkeypatch.setattr(
+        camera_app, "evaluated_board_model_options",
+        lambda settings: {"trial.onnx": ("Trial model", "digest")},
+    )
+    select_model = MagicMock()
+    monkeypatch.setattr(window, "_select_board_recognition_model", select_model)
+    vision_tools = MagicMock()
+    vision_tools.board_experiment_ready.return_value = False
+    window._vision_tools = vision_tools
     invocation = 0
 
     def interact(dialog: QDialog) -> int:
@@ -1370,6 +1382,9 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             clock_increment.setCurrentIndex(
                 clock_increment.findData(30)
             )
+            model = dialog.findChild(QComboBox, "boardRecognitionModel")
+            assert model is not None
+            model.setCurrentIndex(model.findData("trial.onnx"))
             buttons = dialog.findChild(QDialogButtonBox)
             assert buttons is not None
             apply_button = buttons.button(
@@ -1377,6 +1392,7 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             )
             assert apply_button is not None
             apply_button.click()
+            select_model.assert_called_once_with("trial.onnx", "digest")
         else:
             assert board_illumination.value() == 35
             assert clock_offset.value() == 75

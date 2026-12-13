@@ -415,8 +415,9 @@ def run(
         "torch_version": str(torch.__version__),
     }
     report = _read_object(report_path) if report_path.exists() else {"config": config, "arms": {}}
-    if report.get("config") != config:
-        raise ValueError("Repeating an interrupted seed requires its original designs, device, and revision.")
+    original_config = report.get("config")
+    if not isinstance(original_config, dict) or (original_config | {"revision": revision}) != config:
+        raise ValueError("Continuing Phase 2 requires its original seed, designs, device, and PyTorch version.")
     arms = report["arms"]
     if not arms.keys() <= expected or (report.get("status") == "complete" and arms.keys() != expected):
         raise ValueError("The existing training report does not match its configured arms.")
@@ -470,6 +471,10 @@ def run(
                 )
                 arms[name] = {
                     **result, "design": design, "arm": arm,
+                    "preparation_revision": revision,
+                    "training_revision": (
+                        pilot_manifest.get("revision") if result["stop_reason"] == "reused_pilot" else revision
+                    ),
                     "artifact": str(path.relative_to(workspace)), "onnx_sha256": metadata["onnx_sha256"],
                     "metadata_sha256": _digest(path.with_suffix(".json")),
                     "input_size": input_size(design), "input_preprocessing": "canonical crop, resized RGB CHW [0, 1]",

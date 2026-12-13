@@ -89,7 +89,8 @@ def test_initial_reuses_pilot_pair_and_repeat_uses_same_artifact_names(
     repeat = tmp_path / "repeat"
     monkeypatch.setattr(phase2, "ROOT", checkout)
     monkeypatch.setattr(phase2, "_directml_gpu", lambda: (torch.device("cpu"), "stub GPU"))
-    monkeypatch.setattr(phase2.subprocess, "check_output", lambda *args, **kwargs: "test revision")
+    revision = "original revision"
+    monkeypatch.setattr(phase2.subprocess, "check_output", lambda *args, **kwargs: revision)
     monkeypatch.setattr(phase2, "build_model", lambda *args, **kwargs: torch.nn.Linear(1, 1))
 
     partitions = {"validation_sessions": ["game-a", "game-b"], "reserved_test_sessions": ["blind"]}
@@ -126,7 +127,7 @@ def test_initial_reuses_pilot_pair_and_repeat_uses_same_artifact_names(
             "dataset": "synthetic", "checkpoint_version": 1, "seed": 17, "epochs": 20, "augmentation_seed": 18,
             "batch_size": 4, "updates_per_run": 20, "learning_rate": 0.001, "jitter": phase2.JITTER,
             "stress_transforms": phase2.STRESS, "occupancy_cutoffs": [0.45, 0.55], "colour_confidence": 0.80,
-            "partitions": partitions, "device": "pilot GPU",
+            "partitions": partitions, "device": "pilot GPU", "revision": "pilot revision",
             "training": {"captures": ["train"], "trusted_squares": 64, "fully_trusted_boards": 1},
             "validation": {"captures": ["game-a", "game-b"], "trusted_squares": 128, "fully_trusted_boards": 2},
         },
@@ -186,12 +187,25 @@ def test_initial_reuses_pilot_pair_and_repeat_uses_same_artifact_names(
     assert trained == [("residual", "mild", 17, 4, 24, 3)]
     assert evaluated == ["current-512-none", "residual-mild", "residual-mild"]
 
+    previous_report = json.loads((initial / phase2.REPORT).read_bytes())
+    revision = "new revision"
+    evaluate_board_candidate.run(initial, "multiscale-none")
+    continued = json.loads((initial / phase2.REPORT).read_bytes())
+    assert continued["config"] == previous_report["config"]
+    assert all(continued["arms"][name] == arm for name, arm in previous_report["arms"].items())
+    assert continued["arms"]["multiscale-none"]["training_revision"] == revision
+    assert continued["arms"]["multiscale-none"]["preparation_revision"] == revision
+    assert trained[-1] == ("multiscale", "none", 17, 4, 24, 3)
+    assert len(trained) == 2 and evaluated[-1] == "multiscale-none"
+
     path = phase2.run(initial, pilot_workspace=pilot, max_epochs=24, patience=3)
     initial_report = path.read_bytes()
     arms = json.loads(initial_report)["arms"]
     assert len(arms) == 10 and len(trained) == 8
     assert arms["current-512-none"]["selected"]["clean"] == clean
     assert arms["current-512-none"]["learning_curve"] is None
+    assert arms["current-512-none"]["training_revision"] == "pilot revision"
+    assert arms["current-512-none"]["preparation_revision"] == "original revision"
 
     repeat_report = phase2.run(repeat, initial_workspace=initial, seed=23, designs=("residual",))
     repeated = json.loads(repeat_report.read_bytes())["arms"]

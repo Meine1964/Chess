@@ -7,6 +7,7 @@ from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import cv2
 import numpy as np
 import pytest
 from PySide6.QtCore import QPoint, QProcess, QSettings, QTimer, Qt
@@ -577,6 +578,135 @@ def test_board_holdout_requires_confident_occupancy_and_colour(tmp_path) -> None
     passed, message = score_board(model, dataset, captures)
     assert not passed
     assert "colour coverage 0.0%" in message
+
+
+def test_obstruction_shadow_records_disagreements_without_changing_gate(tmp_path, monkeypatch) -> None:
+    frame, grid = camera_frame_and_grid()
+    model = MagicMock(model_digest="candidate", threshold=0.4, uncertainty=0.05)
+    model.predict.side_effect = [0.1, 0.9]
+    model.classify.side_effect = ["clear", "obstructed"]
+    directory = tmp_path / "clip"
+    clip = whole_board_tools.ObstructionComparison(directory, model, 100.0)
+    gate = MagicMock()
+    gate.observe.side_effect = [(True, ()), (False, ())]
+    tools = whole_board_tools.WholeBoardVisionTools.__new__(whole_board_tools.WholeBoardVisionTools)
+    tools.window = SimpleNamespace(
+        _latest_frame=frame,
+        _calibration_result=SimpleNamespace(mapping=SimpleNamespace(camera_grid=grid)),
+        _game_mode="offline-game",
+        _board_orientation_needs_detection=False,
+        _piece_side_orientation_needs_detection=False,
+        _board_quarter_turns=0,
+    )
+    tools.gameplay_obstruction = gate
+    tools.collect_gameplay_obstruction = False
+    tools._obstruction_comparison = clip
+    monkeypatch.setattr(whole_board_tools, "monotonic", lambda: 101.0)
+
+    try:
+        assert tools.observe_gameplay_obstruction()
+        tools.window._latest_frame = frame.copy()
+        assert not tools.observe_gameplay_obstruction()
+        for pending in clip._pending:
+            pending.result(timeout=5)
+        assert not clip.finish_if_ready(109.0)
+        assert not (directory / "comparison.json").exists()
+        assert clip.finish_if_ready(110.0)
+    finally:
+        clip.close(wait=True)
+
+    manifest = json.loads((directory / "comparison.json").read_text(encoding="utf-8"))
+    assert manifest["model_digest"] == "candidate"
+    assert [(row["edge_blocking"], row["ai_decision"]) for row in manifest["frames"]] == [
+        (True, "clear"), (False, "obstructed"),
+    ]
+    image = cv2.imread(str(directory / manifest["frames"][0]["image"]))
+    np.testing.assert_array_equal(image, canonical_board_image(frame, grid, 0))
+
+
+def test_obstruction_shadow_failure_does_not_publish_a_clip(tmp_path) -> None:
+    directory = tmp_path / "clip"
+    clip = whole_board_tools.ObstructionComparison(directory, MagicMock(), 100.0)
+    try:
+        with pytest.raises(ValueError, match="No eligible camera frames"):
+            clip.finish_if_ready(110.0)
+    finally:
+        clip.close(wait=True)
+    assert not (directory / "comparison.json").exists()
+
+
+def test_obstruction_score_separates_premature_clears_and_censored_withdrawals(tmp_path) -> None:
+    from src.chess_camera.obstruction_comparison import (
+        ComparisonClip,
+        ComparisonFrame,
+        score_comparison,
+    )
+
+    frames = (
+        ComparisonFrame(1, "0001.png", 0, False, "obstructed", 10),
+        ComparisonFrame(2, "0002.png", 100, True, "clear", 12),
+        ComparisonFrame(3, "0003.png", 200, True, "clear", 14),
+        ComparisonFrame(4, "0004.png", 300, True, "clear", 16),
+        ComparisonFrame(5, "0005.png", 400, True, "clear", 18),
+        ComparisonFrame(6, "0006.png", 500, True, "obstructed", 20),
+        ComparisonFrame(7, "0007.png", 600, True, "clear", 22),
+        ComparisonFrame(9, "0009.png", 700, False, "clear", 24),
+        ComparisonFrame(10, "0010.png", 800, False, "clear", 26),
+        ComparisonFrame(11, "0011.png", 1100, False, "clear", 28),
+        ComparisonFrame(12, "0012.png", 1200, False, "clear", 30),
+    )
+    clip = ComparisonClip(tmp_path, "digest", "model", frames)
+    score = score_comparison(clip, [
+        "obstructed", "clear", "clear", "clear", "clear", "obstructed",
+        "clear", "clear", "uncertain", "obstructed", None,
+    ])
+
+    assert (score.clear_frames, score.obstructed_frames, score.uncertain_frames, score.unreviewed_frames) == (
+        6, 3, 1, 1,
+    )
+    assert score.assessed_clear_ms == 300
+    assert score.edge.premature_clear_frames == 2
+    assert score.edge.false_block_ms == 300
+    assert score.edge.reopen_delays_ms == ()
+    assert score.edge.withdrawals_without_reopen == 2
+    assert score.ai.premature_clear_frames == 0
+    assert score.ai.false_block_ms == 200
+    assert score.ai.reopen_delays_ms == (200,)
+    assert score.ai.withdrawals_without_reopen == 1
+    assert score.ai_processing_p95_ms == 30
+
+
+def test_obstruction_review_dialog_labels_range_and_reopens_saved_review(tmp_path) -> None:
+    from src.chess_camera.obstruction_comparison import ComparisonClip
+
+    app = QApplication.instance() or QApplication([])
+    manifest = tmp_path / "comparison.json"
+    rows = []
+    for index in range(1, 4):
+        image = f"{index:04d}.png"
+        assert cv2.imwrite(str(tmp_path / image), np.full((24, 24, 3), 100, np.uint8))
+        rows.append({
+            "image": image, "offset_ms": index * 100, "edge_blocking": True,
+            "ai_decision": "clear", "processing_ms": 10,
+        })
+    document = {"schema_version": 1, "model_digest": "test", "frames": rows}
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    clip = ComparisonClip.load(manifest)
+    parent = QWidget()
+    dialog = whole_board_tools._ObstructionReviewDialog(clip, parent)
+    buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+    buttons["Mark range start"].click()
+    buttons["Next"].click()
+    buttons["Obstructed"].click()
+    buttons["Save review"].click()
+    dialog.close()
+    app.processEvents()
+
+    assert ComparisonClip.load(manifest).load_review() == ["obstructed", "obstructed", None]
+    assert json.loads(manifest.read_text(encoding="utf-8")) == document
+    manifest.write_text(json.dumps({**document, "model_digest": "different"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match"):
+        ComparisonClip.load(manifest).load_review()
 
 
 @pytest.mark.parametrize(
@@ -1836,10 +1966,22 @@ def test_board_model_selection_updates_both_consumers_only_after_load(
     tmp_path, monkeypatch,
 ) -> None:
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    lichess_connection = object()
+    game = object()
+    occupied = frozenset({(1, 0)})
     window = SimpleNamespace(
         _settings=settings,
         _board_model_path="",
         _board_model_digest="",
+        _game_mode="offline-game",
+        _lichess_worker=lichess_connection,
+        _lichess_game_controller=game,
+        _vision_tools=SimpleNamespace(board_operation_in_progress=lambda: False),
+        _pending_lichess_local_move=((1, 0), (2, 0)),
+        _reconciliation_requested=False,
+        _offline_restore_requested=False,
+        _latest_stable_occupied_ui=occupied,
+        _gameplay_confirmation_occupied_ui=occupied,
         _occupancy_detector=MagicMock(),
         _reference_move_tracker=MagicMock(),
     )
@@ -1847,15 +1989,26 @@ def test_board_model_selection_updates_both_consumers_only_after_load(
     load = MagicMock(side_effect=[ValueError("incompatible artifact"), predictor])
     monkeypatch.setattr(camera_app, "load_playable_model", load)
 
+    with pytest.raises(ValueError, match="apply the model selection again"):
+        camera_app.CameraWindow._select_board_recognition_model(window, "trial.onnx", "digest")
+    load.assert_not_called()
+    window._pending_lichess_local_move = None
+
     with pytest.raises(ValueError, match="incompatible artifact"):
         camera_app.CameraWindow._select_board_recognition_model(window, "trial.onnx", "digest")
     window._occupancy_detector.set_model.assert_not_called()
     window._reference_move_tracker.set_board_recognition_model.assert_not_called()
     assert window._board_model_path == ""
+    assert window._gameplay_confirmation_occupied_ui == occupied
 
     camera_app.CameraWindow._select_board_recognition_model(window, "trial.onnx", "digest")
     window._occupancy_detector.set_model.assert_called_once_with(predictor)
     window._reference_move_tracker.set_board_recognition_model.assert_called_once_with(predictor)
+    window._reference_move_tracker.reset_activity.assert_called_once_with()
+    assert window._gameplay_confirmation_occupied_ui is None
+    assert window._game_mode == "offline-game"
+    assert window._lichess_worker is lichess_connection
+    assert window._lichess_game_controller is game
     assert settings.value(camera_app._BOARD_MODEL_PATH_SETTING) == "trial.onnx"
     assert settings.value(camera_app._BOARD_MODEL_DIGEST_SETTING) == "digest"
 

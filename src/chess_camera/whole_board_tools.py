@@ -53,6 +53,13 @@ from .live_gameplay_telemetry import LiveGameplayTiming, query_live_gameplay
 from .model_installation import activate_gameplay_model
 from .obstruction_ai import DEFAULT_MODEL_PATH as OBSTRUCTION_MODEL_PATH
 from .obstruction_ai import ObstructionAiModel, ObstructionResult
+from .obstruction_comparison import (
+    ComparisonClip,
+    ObstructionComparison,
+    ReviewLabel,
+    describe_comparison,
+    score_comparison,
+)
 from .projector import DisplayMode
 from .projector_calibration import (
     CalibrationError,
@@ -202,6 +209,115 @@ class _CapturePhoto(QLabel):
                 self.contentsRect().size(), Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             ))
+
+
+class _ObstructionReviewDialog(QDialog):
+    def __init__(self, clip: ComparisonClip, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Review obstruction comparison")
+        self.resize(800, 700)
+        self._clip = clip
+        self._labels = clip.load_review()
+        self._saved_labels = self._labels.copy()
+        self._range_start: int | None = None
+        self._photo = _CapturePhoto()
+        self._status = QLabel()
+        self._position = QSpinBox()
+        self._position.setRange(1, len(clip.frames))
+        self._position.valueChanged.connect(self._display_frame)
+
+        navigation = QHBoxLayout()
+        for text, step in (("Previous", -1), ("Next", 1)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda checked=False, delta=step: self._step(delta))
+            navigation.addWidget(button)
+        navigation.addWidget(QLabel("Frame:"))
+        navigation.addWidget(self._position)
+        navigation.addWidget(QLabel(f"of {len(clip.frames)}"))
+        range_button = QPushButton("Mark range start")
+        range_button.clicked.connect(self._mark_range_start)
+        navigation.addWidget(range_button)
+        navigation.addStretch()
+
+        review = QHBoxLayout()
+        labels: tuple[ReviewLabel | None, ...] = ("clear", "obstructed", "uncertain", None)
+        for label in labels:
+            button = QPushButton(label.capitalize() if label else "Unreviewed")
+            button.clicked.connect(lambda checked=False, value=label: self._label(value))
+            review.addWidget(button)
+        review.addStretch()
+        for text, action in (
+            ("Save review", self._save), ("Show score", self._show_score), ("Close", self.reject),
+        ):
+            button = QPushButton(text)
+            button.clicked.connect(action)
+            review.addWidget(button)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Label only what is visible. To label a range, mark its start, go to its end, then choose a label."
+        ))
+        layout.addWidget(self._photo, 1)
+        layout.addWidget(self._status)
+        layout.addLayout(navigation)
+        layout.addLayout(review)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+        self._display_frame()
+
+    def _step(self, delta: int) -> None:
+        self._position.setValue(self._position.value() + delta)
+
+    def _display_frame(self) -> None:
+        frame = self._clip.frames[self._position.value() - 1]
+        photo = QPixmap(str(self._clip.directory / frame.image))
+        self._photo.set_photo(photo)
+        if photo.isNull():
+            QMessageBox.warning(self, self.windowTitle(), f"Could not read comparison image {frame.image}.")
+        self._show_frame_status()
+
+    def _show_frame_status(self) -> None:
+        index = self._position.value() - 1
+        label = self._labels[index] or "unreviewed"
+        offset = self._clip.frames[index].offset_ms / 1000
+        range_status = "" if self._range_start is None else f" · Range starts at frame {self._range_start + 1}"
+        self._status.setText(f"{offset:.3f} s · {label.capitalize()}{range_status}")
+
+    def _mark_range_start(self) -> None:
+        self._range_start = self._position.value() - 1
+        self._show_frame_status()
+
+    def _label(self, label: ReviewLabel | None) -> None:
+        index = self._position.value() - 1
+        start = index if self._range_start is None else self._range_start
+        for position in range(min(start, index), max(start, index) + 1):
+            self._labels[position] = label
+        self._range_start = None
+        self._show_frame_status()
+
+    def _save(self) -> None:
+        try:
+            self._clip.save_review(self._labels)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, self.windowTitle(), f"Could not save review: {error}")
+            return
+        self._saved_labels = self._labels.copy()
+        self._status.setText(f"{self._status.text()} · Review saved")
+
+    def _show_score(self) -> None:
+        message = QMessageBox(self)
+        message.setWindowTitle("Obstruction comparison score")
+        message.setTextFormat(Qt.TextFormat.PlainText)
+        message.setText(describe_comparison(self._clip, score_comparison(self._clip, self._labels)))
+        message.exec()
+
+    def reject(self) -> None:
+        if self._labels != self._saved_labels and QMessageBox.question(
+            self, self.windowTitle(), "Discard unsaved review changes?",
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) != QMessageBox.StandardButton.Discard:
+            return
+        super().reject()
 
 
 class ImageExplorer(QDialog):
@@ -2328,6 +2444,7 @@ def _save_reach_frames(
 class WholeBoardVisionTools:
     window: "CameraWindow"
     _reach_writer: ThreadPoolExecutor | None = None
+    _obstruction_comparison: ObstructionComparison | None = None
 
     def __post_init__(self) -> None:
         self._diagnostic_dialog: QDialog | None = None
@@ -2366,6 +2483,9 @@ class WholeBoardVisionTools:
         self._reach_write_timer = QTimer(self.window)
         self._reach_write_timer.setInterval(100)
         self._reach_write_timer.timeout.connect(self._finish_reach_write)
+        self._comparison_timer = QTimer(self.window)
+        self._comparison_timer.setInterval(100)
+        self._comparison_timer.timeout.connect(self._finish_obstruction_comparison)
         self.board_dataset.register_board(self.board_id)
         self.board_dataset.register_piece_set(
             self.piece_set_id,
@@ -2405,6 +2525,12 @@ class WholeBoardVisionTools:
             self.gameplay_obstruction.reset()
             window._projector_status.setText(f"Physical recognition paused: {error}")
             return True
+        comparison = self._obstruction_comparison
+        if comparison is not None and self._obstruction_comparison_available():
+            try:
+                comparison.observe(frame, grid, window._board_quarter_turns, blocking, monotonic())
+            except (OSError, ValueError, RuntimeError, cv2.error) as error:
+                self._end_obstruction_comparison(f"Obstruction comparison failed: {error}")
         if samples:
             self._finish_reach_write()
             if self._reach_write is not None:
@@ -2419,6 +2545,77 @@ class WholeBoardVisionTools:
                 )
                 self._reach_write_timer.start()
         return blocking
+
+    def _obstruction_comparison_available(self) -> bool:
+        window = self.window
+        return (
+            (window._game_mode == "offline-game" or window._lichess_game_controller is not None)
+            and not window._board_orientation_needs_detection
+            and not window._piece_side_orientation_needs_detection
+        )
+
+    def record_obstruction_comparison(self) -> None:
+        window = self.window
+        title = "Record obstruction comparison"
+        if self._obstruction_comparison is not None:
+            window.statusBar().showMessage("An obstruction comparison is already recording.", 5000)
+            return
+        if not self._obstruction_comparison_available() or window._calibration_result is None:
+            QMessageBox.information(window, title, "Start calibrated Offline or Lichess play first.")
+            return
+        folder = QFileDialog.getExistingDirectory(window, "Save obstruction comparison to", str(Path.home()))
+        if not folder:
+            return
+        try:
+            destination = Path(folder).resolve()
+            if destination.is_relative_to(_PROJECT_ROOT):
+                raise ValueError("Choose an output folder outside the checkout.")
+            model = _load_obstruction_test_model()
+            directory = destination / f"obstruction-comparison-{uuid4().hex[:12]}"
+            self._obstruction_comparison = ObstructionComparison(directory, model, monotonic())
+        except (OSError, ValueError, cv2.error) as error:
+            QMessageBox.warning(window, title, str(error))
+            return
+        self._comparison_timer.start()
+        window.statusBar().showMessage("Recording obstruction comparison for 10 seconds...")
+
+    def review_obstruction_comparison(self) -> None:
+        window = self.window
+        title = "Review obstruction comparison"
+        selected, _ = QFileDialog.getOpenFileName(window, title, str(Path.home()), "Comparison (comparison.json)")
+        if not selected:
+            return
+        try:
+            clip = ComparisonClip.load(Path(selected))
+            dialog = _ObstructionReviewDialog(clip, window)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(window, title, str(error))
+            return
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _finish_obstruction_comparison(self) -> None:
+        comparison = self._obstruction_comparison
+        if comparison is None:
+            return
+        try:
+            finished = comparison.finish_if_ready(monotonic())
+        except (OSError, ValueError, RuntimeError, cv2.error) as error:
+            self._end_obstruction_comparison(f"Obstruction comparison failed: {error}")
+        else:
+            if finished:
+                self._end_obstruction_comparison(f"Obstruction comparison saved to {comparison.directory}")
+
+    def _end_obstruction_comparison(self, message: str, *, wait: bool = False) -> None:
+        comparison = self._obstruction_comparison
+        if comparison is not None:
+            comparison.close(wait=wait)
+        self._obstruction_comparison = None
+        self._comparison_timer.stop()
+        self.window.statusBar().showMessage(message, 15000)
+        self.window._record_runtime_diagnostic("obstruction-comparison", message)
 
     def _report_reach_capture(self, message: str) -> None:
         self.window._projector_status.setText(message)
@@ -2471,9 +2668,9 @@ class WholeBoardVisionTools:
     def train_obstruction(self) -> None:
         self._train("obstruction")
 
-    def board_experiment_ready(self, title: str, *, automatic_setup: bool = False) -> bool:
+    def board_operation_in_progress(self) -> bool:
         window = self.window
-        busy = (
+        return (
             window._lichess_submission_thread is not None
             or window._lichess_ai_creation_thread is not None
             or window._lichess_game_action_thread is not None
@@ -2483,6 +2680,10 @@ class WholeBoardVisionTools:
             or window._pending_promotion_selection is not None
             or (self._training_dialog is not None and self._training_dialog._running)
         )
+
+    def board_experiment_ready(self, title: str, *, automatic_setup: bool = False) -> bool:
+        window = self.window
+        busy = self.board_operation_in_progress()
         if automatic_setup:
             if not busy:
                 return True
@@ -2791,6 +2992,8 @@ class WholeBoardVisionTools:
         window.statusBar().showMessage("Occupation error saved for review.", 5000)
 
     def close(self) -> None:
+        if self._obstruction_comparison is not None:
+            self._end_obstruction_comparison("Obstruction comparison cancelled during shutdown.", wait=True)
         if self._reach_writer is not None:
             self._reach_writer.shutdown(wait=True)
             self._finish_reach_write()
@@ -2833,6 +3036,8 @@ def install_vision_tools(window: "CameraWindow") -> WholeBoardVisionTools:
     )
     menu.addAction("Train obstruction AI").triggered.connect(tools.train_obstruction)
     menu.addAction("Test obstruction AI").triggered.connect(tools.test_obstruction)
+    menu.addAction("Record obstruction comparison...").triggered.connect(tools.record_obstruction_comparison)
+    menu.addAction("Review obstruction comparison...").triggered.connect(tools.review_obstruction_comparison)
     menu.addSeparator()
     menu.addAction("Select board and piece set...").triggered.connect(
         tools.select_equipment

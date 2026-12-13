@@ -191,6 +191,15 @@ frozen split, review masks, and original stress transforms:
 This shortcut does not overwrite an existing manifest. Canonical captures
 without grids support accuracy and partial timing, not a speed recommendation.
 
+A Git revision change does not prevent preparing a missing variant in an
+existing workspace. Interrupted Phase 2 variants restart from initialization;
+they do not continue from a partially trained checkpoint. The frozen split,
+training settings, device, and completed artifact digest checks still apply.
+The report keeps the initial workspace revision and records the preparation
+and training revisions for newly completed variants. Older entries retain
+their original provenance: the initial report revision for Phase 2 training,
+or the original pilot manifest revision for reused checkpoints.
+
 Open **Tools > Board Recognition evaluation...**, choose the workspace, and select
 **Evaluate all**. The same benchmark runs from the command line:
 
@@ -403,12 +412,20 @@ cells individually. Timings without rectification cannot rank full-board speed.
   configuration changes, mark the affected results stale and exclude them
   from current rankings.
 - **Settings > Chess > Board Recognition model** lets the user explicitly
-  select any installed, evaluated, loadable model between games. Show the
-  active model and provide a return to the existing default. Persist a
-  successful selection; if loading fails, report the error and keep the
-  current selection. Both occupancy and colour consumers must use the
-  selected model, including its declared input size. Training and
-  evaluation never switch the gameplay model automatically.
+  select any installed, evaluated, loadable model in Board setup, Offline
+  play, or while connected to Lichess, including during an active game.
+  Applying the selection must preserve the current mode, Lichess connection,
+  accepted game position, and accepted camera reference. Pending game
+  operations (such as a Lichess move submission or promotion selection),
+  calibration, and exclusive diagnostic or training work block the switch
+  with a retry message, not a request to change modes.
+  Show the active model and provide a return to the existing default. Persist
+  a successful selection; if loading or saving fails, report the error and
+  keep the current selection. Both occupancy and colour consumers must use the
+  selected model, including its declared input size. Restart provisional
+  observations rather than carrying decisions from the previous predictor
+  into the new one. Training and evaluation never switch the gameplay model
+  automatically; evaluation retains its separate play-pausing behavior.
 
 ### Selection rule
 

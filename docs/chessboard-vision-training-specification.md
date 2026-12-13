@@ -917,6 +917,78 @@ projection gaps and stale frames, sustained-crossing diagnostics, promotion
 blackout checks, and reach capture with or without an advisory candidate.
 Verification on the physical board after restart remains pending.
 
+#### Obstruction AI shadow trial
+
+**Tools > Record obstruction comparison...** records one ten-second clip
+from the live gameplay observation path. It can start in Offline play or in
+active Lichess play without pausing or disconnecting. It uses the latest
+diagnostic Obstruction AI candidate, not an installed gameplay model. The
+board-edge gate remains authoritative, and its decisions are sampled whether
+blocking or clear, independently of automatic training-image collection.
+Only fresh eligible frames are recorded. The operator chooses an output
+folder outside the checkout; each clip has its own subfolder.
+
+The clip records the lossless canonical images and a `comparison.json` with
+relative frame times, the live gate's blocking decision, AI probability and
+decision, camera-to-decision processing time (rectification, preprocessing
+and inference, excluding queue and write time), candidate digest, and the
+count of observations skipped because the bounded background writer was
+busy. A failure is reported and does not publish a completed manifest or
+change gameplay. These are comparison clips, not automatically labelled
+training data. The clips contain camera images of the board area.
+
+Review complete sequences, including ordinary play, unobstructed scenes
+where the current gate gets stuck, and actual hand crossings. Reserve whole
+sessions for held-out testing; never treat either detector as ground truth.
+Compare premature clears, false-block time, and hand-withdrawal-to-reopen
+latency. Do not infer reopening times across dropped frames or observation
+gaps. Trial an AI-controlled gate only after this comparison, as a separate
+opt-in change; the edge gate must not remain a second veto in that trial.
+
+#### Reviewing and scoring a comparison
+
+- **Tools > Review obstruction comparison...** opens an existing completed
+  `comparison.json` without running either detector or affecting play. Review
+  the recorded frames individually or label an inclusive range. Label the
+  physical view `clear`, `obstructed`, or `uncertain` (cannot tell); untouched
+  frames are unreviewed. A frame's detector outputs are hidden while reviewing.
+  Never derive review labels from the detector output or the board state.
+- **Save review** writes `review.json` beside the clip, atomically, tied to the
+  exact manifest digest. Reopening restores the saved labels. **Show score**
+  uses the current labels, including edits not yet saved, and identifies results
+  as one clip for one candidate. Do not edit the manifest, images, training
+  dataset, or installed model. Report malformed files, missing images, digest
+  mismatches and write errors. A failed save must not overwrite the old review.
+- Compare the recorded edge decisions with a replayed AI gate. Start blocked,
+  block immediately on `obstructed` or `unknown`, and reopen on the third
+  consecutive `clear`. Reset that count across a dropped observation (a gap in
+  the numeric image names) or a timestamp gap over 150 ms, a conservative
+  cutoff for the nominal 100 ms observation tick. Unreviewed and uncertain
+  labels are not evidence, but do not change the replay of the AI's decisions.
+- Report review coverage; premature clear frames per reviewed obstructed
+  frame; and estimated false-block time per assessed clear time. Count a time
+  interval only between contiguous frames both reviewed clear, using the
+  decision at its start. For reopening delay, begin at the first reviewed clear
+  frame immediately after a contiguous reviewed obstructed frame. Count an
+  already-open gate as zero delay. Follow only the same uninterrupted run of
+  reviewed clear frames. Report the number with a measured reopening,
+  median/max of those delays, and the number with no observed reopening.
+  A clip that starts clear can still measure false blocking, but not
+  withdrawal delay until a withdrawal is actually observed. Show `not
+  measured` where there is no denominator or no measured delay. Report AI
+  processing p95 separately; it is not reopening or move-recognition latency.
+- Acceptance: conflicting detector outputs do not alter gameplay or review
+  labels; persisted reviews survive reopening; missing, dropped and uncertain
+  observations do not inflate duration or create an apparent reopening; an
+  always-blocking detector scores poorly on reviewed clear time and never
+  reports a quick reopening just because a clip ends. No threshold or gate is
+  promoted by the scorecard. Live comparisons still require physical captures.
+
+The recorder and reviewer are implemented. Automated tests cover conflicting
+detector decisions without a gameplay change, review persistence and manifest
+identity, and scoring across missing and uncertain observations. The live AI
+gate is not part of this implementation.
+
 ### 12.2 Live occupation test
 
 **Tools > Test occupation AI** requires a published candidate, active

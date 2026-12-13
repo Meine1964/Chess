@@ -24,7 +24,9 @@ main window.
   alone does not change play.
   Evaluation does not select a gameplay model. **File > Settings > Chess >
   Board Recognition model** selects a loadable evaluated variant explicitly
-  or restores the existing default.
+  or restores the existing default, without leaving the current mode or
+  disconnecting Lichess. If pending game, calibration, or training work
+  blocks the switch, finish it and apply the selection again.
 - **Occupation Image Explorer...** is available only under Tools and opens the whole-board review window. It shows the
   canonical camera image beside the FEN-rendered board, permits FEN correction,
   and lets the reviewer include or exclude individual squares from training.
@@ -34,6 +36,10 @@ main window.
 - **Obstruction Image Explorer...** reviews and corrects stored obstruction
   labels. **Collect obstruction images...** captures operator-labelled clear
   or obstructed views without requiring a trained model.
+- **Record obstruction comparison...** records live edge and shadow AI
+  decisions on the same board images. **Review obstruction comparison...**
+  opens a saved clip to label individual frames or ranges and compare gate
+  behavior. Neither command changes which detector controls play.
 - **Select board and piece set...** stores independent positive numeric
   identities for the active physical board and piece set.
 - **Automatic capture interval...** configures the number of accepted player

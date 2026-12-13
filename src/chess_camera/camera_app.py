@@ -1709,6 +1709,7 @@ class CameraWindow(QMainWindow):
         self._illegal_correction_projection_active = False
         self._illegal_correction_blackout_pending = False
         self._illegal_correction_generation = 0
+        self._illegal_move_clock_player: PlayerColor | None = None
         self._illegal_correction_physical_squares: (
             tuple[tuple[int, int], ...]
         ) = ()
@@ -2971,8 +2972,6 @@ class CameraWindow(QMainWindow):
         def apply_values() -> bool:
             model_path = model_selector.currentData()
             if model_path != getattr(self, "_board_model_path", ""):
-                if not self._vision_tools.board_experiment_ready("Board Recognition model"):
-                    return False
                 digest = model_options[model_path][1] if model_path else ""
                 try:
                     self._select_board_recognition_model(model_path, digest)
@@ -3137,6 +3136,16 @@ class CameraWindow(QMainWindow):
         self._settings.sync()
 
     def _select_board_recognition_model(self, path: str, digest: str) -> None:
+        if (
+            self._vision_tools.board_operation_in_progress()
+            or self._pending_lichess_local_move is not None
+            or self._reconciliation_requested
+            or self._offline_restore_requested
+        ):
+            raise ValueError(
+                "Finish the pending game, calibration, or diagnostic work, "
+                "then apply the model selection again."
+            )
         model = load_playable_model(Path(path) if path else None, digest)
         previous_path = self._settings.value(_BOARD_MODEL_PATH_SETTING, "")
         previous_digest = self._settings.value(_BOARD_MODEL_DIGEST_SETTING, "")
@@ -3149,6 +3158,10 @@ class CameraWindow(QMainWindow):
             raise OSError("Could not save the Board Recognition model selection.")
         self._occupancy_detector.set_model(model)
         self._reference_move_tracker.set_board_recognition_model(model)
+        self._reference_move_tracker.reset_activity()
+        self._latest_stable_occupied_ui = None
+        self._gameplay_confirmation_occupied_ui = None
+        self._offline_resync_confirmation = None
         self._board_model_path = path
         self._board_model_digest = digest
 
@@ -5698,6 +5711,7 @@ class CameraWindow(QMainWindow):
                 self._last_projected_lichess_uci = None
             self._reference_move_tracker.reset_activity()
             self._last_rejected_move = update.correction_moves[-1]
+            self._illegal_move_clock_player = None
             self._board_widget.set_illegal_source(None)
             self._board_widget.set_guidance_move(None)
             self._board_widget.set_reconciliation_squares(
@@ -5745,6 +5759,7 @@ class CameraWindow(QMainWindow):
                 self,
                 update.move,
             )
+            self._illegal_move_clock_player = correction_game.status.turn
             self._piece_status.setText(
                 _illegal_correction_message(update.move, correction_game)
             )
@@ -5757,6 +5772,11 @@ class CameraWindow(QMainWindow):
             correction_game = CameraWindow._offline_correction_game(
                 self,
                 update.move,
+            )
+            self._illegal_move_clock_player = (
+                correction_game.status.turn
+                if lichess_controller is None
+                else CameraWindow._illegal_lichess_move_player(lichess_controller, update.move)
             )
             self._piece_status.setText(
                 _illegal_correction_message(update.move, correction_game)
@@ -5914,6 +5934,7 @@ class CameraWindow(QMainWindow):
                     telemetry.discard()
                 self._reference_move_tracker.reset_activity()
                 self._last_rejected_move = update.move
+                self._illegal_move_clock_player = offline_move_game.status.turn
                 self._board_widget.set_illegal_source(source)
                 self._piece_status.setText(
                     _illegal_correction_message(
@@ -6908,6 +6929,7 @@ class CameraWindow(QMainWindow):
             return
         self._reference_move_tracker.reset_activity()
         self._last_rejected_move = move
+        self._illegal_move_clock_player = None
         self._board_widget.set_illegal_source(move[0])
         message = (
             f"Lichess did not accept {square_name(move[0])}-"
@@ -6944,6 +6966,7 @@ class CameraWindow(QMainWindow):
             f"The outcome of Lichess move {uci} is uncertain. {reason}"
         )
         self._last_rejected_move = move
+        self._illegal_move_clock_player = None
         self._board_widget.set_illegal_source(move[0])
         self._piece_status.setText(synchronization.message)
         self._lichess_sync_status.setText(synchronization.message)
@@ -7510,6 +7533,18 @@ class CameraWindow(QMainWindow):
                 "restored."
             )
 
+    @staticmethod
+    def _illegal_lichess_move_player(
+        controller: LichessGameController,
+        move: tuple[tuple[int, int], tuple[int, int]],
+    ) -> PlayerColor | None:
+        signatures = controller.local_move_signatures
+        if signatures and all(
+            (signature.source, signature.destination) != move for signature in signatures
+        ):
+            return controller.physical_turn
+        return None
+
     def _reject_unconfirmed_lichess_move(
         self,
         move: tuple[tuple[int, int], tuple[int, int]],
@@ -7518,6 +7553,11 @@ class CameraWindow(QMainWindow):
         self._reference_move_tracker.reset_activity()
         self._board_widget.set_guidance_move(None)
         self._last_rejected_move = move
+        self._illegal_move_clock_player = (
+            CameraWindow._illegal_lichess_move_player(controller, move)
+            if controller is not None
+            else None
+        )
         self._board_widget.set_illegal_source(move[0])
         expected = (
             None if controller is None else controller.expected_signature
@@ -9909,6 +9949,11 @@ class CameraWindow(QMainWindow):
             self._offline_clock.accept_move(self._legal_game.status.turn)
         self._persist_offline_clock()
 
+    def _projected_illegal_move_player(self) -> PlayerColor | None:
+        if getattr(self, "_last_rejected_move", None) is None:
+            return None
+        return self._illegal_move_clock_player
+
     def _refresh_offline_clock_display(self) -> None:
         if not hasattr(self, "_offline_clock_panel"):
             return
@@ -9966,6 +10011,7 @@ class CameraWindow(QMainWindow):
             ),
             expired_player=snapshot.expired_player,
             last_move=_projected_last_move(self._legal_game.last_move_notation, status.turn),
+            illegal_player=CameraWindow._projected_illegal_move_player(self),
         )
 
     def _refresh_lichess_clock_display(self, *, snapshot_updated: bool = False) -> None:
@@ -10124,6 +10170,7 @@ class CameraWindow(QMainWindow):
                 LegalGame.last_move_notation_from_history(game.initial_fen, game.state.moves),
                 game.state.turn,
             ),
+            illegal_player=CameraWindow._projected_illegal_move_player(self),
         )
 
     def _update_lichess_synchronization(

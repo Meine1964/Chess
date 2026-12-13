@@ -431,6 +431,15 @@ all-64 stepping remain planned test modes.
 - Offline uses the legal game's move history; Lichess uses the server's
   move list. Provisional moves do not replace the label. An undo, reset,
   or game change uses the new authoritative history; no history means no label.
+- If an Offline move or a local move on the player's Lichess turn is
+  identified as illegal, show **Illegal** above that player's projected
+  clock until the correction clears. In Offline play, use the side to
+  move (or the inferred side while the starting turn is unresolved).
+  The label replaces the optional
+  last-move notation while active, even if that option is off. Restore the
+  normal notation afterward if enabled. A Lichess submission or sync
+  failure alone is not an illegal move. Do not add a label when clocks are
+  hidden, projection overlays are suppressed, or the game has ended.
 
 The projected game result stays centered between the clock positions and
 follows their board rotation and extra clock offset, even without visible

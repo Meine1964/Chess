@@ -188,6 +188,7 @@ class ProjectorWindow(QWidget):
         self._white_clock_text: str | None = None
         self._black_clock_text: str | None = None
         self._show_last_move = False
+        self._illegal_clock_player: Literal["white", "black"] | None = None
         self._last_projected_move: tuple[Literal["white", "black"], str] | None = None
         self._result_text: ProjectedResult | None = None
         self._expired_player: Literal["white", "black"] | None = None
@@ -320,6 +321,7 @@ class ProjectorWindow(QWidget):
         result: ProjectedResult | None = None,
         expired_player: Literal["white", "black"] | None = None,
         last_move: tuple[Literal["white", "black"], str] | None = None,
+        illegal_player: Literal["white", "black"] | None = None,
     ) -> None:
         if (white_clock is None) != (black_clock is None):
             raise ValueError("Both projected clocks must be set or cleared.")
@@ -345,6 +347,7 @@ class ProjectorWindow(QWidget):
         self._white_clock_text = white_clock
         self._black_clock_text = black_clock
         self._last_projected_move = last_move
+        self._illegal_clock_player = illegal_player if result is None else None
         self._result_text = result
         self._expired_player = expired_player
         self._clock_board_quarter_turns = board_quarter_turns % 4
@@ -838,8 +841,13 @@ class ProjectorWindow(QWidget):
                     self._black_clock_text,
                     stroke_scale=stroke_scales[1],
                 )
-                if self._show_last_move and self._last_projected_move is not None:
-                    mover, text = self._last_projected_move
+                label = (
+                    (self._illegal_clock_player, "Illegal")
+                    if self._illegal_clock_player is not None
+                    else self._last_projected_move if self._show_last_move else None
+                )
+                if label is not None:
+                    mover, text = label
                     self._draw_edge_last_move(
                         painter,
                         white_clock_polygon if mover == "white" else black_clock_polygon,

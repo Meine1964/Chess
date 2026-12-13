@@ -748,7 +748,17 @@ def test_projector_shows_only_latest_move_above_its_clock(application: QApplicat
 
     window.set_edge_clocks("5:00", "5:00", board_quarter_turns=0, last_move=("white", "e2-e4"))
     assert not lit_columns(50, 79, 170, 220)
+    window.set_edge_clocks(
+        "5:00", "5:00", board_quarter_turns=0,
+        last_move=("white", "e2-e4"), illegal_player="black",
+    )
+    with patch.object(window, "_draw_edge_last_move", wraps=window._draw_edge_last_move) as draw:
+        assert lit_columns(50, 79, 20, 70)
+        assert draw.call_args.args[2] == "Illegal"
+    assert not lit_columns(50, 79, 170, 220)
     window.set_show_last_move(True)
+    assert not lit_columns(50, 79, 170, 220)
+    window.set_edge_clocks("5:00", "5:00", board_quarter_turns=0, last_move=("white", "e2-e4"))
     white_move = lit_columns(50, 79, 170, 220)
     white_clock = lit_columns(79, 100, 170, 220)
     assert white_move and white_clock
