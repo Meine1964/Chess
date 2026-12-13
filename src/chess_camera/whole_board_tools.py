@@ -12,7 +12,7 @@ from random import randint
 from sqlite3 import Error as DatasetError
 from tempfile import TemporaryDirectory
 from time import monotonic, time_ns
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from uuid import uuid4
 
 import cv2
@@ -24,8 +24,10 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -35,15 +37,19 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from .board_detector import FloatArray, ImageArray
+from .board_evaluation import CANDIDATES, load_results, occupancy_mistakes_per_100, row_statuses
 from .board_recognition import BoardPredictor, BoardRecognitionModel
 from .chess_position import PieceCode, Position, Square, square_name, standard_position
 from .chessboard_widget import ChessboardWidget, square_at_position
 from .guidance_activity import BoardEdgeActivityDetector
+from .live_gameplay_telemetry import LiveGameplayTiming, query_live_gameplay
 from .model_installation import activate_gameplay_model
 from .obstruction_ai import DEFAULT_MODEL_PATH as OBSTRUCTION_MODEL_PATH
 from .obstruction_ai import ObstructionAiModel, ObstructionResult
@@ -77,6 +83,14 @@ _TEST_MODELS = _PROJECT_ROOT / "models" / "board-recognition-test"
 _OBSTRUCTION_TEST_MODELS = OBSTRUCTION_MODEL_PATH.parent / "obstruction-detection-test"
 _CANDIDATE_FILENAME = "board-recognition.onnx"
 _EXPLORER_GEOMETRY = "vision/image_explorer_geometry"
+_BOARD_EVALUATION_WORKSPACE_SETTING = "vision/board_evaluation_workspace"
+_BOARD_EVALUATION_MODELS = {
+    "current-512": "Current CNN (512 x 512)",
+    "residual": "Higher-resolution residual CNN",
+    "multiscale": "Multi-scale CNN",
+    "mobilenet-v3-small": "MobileNetV3-Small",
+    "current-384": "Current CNN (384 x 384)",
+}
 _REVIEW_FILTERS = ("All images", "Unverified AI disagreements", "All AI disagreements")
 _REVIEW_PIECES: tuple[tuple[str, PieceCode, PieceCode], ...] = (
     ("King", "K", "k"),
@@ -1803,6 +1817,408 @@ class _VisionTraining(QDialog):
         self._button.setEnabled(True)
 
 
+class _ExperimentProcess(QDialog):
+    def __init__(
+        self, parent: QWidget, title: str, args: list[str], report: Path,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(640, 400)
+        self._args = args
+        self._report = report
+        self._cancelled = False
+        self._status = QLabel("Running the experiment. Board detection is paused.")
+        self._status.setWordWrap(True)
+        self._log = QPlainTextEdit()
+        self._log.setReadOnly(True)
+        self._log.setMaximumBlockCount(500)
+        self._button = QPushButton("Cancel experiment")
+        self._button.clicked.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._status)
+        layout.addWidget(self._log)
+        layout.addWidget(self._button)
+        self._process = QProcess(self)
+        self._process.setWorkingDirectory(str(_PROJECT_ROOT))
+        self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._process.readyReadStandardOutput.connect(self._append_output)
+        self._process.finished.connect(self._finished)
+        self._process.errorOccurred.connect(self._process_error)
+
+    def run(self) -> None:
+        self._process.start(sys.executable, ["-u", *self._args])
+        try:
+            self.exec()
+        finally:
+            if self._process.state() != QProcess.ProcessState.NotRunning:
+                self._process.kill()
+                if not self._process.waitForFinished():
+                    raise OSError(f"Could not stop experiment: {self._process.errorString()}")
+
+    def reject(self) -> None:
+        if self._process.state() == QProcess.ProcessState.NotRunning:
+            super().reject()
+        elif not self._cancelled:
+            self._cancelled = True
+            self._status.setText("Cancelling experiment...")
+            self._button.setEnabled(False)
+            self._process.kill()
+
+    def _append_output(self) -> None:
+        output = bytes(self._process.readAllStandardOutput().data()).decode("utf-8", "replace")
+        self._log.moveCursor(QTextCursor.MoveOperation.End)
+        self._log.insertPlainText(output)
+        self._log.ensureCursorVisible()
+
+    def _finished(self, code: int, exit_status: QProcess.ExitStatus) -> None:
+        self._append_output()
+        report = self._report
+        if self._cancelled:
+            self._finish("Experiment cancelled. No gameplay model was changed.")
+        elif code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
+            self._finish(f"Experiment failed (exit code {code}); see output below.")
+        elif not report.is_file():
+            self._finish("Experiment exited without a report; see output below.")
+        else:
+            self._finish(f"Experiment complete. Report: {report}")
+
+    def _process_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.FailedToStart:
+            self._finish(f"Could not start experiment: {self._process.errorString()}")
+
+    def _finish(self, message: str) -> None:
+        self._status.setText(message)
+        self._button.setText("Close")
+        self._button.setEnabled(True)
+
+
+class _BoardAugmentationExperiment(_ExperimentProcess):
+    def __init__(self, parent: QWidget, workspace: Path) -> None:
+        super().__init__(
+            parent, "Board augmentation experiment",
+            ["-m", "scripts.experiment_board_augmentation", "--workspace", str(workspace)],
+            workspace / "report.json",
+        )
+
+
+def _pilot_board_evaluation(
+    workspace: Path, *, filename: str = "pilot-report.json",
+) -> dict[str, tuple[str, ...]]:
+    report = workspace / filename
+    if not report.is_file():
+        return {}
+    saved = json.loads(report.read_text(encoding="utf-8"))
+    rows = {}
+    for name, key in (("current-512-none", "A-control"), ("current-512-mild", "B-jitter")):
+        try:
+            result = saved["results"][key]
+            metrics = {}
+            for condition in ("clean", "stress"):
+                group = result[condition]["overall"]
+                occupied = group.get("colour_eligible")
+                squares = group.get("trusted_squares")
+                metrics[condition] = {
+                    **group, "boards": group["full_boards"], "squares": squares,
+                    "occupied_squares": occupied,
+                    "empty_squares": squares - occupied if squares is not None and occupied is not None else None,
+                    "colour_correct": group.get("colour_correct_full_coverage"),
+                    "colour_scored": occupied,
+                }
+            rows[name] = _board_accuracy_cells({"": metrics})
+        except (TypeError, KeyError) as error:
+            raise ValueError("Pilot report does not contain both measured control arms.") from error
+    return rows
+
+
+def _board_evaluation_workspaces(settings: QSettings) -> tuple[Path | None, Path | None]:
+    selected = str(settings.value(_BOARD_EVALUATION_WORKSPACE_SETTING, ""))
+    if not selected:
+        return None, None
+    workspace = Path(selected).resolve()
+    if (workspace / "report.json").is_file() and (workspace / "dataset").is_dir():
+        return workspace.with_name(f"{workspace.name}-phase2"), workspace
+    return workspace, None
+
+
+def evaluated_board_model_options(settings: QSettings) -> dict[str, tuple[str, str]]:
+    workspace, _ = _board_evaluation_workspaces(settings)
+    if workspace is None:
+        return {}
+    saved = load_results(workspace)
+    options = {}
+    for candidate, state in row_statuses(workspace, saved).items():
+        if state != "current":
+            continue
+        result = saved["rows"][candidate]
+        design, arm = candidate.rsplit("-", 1)
+        label = f"{_BOARD_EVALUATION_MODELS[design]} - {arm} jitter (seed {result['seed']})"
+        options[str(workspace / "artifacts" / f"{candidate}.onnx")] = (
+            label, result["artifact_digest"],
+        )
+    return options
+
+
+def _count_cell(metrics: dict[str, Any], numerator: str, denominator: str) -> str:
+    return f"{metrics[numerator]}/{metrics[denominator]}" if metrics.get(denominator) else "--"
+
+
+def _board_accuracy_cells(groups: dict[str, Any]) -> tuple[str, ...]:
+    cells: list[list[str]] = [[] for _ in range(6)]
+    for label, accuracy in groups.items():
+        prefix = f"{label}\n" if label else ""
+        for index, condition in enumerate(("clean", "stress")):
+            metrics = accuracy.get(condition)
+            if metrics is None:
+                continue
+            exact = _count_cell(metrics, "exact_boards", "boards")
+            cells[2 + index].append(f"{prefix}{exact}")
+            errors = [metrics.get(key) for key in ("false_empty", "false_occupied", "uncertain")]
+            if all(isinstance(value, int) for value in errors):
+                missed, false, uncertain = errors
+                squares = metrics.get("squares") or 0
+                rate = occupancy_mistakes_per_100(missed, false, uncertain, squares)
+                if rate is not None:
+                    cells[index].append(f"{prefix}{rate:.1f} ({sum(errors)}/{squares})")
+                breakdown = []
+                for name, count, denominator in (
+                    ("missed", missed, metrics.get("occupied_squares")),
+                    ("false", false, metrics.get("empty_squares")),
+                    ("uncertain", uncertain, squares),
+                ):
+                    percentage = f" ({100 * count / denominator:.1f}%)" if denominator else ""
+                    breakdown.append(f"{name} {count}{percentage}")
+                cells[4].append(f"{prefix}{condition.capitalize()}:\n" + "\n".join(breakdown))
+            if condition == "clean":
+                cells[5].append(f"{prefix}{_count_cell(metrics, 'colour_correct', 'colour_scored')}")
+    return tuple("\n".join(parts) or "--" for parts in cells)
+
+
+def _controlled_board_evaluation(result: dict[str, Any]) -> tuple[tuple[str, ...], str, str]:
+    accuracy = _board_accuracy_cells({
+        label: result["accuracy"].get(split, {})
+        for split, label in (("dev", "Development set"), ("blind", "Blind holdout"))
+    })
+    timing = result["timing"]
+    latency = f"{timing['median_ms']:.1f} / {timing['p95_ms']:.1f} ms"
+    return accuracy, latency, timing["scope"]
+
+
+def _live_board_evaluation(digest: str) -> tuple[str, str]:
+    try:
+        summary = query_live_gameplay(digest)
+    except (DatasetError, OSError) as error:
+        return f"Unavailable: {error}", "--"
+
+    def timing(value: LiveGameplayTiming) -> str:
+        if value.median_seconds is None or value.p95_seconds is None:
+            return "--"
+        return f"{value.median_seconds * 1000:.1f} / {value.p95_seconds * 1000:.1f} ms ({value.accepted_moves})"
+
+    ai, skipped = timing(summary.ai), timing(summary.skipped)
+    reviewed = (
+        f"{summary.missed_moves} / {summary.wrong_acceptances} ({summary.reviewed_moves})"
+        if summary.reviewed_moves is not None else "--"
+    )
+    return (f"AI {ai}; skipped {skipped}" if ai != "--" or skipped != "--" else "--"), reviewed
+
+
+def _board_evaluation_rows(
+    workspace: Path | None, *, pilot_workspace: Path | None = None,
+) -> list[tuple[str, str, str, str, bool, str | None, tuple[str, ...]]]:
+    pilot = _pilot_board_evaluation(workspace) if workspace else {}
+    if not pilot and pilot_workspace is not None:
+        pilot = _pilot_board_evaluation(pilot_workspace, filename="report.json")
+    saved = load_results(workspace) if workspace else None
+    measured = saved["rows"] if saved is not None else {}
+    states = row_statuses(workspace, saved) if workspace else {}
+    rows = []
+    for name in CANDIDATES:
+        state = states.get(name, "unavailable").capitalize()
+        design, arm = name.rsplit("-", 1)
+        label = _BOARD_EVALUATION_MODELS[design]
+        result = measured.get(name)
+        pilot_values = pilot.get(name)
+        accuracy = ("--",) * 6
+        latency = "--"
+        timing_scope = None
+        live = ("--", "--")
+        installed = False
+        if workspace is not None:
+            artifact = workspace / "artifacts" / f"{name}.onnx"
+            installed = artifact.is_file() and artifact.with_suffix(".json").is_file()
+        if result is not None:
+            digest = result["artifact_digest"]
+            label = f"{label} (seed {result['seed']})"
+            accuracy, latency, timing_scope = _controlled_board_evaluation(result)
+            live = _live_board_evaluation(digest)
+        if pilot_values is not None:
+            accuracy = tuple(
+                pilot_value if value == "--" else value
+                for value, pilot_value in zip(accuracy, pilot_values, strict=True)
+            )
+        values = (*accuracy[:2], latency, *accuracy[2:], *live)
+        rows.append((name, label, arm.capitalize(), state, installed, timing_scope, values))
+    return rows
+
+
+class _BoardEvaluationDialog(QDialog):
+    _TIMING_COLUMN = 5
+    _TIMING_DEFINITION = "Time per board (ms). 95% of runs took no longer than p95."
+
+    def __init__(self, tools: WholeBoardVisionTools) -> None:
+        super().__init__(tools.window)
+        self._tools = tools
+        self._settings = tools.window._settings
+        self.setWindowTitle("Board Recognition evaluation")
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
+        self.resize(1200, 450)
+        self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+        self._status = QLabel()
+        self._status.setWordWrap(True)
+        choose = QPushButton("Choose experiment workspace...")
+        choose.clicked.connect(self._choose_workspace)
+        self._evaluate_all = QPushButton("Evaluate all")
+        self._evaluate_all.clicked.connect(lambda: self._evaluate())
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        controls = QHBoxLayout()
+        controls.addWidget(choose)
+        controls.addWidget(self._evaluate_all)
+        controls.addStretch()
+        controls.addWidget(close)
+        self._table = QTableWidget()
+        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._table.setWordWrap(True)
+        self._table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._table.verticalHeader().hide()
+        columns = (
+            ("Model", "Architecture and training seed."),
+            ("Training\njitter", "Small shifts and rotations added during training."),
+            ("Status", "Preparation or result status."),
+            ("Clean mistakes\n/ 100", "Wrong or uncertain occupancy per 100 reviewed squares."),
+            ("Misaligned\nmistakes / 100", "Same rate with simulated misalignment."),
+            ("Board time\nmedian / p95", self._TIMING_DEFINITION),
+            ("Clean exact", "Clean boards with all 64 squares correct."),
+            ("Misaligned\nexact", "Misaligned boards with all 64 squares correct."),
+            ("Occupancy\nbreakdown", "Missed % of occupied, false % of empty, uncertain % of all reviewed squares."),
+            ("Colour\naccuracy", "Correct colours out of scored occupied squares at common coverage."),
+            ("Live time\nmedian / p95", "From first eligible frame to local move acceptance; AI and skipped AI shown separately."),
+            ("Live moves\nmissed / wrong", "Misses and wrong acceptances out of independently reviewed moves."),
+            ("Action", "Prepare and test, or test again."),
+        )
+        self._table.setColumnCount(len(columns))
+        self._table.setRowCount(1)
+        for index, (title, explanation) in enumerate(columns):
+            self._table.setHorizontalHeaderItem(index, QTableWidgetItem(title))
+            self._table.setItem(0, index, QTableWidgetItem(explanation))
+        self._resize_rows_timer = QTimer(self)
+        self._resize_rows_timer.setSingleShot(True)
+        self._resize_rows_timer.timeout.connect(self._table.resizeRowsToContents)
+        self._table.horizontalHeader().sectionResized.connect(
+            lambda *_: self._resize_rows_timer.start(0)
+        )
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._status)
+        key = QLabel(
+            "Development set: images used to compare models before final confirmation. "
+            "Blind holdout: separate images kept out of training and model selection.\n"
+            "Rectification excluded: timing starts with already-straightened board images "
+            "and cannot rank full-board speed. A dash means no measurement is available."
+        )
+        key.setWordWrap(True)
+        layout.addWidget(key)
+        layout.addWidget(self._table)
+        layout.addLayout(controls)
+        self._refresh()
+
+    def _workspace(self) -> Path | None:
+        value = str(self._settings.value(_BOARD_EVALUATION_WORKSPACE_SETTING, ""))
+        return Path(value) if value else None
+
+    def _refresh(self) -> None:
+        workspace, pilot = _board_evaluation_workspaces(self._settings)
+        status = str(workspace) if workspace else "Choose the pilot or a Phase 2 workspace."
+        if pilot is not None:
+            status += f"\nReusing the pilot in {pilot}"
+        can_prepare = pilot is not None or (
+            workspace is not None and (workspace / "phase2-manifest.json").is_file()
+        )
+        self._table.setRowCount(1)
+        available = False
+        try:
+            if can_prepare and pilot is None and workspace is not None:
+                training_report = workspace / "phase2-training-report.json"
+                if training_report.is_file():
+                    training = json.loads(training_report.read_text(encoding="utf-8"))
+                    can_prepare = training["config"]["seed"] == 17
+            rows = _board_evaluation_rows(workspace, pilot_workspace=pilot)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            status += f"\nCould not read evaluation results: {error}"
+            rows = _board_evaluation_rows(None)
+            can_prepare = False
+        timing_scopes = {scope for _, _, _, _, _, scope, _ in rows if scope is not None}
+        partial_only = timing_scopes == {"partial"}
+        timing_definition = self._TIMING_DEFINITION
+        if partial_only:
+            timing_definition += "\nRectification excluded for all timings."
+        self._table.setItem(0, self._TIMING_COLUMN, QTableWidgetItem(timing_definition))
+        for candidate, label, arm, state, installed, timing_scope, values in rows:
+            index = self._table.rowCount()
+            self._table.insertRow(index)
+            if state == "Unavailable" and not installed and can_prepare:
+                state = "Ready to export" if candidate.startswith("current-512-") else "Ready to train"
+            for column, value in enumerate((label, arm, state, *values)):
+                if column == self._TIMING_COLUMN and timing_scope == "partial" and not partial_only:
+                    value += "\nRectification excluded"
+                self._table.setItem(index, column, QTableWidgetItem(value))
+            button = QPushButton("Evaluate")
+            button.setEnabled(installed or can_prepare)
+            button.clicked.connect(lambda _checked=False, name=candidate: self._evaluate(name))
+            self._table.setCellWidget(index, self._table.columnCount() - 1, button)
+            available |= installed
+        self._table.resizeRowsToContents()
+        self._status.setText(status)
+        self._evaluate_all.setEnabled(available)
+
+    def _choose_workspace(self) -> None:
+        workspace = self._workspace()
+        selected = QFileDialog.getExistingDirectory(
+            self, "Choose the Board Recognition experiment workspace",
+            str(workspace or Path.home()),
+        )
+        if not selected:
+            return
+        directory = Path(selected).resolve()
+        if directory.is_relative_to(_PROJECT_ROOT):
+            QMessageBox.warning(self, self.windowTitle(), "Choose a workspace outside the checkout.")
+            return
+        self._settings.setValue(_BOARD_EVALUATION_WORKSPACE_SETTING, str(directory))
+        self._refresh()
+
+    def _evaluate(self, candidate: str | None = None) -> None:
+        workspace, pilot = _board_evaluation_workspaces(self._settings)
+        if workspace is None or not self._tools.board_experiment_ready(
+            self.windowTitle(), automatic_setup=True,
+        ):
+            return
+        if candidate is None:
+            args = ["-m", "src.chess_camera.board_evaluation", "--workspace", str(workspace)]
+        else:
+            args = [
+                "-m", "scripts.evaluate_board_candidate", "--workspace", str(workspace),
+                "--candidate", candidate,
+            ]
+            if pilot is not None:
+                args.extend(("--pilot-workspace", str(pilot)))
+        self._tools._run_board_experiment(
+            _ExperimentProcess(self, self.windowTitle(), args, workspace / "results.json"),
+            automatic_setup=True,
+        )
+        self._refresh()
+
+
 @dataclass(frozen=True)
 class _ReachFrame:
     image: ImageArray
@@ -2054,6 +2470,80 @@ class WholeBoardVisionTools:
 
     def train_obstruction(self) -> None:
         self._train("obstruction")
+
+    def board_experiment_ready(self, title: str, *, automatic_setup: bool = False) -> bool:
+        window = self.window
+        busy = (
+            window._lichess_submission_thread is not None
+            or window._lichess_ai_creation_thread is not None
+            or window._lichess_game_action_thread is not None
+            or window._calibrator.active
+            or window._exclusive_board_diagnostic_active
+            or window._reset_to_start_requested
+            or window._pending_promotion_selection is not None
+            or (self._training_dialog is not None and self._training_dialog._running)
+        )
+        if automatic_setup:
+            if not busy:
+                return True
+            message = "Finish any pending game, calibration, or training work, then try again."
+        elif not busy and (
+            window._game_mode == "diagnostic"
+            and window._lichess_thread is None
+            and window._lichess_worker is None
+        ):
+            return True
+        else:
+            message = (
+                "Switch to Board setup / diagnostic mode, disconnect from Lichess, "
+                "and finish any pending game, calibration, or training work."
+            )
+        QMessageBox.information(window, title, message)
+        return False
+
+    def run_board_augmentation_experiment(self) -> None:
+        title = "Board augmentation experiment"
+        window = self.window
+        if not self.board_experiment_ready(title):
+            return
+        selected = QFileDialog.getExistingDirectory(
+            window, "Choose an experiment output folder outside the checkout", str(Path.home()),
+        )
+        if not selected:
+            return
+        directory = Path(selected).resolve()
+        if directory.is_relative_to(_PROJECT_ROOT):
+            QMessageBox.warning(window, title, "Choose an output folder outside the checkout.")
+            return
+        if not self.board_experiment_ready(title):
+            return
+        workspace = directory / f"chess-board-jitter-{uuid4().hex[:12]}"
+        self._run_board_experiment(_BoardAugmentationExperiment(window, workspace))
+
+    def show_board_evaluation(self) -> None:
+        dialog = _BoardEvaluationDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _run_board_experiment(
+        self, dialog: _ExperimentProcess, *, automatic_setup: bool = False,
+    ) -> None:
+        window = self.window
+        try:
+            if automatic_setup:
+                window._run_exclusive_board_diagnostic(dialog.windowTitle(), dialog.run)
+            else:
+                window._exclusive_board_diagnostic_active = True
+                try:
+                    dialog.run()
+                finally:
+                    window._exclusive_board_diagnostic_active = False
+        except OSError as error:
+            QMessageBox.warning(window, dialog.windowTitle(), str(error))
+        finally:
+            dialog.deleteLater()
 
     def _train(self, task: Literal["occupation", "obstruction"]) -> None:
         dialog = self._training_dialog
@@ -2327,6 +2817,12 @@ def install_vision_tools(window: "CameraWindow") -> WholeBoardVisionTools:
     capture_error.setShortcut(QKeySequence("Ctrl+Shift+O"))
     capture_error.triggered.connect(tools.capture_occupation_error)
     menu.addAction("Train occupation AI").triggered.connect(tools.train_occupation)
+    menu.addAction("Run board augmentation experiment...").triggered.connect(
+        tools.run_board_augmentation_experiment
+    )
+    menu.addAction("Board Recognition evaluation...").triggered.connect(
+        tools.show_board_evaluation
+    )
     menu.addAction("Test occupation AI").triggered.connect(tools.test_occupation)
     menu.addSeparator()
     menu.addAction("Collect obstruction images...").triggered.connect(

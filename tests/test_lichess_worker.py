@@ -4,6 +4,7 @@ from typing import cast
 from unittest.mock import patch
 
 import chess
+import pytest
 
 from src.chess_camera.lichess_client import (
     AccountGameEvent,
@@ -18,6 +19,7 @@ from src.chess_camera.lichess_client import (
     OngoingGame,
     PlayerColor,
 )
+from src.chess_camera.lichess_game_controller import LichessGameController
 from src.chess_camera.lichess_worker import (
     LichessAiGameCreationWorker,
     LichessConnectionWorker,
@@ -694,6 +696,48 @@ def test_worker_falls_back_to_read_only_polling() -> None:
     assert snapshot.clocks_available
     assert snapshot.game.state.white_time_ms == 173000
     assert snapshot.game.state.black_time_ms == 604000
+
+
+@pytest.mark.parametrize("export_has_first_move", [False, True])
+def test_first_poll_preserves_opening_move_for_physical_guidance(
+    export_has_first_move: bool,
+) -> None:
+    opening = chess.Board()
+    opening.push_uci("d2d4")
+    worker = LichessConnectionWorker(
+        cast(LichessReadOnlyClient, PollingFallbackClient())
+    )
+    game = OngoingGame(
+        "opening1", "opening1abcd", "black", opening.fen(),
+        "Stockfish level 1", True, "d2d4", 120000,
+    )
+    export = LichessPollingSnapshot(
+        LichessGameFull(
+            game.game_id, chess.STARTING_FEN,
+            LichessPlayer("white", "Stockfish level 1", None),
+            LichessPlayer("black", "Me", None),
+            LichessGameState(
+                ("d2d4",) if export_has_first_move else (),
+                opening.fen() if export_has_first_move else chess.STARTING_FEN,
+                "black" if export_has_first_move else "white",
+                120000, 120000, 0, 0, "started", None, "*",
+            ),
+        ),
+        True,
+    )
+
+    snapshot = worker._active_polling_snapshot(game, export)
+    assert snapshot.game.state.fen == opening.fen()
+    assert snapshot.game.initial_fen == chess.STARTING_FEN
+    assert snapshot.game.state.moves == ("d2d4",)
+    controller = LichessGameController(
+        game.game_id, snapshot.game.initial_fen, "black", game.opponent_name,
+    )
+    assert controller.accept_server_history(snapshot.game.state.moves).state == "guidance"
+    assert controller.expected_signature is not None
+    assert controller.expected_signature.uci == "d2d4"
+    repeated = worker._active_polling_snapshot(game, export)
+    assert repeated.game.state.moves == ("d2d4",)
 
 
 def test_active_polling_adds_increment_once_when_export_is_one_move_behind(

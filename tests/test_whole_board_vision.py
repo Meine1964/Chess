@@ -2,13 +2,14 @@ import hashlib
 import json
 import random
 import sqlite3
+import sys
 from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QPoint, QProcess, QSettings, Qt
+from PySide6.QtCore import QPoint, QProcess, QSettings, QTimer, Qt
 from PySide6.QtGui import QContextMenuEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -26,6 +27,7 @@ from src.chess_camera.board_recognition import (
     BoardRecognitionModel,
     prepare_board_input,
 )
+from src.chess_camera import camera_app
 from src.chess_camera.chessboard_widget import LICHESS_DARK, LICHESS_LIGHT, rotate_square
 from src.chess_camera.legal_game import LegalGame
 from src.chess_camera.model_installation import activate_gameplay_model, gameplay_model_path
@@ -201,6 +203,142 @@ def test_obstruction_test_projects_hand_at_the_oriented_clock_midpoint() -> None
     finally:
         dialog.clear()
         projector.close()
+
+
+def test_experiment_launcher_requires_idle_board_setup(tmp_path, monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = QWidget()
+    window._game_mode = "offline-game"
+    window._lichess_thread = None
+    window._lichess_worker = None
+    window._lichess_submission_thread = None
+    window._lichess_ai_creation_thread = None
+    window._lichess_game_action_thread = None
+    window._calibrator = SimpleNamespace(active=False)
+    window._exclusive_board_diagnostic_active = False
+    window._reset_to_start_requested = False
+    window._pending_promotion_selection = None
+    tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
+    tools.window = window
+    tools._training_dialog = None
+    notice = MagicMock()
+    monkeypatch.setattr(whole_board_tools.QMessageBox, "information", notice)
+    choose_folder = MagicMock(return_value=str(tmp_path))
+    monkeypatch.setattr(whole_board_tools.QFileDialog, "getExistingDirectory", choose_folder)
+    launch = MagicMock()
+    monkeypatch.setattr(whole_board_tools._BoardAugmentationExperiment, "run", launch)
+
+    tools.run_board_augmentation_experiment()
+    notice.assert_called_once()
+    choose_folder.assert_not_called()
+    window._game_mode = "diagnostic"
+    window._lichess_worker = object()
+    tools.run_board_augmentation_experiment()
+    assert notice.call_count == 2
+    launch.assert_not_called()
+
+    window._lichess_worker = None
+
+    def verify_pause() -> None:
+        assert window._exclusive_board_diagnostic_active
+
+    launch.side_effect = verify_pause
+    tools.run_board_augmentation_experiment()
+    launch.assert_called_once_with()
+    assert not window._exclusive_board_diagnostic_active
+    window.close()
+    app.processEvents()
+
+
+def test_board_evaluation_automatically_leaves_play_but_respects_busy_guard(monkeypatch) -> None:
+    game = object()
+    window = SimpleNamespace(
+        _game_mode="offline-game", _legal_game=game,
+        _lichess_thread=object(), _lichess_worker=object(), _lichess_submission_thread=object(),
+        _lichess_ai_creation_thread=None, _lichess_game_action_thread=None,
+        _lichess_disconnect_requested=False, _toggle_lichess_connection=MagicMock(),
+        _calibrator=SimpleNamespace(active=False), _exclusive_board_diagnostic_active=False,
+        _reset_to_start_requested=False, _pending_promotion_selection=None,
+        _reconciliation_requested=False, _reconciliation_blackout_pending=False,
+        _clear_pending_lichess_local_move=MagicMock(), _clear_lichess_game_information=MagicMock(),
+        _refresh_lichess_layout=MagicMock(), _cancel_lichess_guidance_activity=MagicMock(),
+        _cancel_local_move_projection=MagicMock(), _projector_window=MagicMock(),
+        _alignment_monitor=MagicMock(), _board_widget=MagicMock(), _occupancy_status=MagicMock(),
+        _reset_occupancy=MagicMock(),
+    )
+    window._run_exclusive_board_diagnostic = lambda title, run: (
+        camera_app.CameraWindow._run_exclusive_board_diagnostic(window, title, run)
+    )
+    window._activate_board_setup_mode = lambda: setattr(window, "_game_mode", "diagnostic")
+    tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
+    tools.window = window
+    tools._training_dialog = None
+    notice = MagicMock()
+    monkeypatch.setattr(whole_board_tools.QMessageBox, "information", notice)
+
+    assert not tools.board_experiment_ready("Evaluation", automatic_setup=True)
+    notice.assert_called_once()
+    assert window._game_mode == "offline-game"
+    window._toggle_lichess_connection.assert_not_called()
+
+    window._lichess_submission_thread = None
+    assert tools.board_experiment_ready("Evaluation", automatic_setup=True)
+    job = MagicMock()
+    job.windowTitle.return_value = "Evaluation"
+
+    def verify_paused():
+        assert window._game_mode == "diagnostic"
+        assert window._exclusive_board_diagnostic_active
+        window._toggle_lichess_connection.assert_called_once_with()
+
+    job.run.side_effect = verify_paused
+    tools._run_board_experiment(job, automatic_setup=True)
+    job.run.assert_called_once_with()
+    job.deleteLater.assert_called_once_with()
+    assert window._legal_game is game
+    assert window._game_mode == "diagnostic"
+    assert not window._exclusive_board_diagnostic_active
+    notice.assert_called_once()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_experiment_progress_reports_completion_or_cancels_child(
+    tmp_path, monkeypatch, cancelled: bool,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    script = scripts / "experiment_board_augmentation.py"
+    script.write_text(
+        "import time\ntime.sleep(30)\n" if cancelled else
+        "import sys\nfrom pathlib import Path\n"
+        "folder = Path(sys.argv[sys.argv.index('--workspace') + 1])\n"
+        "folder.mkdir()\n(folder / 'report.json').write_text('{}')\n"
+        "print('pilot progress', flush=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(whole_board_tools, "_PROJECT_ROOT", tmp_path)
+    parent = QWidget()
+    workspace = tmp_path / "output"
+    dialog = whole_board_tools._BoardAugmentationExperiment(parent, workspace)
+    if cancelled:
+        dialog._process.started.connect(dialog.reject)
+    dialog._process.finished.connect(lambda *_: QTimer.singleShot(0, dialog.reject))
+    timer = QTimer(dialog)
+    timer.setSingleShot(True)
+    timer.timeout.connect(dialog.accept)
+    timer.start(5000)
+    dialog.run()
+    timer.stop()
+    assert dialog._process.state() == QProcess.ProcessState.NotRunning
+    if cancelled:
+        assert "Experiment cancelled" in dialog._status.text()
+        assert not workspace.exists()
+    else:
+        assert "pilot progress" in dialog._log.toPlainText()
+        assert str(workspace / "report.json") in dialog._status.text()
+    parent.close()
+    app.processEvents()
 
 
 @pytest.mark.parametrize("task", ["occupation", "obstruction"])
@@ -611,6 +749,99 @@ def test_retraining_preserves_validation_sessions_when_captures_are_added(tmp_pa
     training, validation = _partition_captures(dataset)
     assert {item.capture_id for item in training} == {original_training, added_training}
     assert [item.capture_id for item in validation] == [held_out]
+
+
+def test_isolated_augmentation_pilot_runs_both_models_without_changing_source(tmp_path, monkeypatch) -> None:
+    import torch
+
+    from scripts import experiment_board_augmentation as experiment
+
+    monkeypatch.setattr(experiment, "_directml_gpu", lambda: (torch.device("cpu"), "CPU smoke test"))
+
+    dataset = WholeBoardDataset.create(tmp_path / "source")
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+
+    def capture(index: int, session: str, capture_type: str) -> str:
+        image = np.full((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), index + 30, np.uint8)
+        return dataset.save_board_capture(
+            image, {(0, index): "k", (7, 4): "K"}, requested_position=None,
+            verification_status="verified", training_mask=[True] * 64,
+            capture_type=capture_type, frame_timestamp="2026-12-10T12:00:00+00:00",
+            session_id=session, board_id=1, piece_set_id=1,
+        )
+
+    training = capture(0, "fit", "generated")
+    test = capture(1, "test", "generated")
+    sibling = capture(2, "test", "generated")
+    validation = [capture(3, "game1", "gameplay"), capture(4, "game2", "gameplay")]
+    capture(5, "game2", "diagnostic")
+    dataset.freeze_partition("board", "test", [test])
+    before = dataset.path.read_bytes()
+    output = tmp_path / "pilot"
+
+    real_loss = experiment.board_loss
+    calls = 0
+
+    def fail_in_second_jitter_epoch(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            raise UnicodeDecodeError("utf-8", b"\xe5", 0, 1, "invalid continuation byte")
+        return real_loss(*args, **kwargs)
+
+    monkeypatch.setattr(experiment, "board_loss", fail_in_second_jitter_epoch)
+    with pytest.raises(UnicodeDecodeError):
+        experiment.run(dataset.root, output, epochs=2, batch_size=1)
+    failure = json.loads((output / "B-jitter.failure.json").read_text(encoding="utf-8"))
+    assert failure["completed_epochs"] == 1
+    assert (failure["epoch"], failure["batch"], failure["operation"]) == (2, 1, "board loss")
+    assert failure["capture_ids"] == [training]
+    assert "UnicodeDecodeError" in failure["traceback"]
+    assert not (output / "report.json").exists()
+
+    monkeypatch.setattr(experiment, "board_loss", real_loss)
+    with pytest.raises(ValueError, match="original run arguments"):
+        experiment.run(dataset.root, output, epochs=3, batch_size=1, resume=True)
+    experiment.run(dataset.root, output, epochs=2, batch_size=1, resume=True)
+    uninterrupted = tmp_path / "uninterrupted"
+    experiment.run(dataset.root, uninterrupted, epochs=2, batch_size=1)
+
+    report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    assert report["manifest"]["training"]["captures"] == [training]
+    assert report["manifest"]["validation"]["captures"] == validation
+    assert sibling not in report["manifest"]["training"]["captures"]
+    for name in ("A-control", "B-jitter"):
+        result = report["results"][name]
+        assert result["clean"]["overall"]["full_boards"] == 2
+        assert result["stress"]["overall"]["full_boards"] == 8
+        assert result["clean"]["overall"]["colour_eligible"] == 4
+        checkpoint = torch.load(output / f"{name}.latest.pt", weights_only=True)
+        assert checkpoint["completed_epochs"] == checkpoint["steps"] == 2
+        recovered = torch.load(output / f"{name}.pt", weights_only=True)
+        expected = torch.load(uninterrupted / f"{name}.pt", weights_only=True)
+        assert all(torch.equal(tensor, expected[key]) for key, tensor in recovered.items())
+    assert dataset.path.read_bytes() == before
+
+
+def test_experiment_stops_before_creating_workspace_without_gpu(tmp_path, monkeypatch) -> None:
+    from scripts.experiment_board_augmentation import run
+
+    monkeypatch.setitem(sys.modules, "torch_directml", SimpleNamespace(is_available=lambda: False))
+    output = tmp_path / "pilot"
+    with pytest.raises(RuntimeError, match="CPU fallback is disabled"):
+        run(tmp_path / "dataset", output)
+    assert not output.exists()
+
+
+def test_experiment_jitter_moves_the_view_by_a_fraction_of_one_square() -> None:
+    from scripts.experiment_board_augmentation import jitter
+
+    image = np.full((240, 240, 3), 50, np.uint8)
+    image[120, 120] = 255
+    shifted = jitter(image, (0.05, -0.05, 0))
+    assert np.all(shifted[119, 121] == 255)
+    assert np.all(shifted[40:200, 40:200] >= 50)
 
 
 @pytest.mark.parametrize("turns", [0, 2])
@@ -1601,18 +1832,159 @@ def test_obstruction_explorer_keyboard_review_advances_only_after_save(tmp_path,
     explorer.close()
 
 
+def test_board_model_selection_updates_both_consumers_only_after_load(
+    tmp_path, monkeypatch,
+) -> None:
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = SimpleNamespace(
+        _settings=settings,
+        _board_model_path="",
+        _board_model_digest="",
+        _occupancy_detector=MagicMock(),
+        _reference_move_tracker=MagicMock(),
+    )
+    predictor = object()
+    load = MagicMock(side_effect=[ValueError("incompatible artifact"), predictor])
+    monkeypatch.setattr(camera_app, "load_playable_model", load)
+
+    with pytest.raises(ValueError, match="incompatible artifact"):
+        camera_app.CameraWindow._select_board_recognition_model(window, "trial.onnx", "digest")
+    window._occupancy_detector.set_model.assert_not_called()
+    window._reference_move_tracker.set_board_recognition_model.assert_not_called()
+    assert window._board_model_path == ""
+
+    camera_app.CameraWindow._select_board_recognition_model(window, "trial.onnx", "digest")
+    window._occupancy_detector.set_model.assert_called_once_with(predictor)
+    window._reference_move_tracker.set_board_recognition_model.assert_called_once_with(predictor)
+    assert settings.value(camera_app._BOARD_MODEL_PATH_SETTING) == "trial.onnx"
+    assert settings.value(camera_app._BOARD_MODEL_DIGEST_SETTING) == "digest"
+
+
+def test_board_evaluation_retains_pilot_results_without_installing_models(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    parent._settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    parent._settings.setValue(whole_board_tools._BOARD_EVALUATION_WORKSPACE_SETTING, str(tmp_path))
+    pilot_arm = {
+        "clean": {"overall": {
+            "exact_boards": 3, "full_boards": 4, "false_empty": 1, "false_occupied": 0,
+            "uncertain": 2, "trusted_squares": 256,
+            "colour_correct_full_coverage": 4, "colour_eligible": 4,
+        }},
+        "stress": {"overall": {"exact_boards": 5, "full_boards": 8}},
+    }
+    (tmp_path / "pilot-report.json").write_text(json.dumps({
+        "results": {"A-control": pilot_arm, "B-jitter": pilot_arm}
+    }), encoding="utf-8")
+    tools = SimpleNamespace(
+        window=parent, board_experiment_ready=MagicMock(return_value=True),
+        _run_board_experiment=MagicMock(),
+    )
+    dialog = whole_board_tools._BoardEvaluationDialog(tools)
+    try:
+        dialog.show()
+        app.processEvents()
+        assert dialog.isMaximized()
+        assert dialog.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint
+        table = dialog._table
+        assert table.rowCount() == 11
+        assert table.item(1, 3).text() == "1.2 (3/256)"
+        assert table.item(1, 4).text() == "--"
+        assert table.item(1, 5).text() == "--"
+        assert table.item(1, 6).text() == "3/4"
+        assert table.item(2, 7).text() == "5/8"
+        assert table.item(1, 8).text().splitlines() == [
+            "Clean:", "missed 1 (25.0%)", "false 0 (0.0%)", "uncertain 2 (0.8%)",
+        ]
+        assert "per 100 reviewed squares" in table.item(0, 3).text()
+        assert all(
+            table.item(0, column).text() and not table.horizontalHeaderItem(column).toolTip()
+            for column in range(table.columnCount())
+        )
+        dialog.showNormal()
+        for width in (1024, 1440):
+            dialog.resize(width, 600)
+            app.processEvents()
+            assert table.horizontalHeader().length() == table.viewport().width()
+        assert table.rowHeight(1) >= 4 * table.fontMetrics().height()
+        assert not dialog._evaluate_all.isEnabled()
+        assert not whole_board_tools.evaluated_board_model_options(parent._settings)
+
+        (tmp_path / "dataset").mkdir()
+        (tmp_path / "pilot-report.json").rename(tmp_path / "report.json")
+        dialog._refresh()
+        assert table.item(1, 2).text() == "Ready to export"
+        assert table.item(1, 6).text() == "3/4"
+        assert table.item(3, 2).text() == "Ready to train"
+        button = table.cellWidget(3, table.columnCount() - 1)
+        assert isinstance(button, QPushButton) and button.isEnabled()
+        button.click()
+        tools.board_experiment_ready.assert_called_once_with(
+            "Board Recognition evaluation", automatic_setup=True,
+        )
+        assert tools._run_board_experiment.call_args.kwargs == {"automatic_setup": True}
+        job = tools._run_board_experiment.call_args.args[0]
+        assert job._args == [
+            "-m", "scripts.evaluate_board_candidate", "--workspace",
+            str(tmp_path.with_name(f"{tmp_path.name}-phase2")),
+            "--candidate", "residual-none", "--pilot-workspace", str(tmp_path),
+        ]
+        assert not dialog._evaluate_all.isEnabled()
+    finally:
+        dialog.close()
+        parent.close()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("second_scope", [None, "partial", "complete"])
+def test_board_evaluation_shows_shared_timing_scope_once(tmp_path, second_scope) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    parent._settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    parent._settings.setValue(whole_board_tools._BOARD_EVALUATION_WORKSPACE_SETTING, str(tmp_path))
+    rows = {
+        candidate: {
+            "artifact_digest": candidate, "seed": 17, "accuracy": {},
+            "timing": {"scope": scope, "median_ms": 4.0, "p95_ms": 5.0},
+        }
+        for candidate, scope in (
+            ("current-512-none", "partial"), ("current-512-mild", second_scope),
+        )
+        if scope is not None
+    }
+    (tmp_path / "results.json").write_text(json.dumps({
+        "schema_version": 1, "rows": rows, "repeat_rows": {},
+    }), encoding="utf-8")
+    dialog = whole_board_tools._BoardEvaluationDialog(SimpleNamespace(window=parent))
+    try:
+        table = dialog._table
+        note = "Rectification excluded"
+        assert (note in table.item(0, 5).text()) == (second_scope != "complete")
+        expected = "4.0 / 5.0 ms"
+        assert table.item(1, 5).text() == (
+            f"{expected}\n{note}" if second_scope == "complete" else expected
+        )
+        assert table.item(2, 5).text() == (expected if second_scope is not None else "--")
+    finally:
+        dialog.close()
+        parent.close()
+        app.processEvents()
+
+
 @pytest.mark.parametrize("colour_threshold", [0.49, 0.5, 0.8])
+@pytest.mark.parametrize("input_size", [384, 512])
 def test_board_model_returns_spatial_heads_and_detector_stabilizes(
     tmp_path,
     monkeypatch,
     colour_threshold: float,
+    input_size: int,
 ) -> None:
     model_path = tmp_path / "board.onnx"
     model_bytes = b"board model"
     model_path.write_bytes(model_bytes)
     model_path.with_suffix(".json").write_text(json.dumps({
         "schema_version": 1,
-        "input_size": 512,
+        "input_size": input_size,
         "input_channels": 3,
         "output_order": ["occupancy", "white"],
         "square_order": "a8-h8,...,a1-h1",
@@ -1624,7 +1996,7 @@ def test_board_model_returns_spatial_heads_and_detector_stabilizes(
 
     class Network:
         def setInput(self, value):
-            assert value.shape == (1, 3, 512, 512)
+            assert value.shape == (1, 3, input_size, input_size)
 
         def getUnconnectedOutLayersNames(self):
             return ("occupancy", "white")

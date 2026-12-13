@@ -1516,6 +1516,13 @@ It shall not duplicate already queued or confirmed moves.
 
 ### 14.3 Polling fallback
 
+If the first poll arrives after the opening move, retain the exported
+initial position and that move when the export matches the ongoing position,
+or verify the reported `lastMove` against an export still at the initial
+position. This allows normal first-move guidance when the physical board
+is still at the start. For mid-game attachment or an unverifiable transition,
+retain the current-position fallback.
+
 Current-position polling shall verify each reported `lastMove` against the
 prior FEN. A verified transition appends one move to the server cursor. An
 unverifiable transition replaces the polling baseline and enters physical

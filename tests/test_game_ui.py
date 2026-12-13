@@ -3037,16 +3037,22 @@ def test_lichess_clock_refresh_updates_labels_from_monotonic_elapsed_time(
     assert window._latest_lichess_game.state is state
 
 
-@pytest.mark.parametrize(("moves", "fen", "notation"), [
+@pytest.mark.parametrize(("initial_fen", "moves", "fen", "notation"), [
     (
+        "startpos",
         ("e2e4", "g8f6"),
         "rnbqkb1r/pppppppp/5n2/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 1 2",
         "Ng8-f6",
     ),
-    (("a2a1q",), "4k3/8/8/8/8/8/8/q3K3 w - - 0 2", "a2-a1=Q"),
+    (
+        "4k3/8/8/8/8/8/p7/1R2K3 b - - 0 1",
+        ("a2b1q",),
+        "4k3/8/8/8/8/8/8/1q2K3 w - - 0 2",
+        "a2xb1=Q",
+    ),
 ])
 def test_browser_clocks_are_projected_without_changing_server_state(
-    moves: tuple[str, ...], fen: str, notation: str,
+    initial_fen: str, moves: tuple[str, ...], fen: str, notation: str,
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -3057,7 +3063,7 @@ def test_browser_clocks_are_projected_without_changing_server_state(
         moves, fen, "white", 65000, 9000, 0, 0, "started", None, "*"
     )
     game = LichessGameFull(
-        "game1234", "unused",
+        "game1234", initial_fen,
         LichessPlayer("white", "Local", 1510),
         LichessPlayer("black", "Remote", 1490), state,
     )

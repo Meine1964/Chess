@@ -1,5 +1,6 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal, cast
 
 import chess
@@ -170,20 +171,35 @@ class LegalGame:
 
     @property
     def last_move_notation(self) -> str | None:
-        return self.played_move_notation(self._board.peek().uci()) if self.can_rollback else None
+        if not self.can_rollback:
+            return None
+        before = self._board.copy(stack=1)
+        return self._long_move_notation(before, before.pop())
 
-    def played_move_notation(self, uci: str) -> str:
-        """Format a coordinate move whose resulting position is on this board."""
-        move = chess.Move.from_uci(uci)
-        piece = self._board.piece_at(move.to_square)
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def last_move_notation_from_history(
+        initial_fen: str, moves: tuple[str, ...],
+    ) -> str | None:
+        if not moves:
+            return None
+        before = chess.Board(chess.STARTING_FEN if initial_fen == "startpos" else initial_fen)
+        for uci in moves[:-1]:
+            before.push_uci(uci)
+        return LegalGame._long_move_notation(before, before.parse_uci(moves[-1]))
+
+    @staticmethod
+    def _long_move_notation(before: chess.Board, move: chess.Move) -> str:
+        if before.is_castling(move):
+            return "O-O" if before.is_kingside_castling(move) else "O-O-O"
+        piece = before.piece_at(move.from_square)
         if piece is None:
-            raise ValueError(f"Played move '{uci}' has no piece on its destination.")
-        file_delta = chess.square_file(move.to_square) - chess.square_file(move.from_square)
-        if piece.piece_type == chess.KING and abs(file_delta) == 2:
-            return "O-O" if file_delta > 0 else "O-O-O"
-        prefix = "" if move.promotion or piece.piece_type == chess.PAWN else piece.symbol().upper()
+            raise ValueError(f"Move '{move.uci()}' has no piece on its source.")
+        prefix = "" if piece.piece_type == chess.PAWN else piece.symbol().upper()
         suffix = f"={chess.piece_symbol(move.promotion).upper()}" if move.promotion else ""
-        return f"{prefix}{uci[:2]}-{uci[2:4]}{suffix}"
+        separator = "x" if before.is_capture(move) else "-"
+        uci = move.uci()
+        return f"{prefix}{uci[:2]}{separator}{uci[2:4]}{suffix}"
 
     def rollback(self) -> LegalMoveResult:
         if not self.can_rollback:

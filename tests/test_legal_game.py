@@ -214,7 +214,7 @@ def test_castling_and_en_passant_are_legal_moves() -> None:
     assert castled.position[(7, 5)] == "R"
     assert castling.last_move_notation == "O-O"
     castled = castling.apply_move((0, 4), (0, 2))
-    assert LegalGame(castled.fen).played_move_notation(castled.uci) == "O-O-O"
+    assert castling.last_move_notation == "O-O-O"
 
     en_passant = LegalGame()
     for source, destination in (
@@ -227,6 +227,7 @@ def test_castling_and_en_passant_are_legal_moves() -> None:
 
     assert "e5d6" in en_passant.legal_uci_moves
     captured = en_passant.apply_move((3, 4), (2, 3))
+    assert en_passant.last_move_notation == "e5xd6"
     assert captured.position[(2, 3)] == "P"
     assert (3, 3) not in captured.position
 

@@ -66,20 +66,25 @@ def prepare_records(
             continue
         if capture.verification_status not in ("partially_verified", "verified"):
             continue
-        position = parse_fen_piece_placement(capture.fen_piece_placement)
-        occupancy = np.zeros((1, 8, 8), np.float32)
-        colour = np.zeros((1, 8, 8), np.float32)
-        for (row, column), piece in position.items():
-            occupancy[0, row, column] = 1.0
-            colour[0, row, column] = float(piece.isupper())
-        mask = np.asarray(capture.training_mask, np.float32).reshape(1, 8, 8)
         prepared.append((
             prepare_board_input(dataset.image(capture)),
-            occupancy,
-            colour,
-            mask,
+            *board_targets(capture),
         ))
     return prepared
+
+
+def board_targets(
+    capture: StoredCapture,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if capture.fen_piece_placement is None:
+        raise ValueError(f"Board capture {capture.capture_id} has no position label.")
+    position = parse_fen_piece_placement(capture.fen_piece_placement)
+    occupancy = np.zeros((1, 8, 8), np.float32)
+    colour = np.zeros((1, 8, 8), np.float32)
+    for (row, column), piece in position.items():
+        occupancy[0, row, column] = 1.0
+        colour[0, row, column] = float(piece.isupper())
+    return occupancy, colour, np.asarray(capture.training_mask, np.float32).reshape(1, 8, 8)
 
 
 def board_loss(
@@ -91,20 +96,17 @@ def board_loss(
     *,
     colour_weight: float,
 ) -> torch.Tensor:
-    occupancy_values = nn.functional.binary_cross_entropy_with_logits(
-        occupancy_logits,
-        occupancy_targets,
-        reduction="none",
+    # Binary cross-entropy via softplus avoids DirectML's log-sigmoid CPU fallback.
+    occupancy_values = nn.functional.softplus(
+        torch.where(occupancy_targets == 1, -occupancy_logits, occupancy_logits)
     )
     occupancy_loss = (
         (occupancy_values * training_mask).sum()
         / training_mask.sum().clamp_min(1.0)
     )
     colour_mask = training_mask * occupancy_targets
-    colour_values = nn.functional.binary_cross_entropy_with_logits(
-        colour_logits,
-        colour_targets,
-        reduction="none",
+    colour_values = nn.functional.softplus(
+        torch.where(colour_targets == 1, -colour_logits, colour_logits)
     )
     colour_loss = (
         (colour_values * colour_mask).sum()

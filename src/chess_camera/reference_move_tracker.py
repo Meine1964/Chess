@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Collection
 from time import perf_counter
 from typing import Literal
@@ -61,6 +61,9 @@ class ReferenceTrackerUpdate:
     correction_moves: tuple[tuple[Square, Square], ...] = ()
     correction_squares: tuple[Square, ...] = ()
     opponent_move_proven: bool | None = None
+    occupancy_head_used: bool = False
+    colour_model_digest: str | None = None
+    uncertain_colour_predictions: int = 0
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,13 @@ class ReferenceMoveTracker:
         self._observation_count = 0
         self._last_observation_seconds = 0.0
         self._last_state: ReferenceTrackerState | None = None
+        self._occupancy_head_used = False
+        self._colour_model_digest: str | None = None
+        self._uncertain_colour_predictions = 0
+
+    def set_board_recognition_model(self, model: BoardPredictor | None) -> None:
+        """Use the supplied predictor, or restore lazy default loading with None."""
+        self._piece_colour_model = model
 
     @property
     def initialized(self) -> bool:
@@ -224,6 +234,9 @@ class ReferenceMoveTracker:
     ) -> ReferenceTrackerUpdate:
         started = perf_counter()
         state: ReferenceTrackerState | None = None
+        self._occupancy_head_used = False
+        self._colour_model_digest = None
+        self._uncertain_colour_predictions = 0
         try:
             update = self._observe(
                 frame,
@@ -237,6 +250,13 @@ class ReferenceMoveTracker:
                 settled_occupied_squares=settled_occupied_squares,
             )
             state = update.state
+            if self._occupancy_head_used or self._colour_model_digest is not None:
+                return replace(
+                    update,
+                    occupancy_head_used=self._occupancy_head_used,
+                    colour_model_digest=self._colour_model_digest,
+                    uncertain_colour_predictions=self._uncertain_colour_predictions,
+                )
             return update
         finally:
             self._observation_count += 1
@@ -346,6 +366,7 @@ class ReferenceMoveTracker:
                 ui_quarter_turns,
                 settled_occupied_squares,
             )
+            self._record_colour_verification(correction_colors, settled_occupied_squares)
             correction_signatures = prefilter_complete_signatures(
                 scores,
                 (self._compound_correction_target,),
@@ -414,6 +435,8 @@ class ReferenceMoveTracker:
                 minimum_square_change=self._minimum_square_change,
             )
             occupied = settled_occupied_squares
+            if footprints and occupied is not None:
+                self._occupancy_head_used = True
             possible_castles = tuple(
                 (king_source, king_destination, rook_source, rook_destination)
                 for king_source, king_destination, rook_source, rook_destination in footprints
@@ -491,6 +514,7 @@ class ReferenceMoveTracker:
                 ui_quarter_turns,
                 settled_occupied_squares,
             )
+            self._record_colour_verification(piece_colors, settled_occupied_squares)
             complete_signatures = prefilter_complete_signatures(
                 scores,
                 complete_candidate_signatures,
@@ -927,6 +951,7 @@ class ReferenceMoveTracker:
                 scores,
             )
         if occupancy_footprint_override:
+            self._occupancy_head_used = True
             decision_details = {
                 **(decision_details or {}),
                 "footprint_verification": "occupancy",
@@ -1014,6 +1039,21 @@ class ReferenceMoveTracker:
             ui_quarter_turns,
             occupied_squares,
         )
+
+    def _record_colour_verification(
+        self, classifications: dict[Square, PieceColorClassification],
+        occupied_squares: Collection[Square] | None,
+    ) -> None:
+        if occupied_squares is None:
+            return
+        self._occupancy_head_used = True
+        digest = getattr(self._piece_colour_model, "model_digest", None)
+        if isinstance(digest, str):
+            self._colour_model_digest = digest
+            self._uncertain_colour_predictions += sum(
+                classification.label == "uncertain"
+                for classification in classifications.values()
+            )
 
     def _clear_compound_correction(self) -> None:
         self._compound_correction_target = None

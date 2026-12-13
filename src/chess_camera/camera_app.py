@@ -124,13 +124,17 @@ from .lichess_worker import (
     LichessMoveSubmissionWorker,
 )
 from .occupancy import OccupancyUpdate, detect_starting_position_orientation
+from .live_gameplay_telemetry import LiveGameplayTelemetry
 from .board_recognition import (
     BoardRecognitionDetector,
+    BoardRecognitionModel,
     PieceColorLabel,
+    load_playable_model,
 )
 from .offline_clock import OfflineClock, OfflineClockSnapshot
 from .whole_board_tools import (
     close_vision_tools,
+    evaluated_board_model_options,
     install_vision_tools,
     vision_discontinuity,
     vision_move_accepted,
@@ -173,6 +177,8 @@ from .reference_store import ReferenceImageStore
 _SETTINGS_ORGANIZATION = "ChessProject"
 _SETTINGS_APPLICATION = "ChessboardCamera"
 _CAMERA_SETTING = "camera/device_id"
+_BOARD_MODEL_PATH_SETTING = "vision/active_board_model_path"
+_BOARD_MODEL_DIGEST_SETTING = "vision/active_board_model_digest"
 _CAMERA_NAME_SETTING = "camera/device_name"
 _PROJECTOR_SETTING = "projector/screen_name"
 _PROJECTOR_LABEL_SETTING = "projector/screen_label"
@@ -1072,6 +1078,22 @@ def _stored_lichess_ai_clock(
     return enabled, limit, increment
 
 
+def _save_lichess_ai_defaults(
+    settings: QSettings,
+    level: int,
+    color: str,
+    clock_enabled: bool,
+    clock_limit: int,
+    clock_increment: int,
+) -> None:
+    settings.setValue(_LICHESS_AI_LEVEL_SETTING, level)
+    settings.setValue(_LICHESS_AI_COLOR_SETTING, color)
+    settings.setValue(_LICHESS_AI_CLOCK_ENABLED_SETTING, clock_enabled)
+    settings.setValue(_LICHESS_AI_CLOCK_LIMIT_SETTING, clock_limit)
+    settings.setValue(_LICHESS_AI_CLOCK_INCREMENT_SETTING, clock_increment)
+    settings.sync()
+
+
 def _lichess_clock_limit_label(seconds: int) -> str:
     if seconds < 60:
         return f"{seconds} seconds"
@@ -1387,18 +1409,21 @@ class LichessAiGameDialog(QDialog):
         self.setLayout(layout)
 
     @property
-    def configuration(
-        self,
-    ) -> tuple[int, AiChallengeColor, int | None, int | None]:
-        color = cast(AiChallengeColor, self._color.currentData())
-        if not self._clock_enabled.isChecked():
-            return self._level.value(), color, None, None
+    def preferences(self) -> tuple[int, AiChallengeColor, bool, int, int]:
         return (
             self._level.value(),
-            color,
+            cast(AiChallengeColor, self._color.currentData()),
+            self._clock_enabled.isChecked(),
             cast(int, self._clock_limit.currentData()),
             cast(int, self._clock_increment.currentData()),
         )
+
+    @property
+    def configuration(
+        self,
+    ) -> tuple[int, AiChallengeColor, int | None, int | None]:
+        level, color, clock_enabled, limit, increment = self.preferences
+        return level, color, limit if clock_enabled else None, increment if clock_enabled else None
 
 
 class CameraWindow(QMainWindow):
@@ -1520,7 +1545,25 @@ class CameraWindow(QMainWindow):
         self._alignment_monitor.recovery_failed.connect(
             self._alignment_recovery_failed
         )
-        self._occupancy_detector = BoardRecognitionDetector()
+        self._board_model_path = str(self._settings.value(_BOARD_MODEL_PATH_SETTING, ""))
+        self._board_model_digest = str(self._settings.value(_BOARD_MODEL_DIGEST_SETTING, ""))
+        selected_board_model: BoardRecognitionModel | None = None
+        if self._board_model_path:
+            try:
+                if not self._board_model_digest:
+                    raise ValueError("The saved Board Recognition model has no artifact digest.")
+                selected_board_model = load_playable_model(
+                    Path(self._board_model_path), self._board_model_digest
+                )
+            except ValueError as error:
+                QTimer.singleShot(
+                    0, lambda message=str(error): _show_message(
+                        self, "Board Recognition model",
+                        f"{message}\n\nUsing the default model for this session.",
+                    )
+                )
+                self._board_model_path = self._board_model_digest = ""
+        self._occupancy_detector = BoardRecognitionDetector(model=selected_board_model)
         self._board_edge_activity_detector = BoardEdgeActivityDetector()
         self._obstruction_blocking = True
         self._obstruction_detected = False
@@ -1552,7 +1595,7 @@ class CameraWindow(QMainWindow):
         self._promotion_activity_detector = (
             ManipulationSettlingDetector()
         )
-        self._reference_move_tracker = ReferenceMoveTracker()
+        self._reference_move_tracker = ReferenceMoveTracker(piece_colour_model=selected_board_model)
         self._detection_timing = DetectionTimingMonitor()
         self._piece_synchronizer = PiecePositionSynchronizer()
         self._legal_game = LegalGame()
@@ -2769,6 +2812,22 @@ class CameraWindow(QMainWindow):
 
         chess_tab = QWidget()
         chess_layout = QFormLayout()
+        model_selector = QComboBox()
+        model_selector.setObjectName("boardRecognitionModel")
+        model_selector.addItem("Existing default", "")
+        active_model_path = getattr(self, "_board_model_path", "")
+        try:
+            model_options = evaluated_board_model_options(self._settings)
+        except (OSError, ValueError) as error:
+            model_options = {}
+            model_selector.setToolTip(f"Could not read evaluated models: {error}")
+            chess_layout.addRow(QLabel(f"Could not read evaluated models: {error}"))
+        for path, (label, _) in model_options.items():
+            model_selector.addItem(label, path)
+        if active_model_path and model_selector.findData(active_model_path) < 0:
+            model_selector.addItem(f"Current model ({Path(active_model_path).stem})", active_model_path)
+        model_selector.setCurrentIndex(model_selector.findData(active_model_path))
+        chess_layout.addRow("Board Recognition model:", model_selector)
         promotion_mode = QComboBox()
         promotion_mode.addItem("Auto-queen", "auto-queen")
         promotion_mode.addItem(
@@ -2909,7 +2968,17 @@ class CameraWindow(QMainWindow):
             | QDialogButtonBox.StandardButton.Apply
         )
 
-        def apply_values() -> None:
+        def apply_values() -> bool:
+            model_path = model_selector.currentData()
+            if model_path != getattr(self, "_board_model_path", ""):
+                if not self._vision_tools.board_experiment_ready("Board Recognition model"):
+                    return False
+                digest = model_options[model_path][1] if model_path else ""
+                try:
+                    self._select_board_recognition_model(model_path, digest)
+                except (OSError, ValueError) as error:
+                    _show_message(self, "Board Recognition model", str(error))
+                    return False
             selected_camera = camera_selector.currentData()
             camera_keys = [
                 self._device_key(device) for device in self._devices
@@ -2967,31 +3036,19 @@ class CameraWindow(QMainWindow):
             selected_ai_color = ai_color.currentData()
             if not isinstance(selected_ai_color, str):
                 raise RuntimeError("AI color has no stored identity.")
-            self._settings.setValue(
-                _LICHESS_AI_LEVEL_SETTING,
+            _save_lichess_ai_defaults(
+                self._settings,
                 ai_level.value(),
-            )
-            self._settings.setValue(
-                _LICHESS_AI_COLOR_SETTING,
                 selected_ai_color,
-            )
-            self._settings.setValue(
-                _LICHESS_AI_CLOCK_ENABLED_SETTING,
                 ai_clock_enabled.isChecked(),
+                cast(int, ai_clock_limit.currentData()),
+                cast(int, ai_clock_increment.currentData()),
             )
-            self._settings.setValue(
-                _LICHESS_AI_CLOCK_LIMIT_SETTING,
-                ai_clock_limit.currentData(),
-            )
-            self._settings.setValue(
-                _LICHESS_AI_CLOCK_INCREMENT_SETTING,
-                ai_clock_increment.currentData(),
-            )
-            self._settings.sync()
+            return True
 
         def accept_values() -> None:
-            apply_values()
-            dialog.accept()
+            if apply_values():
+                dialog.accept()
 
         buttons.accepted.connect(accept_values)
         buttons.rejected.connect(dialog.reject)
@@ -3078,6 +3135,22 @@ class CameraWindow(QMainWindow):
         self._projector_window.set_board_illumination_percent(percent)
         self._settings.setValue(_BOARD_ILLUMINATION_SETTING, percent)
         self._settings.sync()
+
+    def _select_board_recognition_model(self, path: str, digest: str) -> None:
+        model = load_playable_model(Path(path) if path else None, digest)
+        previous_path = self._settings.value(_BOARD_MODEL_PATH_SETTING, "")
+        previous_digest = self._settings.value(_BOARD_MODEL_DIGEST_SETTING, "")
+        self._settings.setValue(_BOARD_MODEL_PATH_SETTING, path)
+        self._settings.setValue(_BOARD_MODEL_DIGEST_SETTING, digest)
+        self._settings.sync()
+        if self._settings.status() != QSettings.Status.NoError:
+            self._settings.setValue(_BOARD_MODEL_PATH_SETTING, previous_path)
+            self._settings.setValue(_BOARD_MODEL_DIGEST_SETTING, previous_digest)
+            raise OSError("Could not save the Board Recognition model selection.")
+        self._occupancy_detector.set_model(model)
+        self._reference_move_tracker.set_board_recognition_model(model)
+        self._board_model_path = path
+        self._board_model_digest = digest
 
     def _set_promotion_mode(self, mode: str) -> None:
         if mode not in ("auto-queen", "select-promoted-piece"):
@@ -4796,6 +4869,9 @@ class CameraWindow(QMainWindow):
 
     def _timed_occupancy_tick(self) -> None:
         if self._exclusive_board_diagnostic_active:
+            telemetry = getattr(self, "_live_gameplay_telemetry", None)
+            if telemetry is not None:
+                telemetry.pause(monotonic())
             self._sample_obstruction()
             self._update_obstruction_indicator()
             return
@@ -4898,7 +4974,70 @@ class CameraWindow(QMainWindow):
             and self._offline_clock.snapshot().expired_player is not None
         )
 
+    def _live_gameplay_frame(self, at: float) -> LiveGameplayTelemetry | None:
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is None:
+            return None
+        digest = self._occupancy_detector.loaded_model_digest
+        frame = self._latest_frame
+        if digest is None or frame is None:
+            return None
+        controller = self._lichess_game_controller
+        if controller is not None:
+            expected = controller.expected_signature
+            telemetry.frame(
+                model_digest=digest, mode="lichess", game=controller.game_id,
+                position=controller.physical_position, frame=frame, at=at,
+                expected_uci=None if expected is None else expected.uci,
+            )
+        elif self._game_mode == "offline-game":
+            telemetry.frame(
+                model_digest=digest, mode="offline", game=self._legal_game,
+                position=self._piece_synchronizer.position, frame=frame, at=at,
+            )
+        else:
+            telemetry.discard()
+            return None
+        return telemetry
+
+    def _live_gameplay_tracker_update(
+        self, update: ReferenceTrackerUpdate, at: float, *, promotion: bool = False,
+    ) -> LiveGameplayTelemetry | None:
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is None:
+            return None
+        if update.state in ("activity", "waiting-for-clear"):
+            telemetry.block_frame(at)
+            return None
+        if update.state in (
+            "uninitialized", "illegal-removal", "illegal-relocation",
+            "compound-correction-restored",
+        ) or (update.state == "watching" and not promotion):
+            telemetry.discard()
+            return None
+        telemetry = CameraWindow._live_gameplay_frame(self, at)
+        if telemetry is not None and update.state != "settling":
+            telemetry.verification(
+                occupancy_used=update.occupancy_head_used,
+                colour_digest=update.colour_model_digest,
+                uncertain_colour=update.uncertain_colour_predictions,
+            )
+        return telemetry
+
     def _update_occupancy(self) -> None:
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is None and isinstance(self, CameraWindow):
+            telemetry = self._live_gameplay_telemetry = LiveGameplayTelemetry()
+        if telemetry is None:
+            CameraWindow._process_occupancy(self)
+            return
+        started = telemetry.begin_tick()
+        try:
+            CameraWindow._process_occupancy(self)
+        finally:
+            telemetry.finish_tick(started)
+
+    def _process_occupancy(self) -> None:
         resync_game = None
         resync_game_id = getattr(self, "_lichess_resync_game_id", None)
         if resync_game_id is None and getattr(self, "_latest_lichess_game", None) is not None:
@@ -5007,6 +5146,11 @@ class CameraWindow(QMainWindow):
             self._lichess_resync_last_frame = self._latest_frame
         if resync_game is None and not camera_resync and self._run_reference_first_gameplay_tick():
             return
+        telemetry = None
+        observed_at = (
+            monotonic()
+            if getattr(self, "_live_gameplay_telemetry", None) is not None else None
+        )
         try:
             update = self._occupancy_detector.observe(
                 self._latest_frame,
@@ -5018,6 +5162,21 @@ class CameraWindow(QMainWindow):
                 f"Occupancy unavailable: {error}"
             )
             return
+        if (
+            observed_at is not None
+            and resync_game is None
+            and not camera_resync
+            and self._gameplay_occupancy_refresh_pending
+            and self._reference_move_tracker.initialized
+            and not self._reset_to_start_requested
+            and not self._reconciliation_requested
+            and not self._offline_restore_requested
+            and self._pending_lichess_local_move is None
+            and not CameraWindow._offline_clock_has_expired(self)
+        ):
+            telemetry = CameraWindow._live_gameplay_frame(self, observed_at)
+        if telemetry is not None:
+            telemetry.occupancy_prediction(self._occupancy_detector.latest_uncertain_predictions)
         if update.result is None:
             self._occupancy_status.setText(
                 f"Occupancy stabilizing: {update.observation_count}/"
@@ -5341,6 +5500,10 @@ class CameraWindow(QMainWindow):
                 for game in pending_games
                 for signature in game.physical_move_signatures
             )
+        observed_at = (
+            monotonic()
+            if getattr(self, "_live_gameplay_telemetry", None) is not None else 0.0
+        )
         try:
             update = self._reference_move_tracker.observe(
                 self._latest_frame,
@@ -5372,6 +5535,7 @@ class CameraWindow(QMainWindow):
                 f"Reference tracking unavailable: {error}"
             )
             return
+        telemetry = CameraWindow._live_gameplay_tracker_update(self, update, observed_at)
         status_message = _reference_tracking_status_message(update)
         if status_message is not None:
             self._occupancy_status.setText(status_message)
@@ -5522,6 +5686,8 @@ class CameraWindow(QMainWindow):
                         f"{error}"
                     )
                     return
+                if telemetry is not None:
+                    telemetry.accept(lichess_signature.kind, at=monotonic())
                 self._board_widget.set_pieces(position_update.position)
                 self._board_widget.set_occupied_squares(
                     position_update.position
@@ -5562,6 +5728,8 @@ class CameraWindow(QMainWindow):
             self._project_illegal_correction_squares(
                 update.correction_squares
             )
+            if telemetry is not None:
+                telemetry.discard()
             return
         if update.state == "illegal-removal" and update.move is not None:
             if lichess_controller is not None:
@@ -5610,6 +5778,8 @@ class CameraWindow(QMainWindow):
                 None,
             )
             if candidate is None:
+                if telemetry is not None:
+                    telemetry.discard()
                 self._reference_move_tracker.reset_activity()
                 synchronization = lichess_controller.require_reconciliation(
                     "The verified compound Lichess reply is no longer "
@@ -5618,7 +5788,10 @@ class CameraWindow(QMainWindow):
                 self._piece_status.setText(synchronization.message)
                 self._lichess_sync_status.setText(synchronization.message)
                 return
-            self._begin_lichess_local_move_submission(
+            CameraWindow._submit_live_tracked_lichess_move(
+                self,
+                telemetry,
+                "compound",
                 update.move,
                 candidate.reply_signature.uci,
                 candidate.final_result,
@@ -5629,6 +5802,7 @@ class CameraWindow(QMainWindow):
             return
         source, destination = update.move
         legal_move: LegalMoveResult | None = None
+        move_kind = "ordinary"
         offline_move_game: LegalGame | None = None
         inferred_offline_turn = False
         lichess_pending = (
@@ -5654,6 +5828,8 @@ class CameraWindow(QMainWindow):
                 and local_signature.kind
                 in ("promotion", "capture-promotion")
             ):
+                if telemetry is not None:
+                    telemetry.pause(monotonic())
                 self._start_promotion_selection(update.move)
                 return
             try:
@@ -5661,15 +5837,21 @@ class CameraWindow(QMainWindow):
                     update.move
                 )
             except ValueError:
+                if telemetry is not None:
+                    telemetry.discard()
                 self._reject_unconfirmed_lichess_move(update.move)
                 return
-            self._begin_lichess_local_move_submission(
+            CameraWindow._submit_live_tracked_lichess_move(
+                self,
+                telemetry,
+                local_signature.kind if local_signature is not None else move_kind,
                 update.move,
                 uci,
                 legal_move,
             )
             return
         if lichess_pending:
+            move_kind = lichess_signature.kind
             expected_move = (
                 lichess_signature.source,
                 lichess_signature.destination,
@@ -5706,6 +5888,8 @@ class CameraWindow(QMainWindow):
                 ),
                 None,
             )
+            if local_signature is not None:
+                move_kind = local_signature.kind
             if (
                 self._promotion_mode == "select-promoted-piece"
                 and local_signature is not None
@@ -5714,6 +5898,10 @@ class CameraWindow(QMainWindow):
             ):
                 if inferred_offline_turn:
                     self._legal_game = offline_move_game
+                    if telemetry is not None:
+                        telemetry.adopt_offline_game(offline_move_game)
+                if telemetry is not None:
+                    telemetry.pause(monotonic())
                 self._start_promotion_selection(update.move)
                 return
             try:
@@ -5722,6 +5910,8 @@ class CameraWindow(QMainWindow):
                     destination,
                 )
             except ValueError as error:
+                if telemetry is not None:
+                    telemetry.discard()
                 self._reference_move_tracker.reset_activity()
                 self._last_rejected_move = update.move
                 self._board_widget.set_illegal_source(source)
@@ -5750,6 +5940,8 @@ class CameraWindow(QMainWindow):
                 )
             self._reference_move_tracker.commit_accepted(update.move)
         except ValueError as error:
+            if telemetry is not None:
+                telemetry.discard()
             self._piece_synchronizer.restore(previous_position)
             if offline_move_game is not None and legal_move is not None:
                 offline_move_game.rollback()
@@ -5760,8 +5952,12 @@ class CameraWindow(QMainWindow):
             return
         if inferred_offline_turn and offline_move_game is not None:
             self._legal_game = offline_move_game
+            if telemetry is not None:
+                telemetry.adopt_offline_game(offline_move_game)
             self._offline_turn_inference_pending = False
             self._pending_offline_games = None
+        if telemetry is not None:
+            telemetry.accept(move_kind, at=monotonic())
         self._board_widget.set_pieces(position_update.position)
         self._board_widget.set_occupied_squares(position_update.position)
         self._board_widget.set_illegal_source(None)
@@ -6060,6 +6256,9 @@ class CameraWindow(QMainWindow):
         self,
         reason: str | None = None,
     ) -> None:
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.pause(monotonic())
         selection = self._pending_promotion_selection
         if selection is None or selection.piece is None:
             return
@@ -6145,6 +6344,10 @@ class CameraWindow(QMainWindow):
             return
         selection.blackout_frame = self._latest_frame
         grid = self._calibration_result.mapping.camera_grid
+        observed_at = (
+            monotonic()
+            if getattr(self, "_live_gameplay_telemetry", None) is not None else 0.0
+        )
         try:
             occupancy = self._occupancy_detector.observe(
                 self._latest_frame, grid, self._board_quarter_turns,
@@ -6156,6 +6359,9 @@ class CameraWindow(QMainWindow):
             return
         if self._detect_automatic_starting_position(occupancy):
             return
+        telemetry = CameraWindow._live_gameplay_frame(self, observed_at)
+        if telemetry is not None:
+            telemetry.occupancy_prediction(self._occupancy_detector.latest_uncertain_predictions)
         if occupancy.state != "stable" or occupancy.result is None:
             self._occupancy_status.setText(
                 "Waiting for stable promotion replacement occupancy."
@@ -6174,6 +6380,14 @@ class CameraWindow(QMainWindow):
         moving_colour_probability = (
             white_probability if moving_piece.isupper() else 1.0 - white_probability
         )
+        if telemetry is not None:
+            telemetry.verification(
+                occupancy_used=True, colour_digest=model.model_digest,
+                uncertain_colour=int(
+                    1.0 - model.colour_confidence_threshold < white_probability
+                    < model.colour_confidence_threshold
+                ),
+            )
         if not (
             occupancy.result.labels[source] == "empty"
             and occupancy.result.labels[destination] == "occupied"
@@ -6200,6 +6414,7 @@ class CameraWindow(QMainWindow):
                 f"Promotion replacement verification failed: {error}"
             )
             return
+        CameraWindow._live_gameplay_tracker_update(self, update, observed_at, promotion=True)
         if update.state == "accepted" and update.move == selection.move:
             if controller is None:
                 self._accept_offline_promotion(
@@ -6217,7 +6432,10 @@ class CameraWindow(QMainWindow):
                 return
             move = selection.move
             self._pending_promotion_selection = None
-            self._begin_lichess_local_move_submission(move, uci, result)
+            CameraWindow._submit_live_tracked_lichess_move(
+                self, telemetry, "capture-promotion" if "x" in result.san else "promotion",
+                move, uci, result,
+            )
             return
         if update.state in ("watching", "ambiguous", "illegal-removal"):
             self._show_promotion_confirmation()
@@ -6396,6 +6614,9 @@ class CameraWindow(QMainWindow):
             )
             return
         self._pending_promotion_selection = None
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.accept("capture-promotion" if "x" in legal_move.san else "promotion", at=monotonic())
         CameraWindow._finish_offline_move(self, move, previous_position, legal_move)
 
     def _finish_offline_move(
@@ -6436,6 +6657,9 @@ class CameraWindow(QMainWindow):
             self._project_offline_accepted_move(move)
 
     def _fail_promotion_selection(self, message: str) -> None:
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.discard()
         self._pending_promotion_selection = None
         self._promotion_activity_detector.reset()
         self._projector_window.show_black()
@@ -6448,6 +6672,24 @@ class CameraWindow(QMainWindow):
         else:
             self._piece_status.setText(message)
         self._projector_status.setText(message)
+
+    def _submit_live_tracked_lichess_move(
+        self, telemetry: LiveGameplayTelemetry | None, move_kind: str,
+        move: tuple[Square, Square], uci: str, result: LegalMoveResult,
+        *, compound_candidate: CompoundMoveCandidate | None = None,
+    ) -> None:
+        accepted_at = None if telemetry is None else monotonic()
+        if compound_candidate is None:
+            submitted = self._begin_lichess_local_move_submission(move, uci, result)
+        else:
+            submitted = self._begin_lichess_local_move_submission(
+                move, uci, result, compound_candidate=compound_candidate,
+            )
+        if telemetry is not None and accepted_at is not None:
+            if submitted:
+                telemetry.accept(move_kind, at=accepted_at)
+            else:
+                telemetry.discard()
 
     def _begin_lichess_local_move_submission(
         self,
@@ -6789,6 +7031,9 @@ class CameraWindow(QMainWindow):
         self._board_widget.set_reconciliation_squares(())
         self._piece_synchronizer.reset()
         self._legal_game.reset()
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.reset_offline_game()
         undo_clocks = getattr(self, "_offline_undo_clocks", None)
         if undo_clocks is not None:
             undo_clocks.clear()
@@ -8798,6 +9043,7 @@ class CameraWindow(QMainWindow):
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        _save_lichess_ai_defaults(self._settings, *dialog.preferences)
         level, color, clock_limit, clock_increment = dialog.configuration
         if self._lichess_worker is None:
             self._toggle_lichess_connection()
@@ -9875,8 +10121,7 @@ class CameraWindow(QMainWindow):
             result=result,
             expired_player=expired_player,
             last_move=_projected_last_move(
-                LegalGame(game.state.fen).played_move_notation(game.state.moves[-1])
-                if game.state.moves else None,
+                LegalGame.last_move_notation_from_history(game.initial_fen, game.state.moves),
                 game.state.turn,
             ),
         )

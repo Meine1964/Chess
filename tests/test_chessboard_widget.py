@@ -1030,6 +1030,8 @@ def test_main_commands_are_available_from_menus(
         "Occupation Image Explorer...",
         "Capture occupation error",
         "Train occupation AI",
+        "Run board augmentation experiment...",
+        "Board Recognition evaluation...",
         "Test occupation AI",
         None,
         "Collect obstruction images...",
@@ -1182,6 +1184,54 @@ def test_ai_game_dialog_uses_requested_development_defaults(
     assert clock_increment.findData(0) == -1
     assert dialog.configuration == (4, "white", 0, 5)
     dialog.close()
+
+
+def test_new_lichess_game_saves_confirmed_choices_but_not_cancelled_edits(
+    application: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtWidgets import QDialog
+
+    from src.chess_camera.camera_app import CameraWindow, LichessAiGameDialog
+
+    class SetupTestWindow(CameraWindow):
+        def __init__(self) -> None:
+            QMainWindow.__init__(self)
+            self._settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+            self._latest_lichess_state = None
+            self._lichess_ai_creation_thread = None
+            self._pending_created_lichess_game_id = None
+            self._lichess_worker = None
+            self.connect_attempts = 0
+
+        def _toggle_lichess_connection(self) -> None:
+            self.connect_attempts += 1
+
+    def confirm(dialog: LichessAiGameDialog) -> int:
+        dialog._level.setValue(7)
+        dialog._color.setCurrentIndex(dialog._color.findData("black"))
+        dialog._clock_limit.setCurrentIndex(dialog._clock_limit.findData(120))
+        dialog._clock_increment.setCurrentIndex(dialog._clock_increment.findData(3))
+        dialog._clock_enabled.setChecked(False)
+        assert dialog.configuration == (7, "black", None, None)
+        return QDialog.DialogCode.Accepted
+
+    def cancel(dialog: LichessAiGameDialog) -> int:
+        assert dialog.preferences == (7, "black", False, 120, 3)
+        dialog._level.setValue(2)
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(LichessAiGameDialog, "exec", confirm)
+    window = SetupTestWindow()
+    window._start_new_lichess_game()
+    assert window.connect_attempts == 1
+
+    monkeypatch.setattr(LichessAiGameDialog, "exec", cancel)
+    reopened = SetupTestWindow()
+    reopened._start_new_lichess_game()
+    reopened._start_new_lichess_game()
+    assert reopened.connect_attempts == 0
 
 
 def test_legacy_lichess_clock_preset_migrates_to_separate_values(

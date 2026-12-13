@@ -1103,3 +1103,7 @@ The following are measured implementation choices, not unresolved architecture:
 5. CPU, DirectML, CUDA, and ONNX runtime latency on the target computer;
 6. numerical model-promotion thresholds;
 7. source-balancing weights and the final automatic gameplay interval.
+
+The [geometric augmentation pilot](./board-recognition-geometric-augmentation-experiment.md)
+compares the current Board Recognition model with and without mild jitter
+without changing gameplay or promoting a model.

@@ -423,7 +423,8 @@ all-64 stepping remain planned test modes.
   projected clock. The other clock has no move label. Desktop clocks are unchanged.
 - Use source-destination notation with an uppercase piece prefix for kings,
   queens, rooks, bishops, and knights (`Ng1-f3`), but no prefix
-  for pawn moves (`e2-e4`). Append an uppercase promotion suffix when
+  for pawn moves (`e2-e4`). Use `x` for captures (`Nf3xe5` or `e5xd6`
+  en passant) and `-` for non-captures. Append an uppercase promotion suffix when
   applicable (`e7-e8=Q`). Show castling as `O-O` or `O-O-O`. Use the same glyph height as the clock
   digits and follow their rotation, perspective, offset, and visibility.
   Projection cannot extend beyond the display's usable area.

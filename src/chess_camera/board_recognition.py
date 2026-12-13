@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter_ns
 from typing import Literal, Protocol
 
 import cv2
@@ -18,10 +19,11 @@ from .board_detector import FloatArray, ImageArray
 from .model_installation import gameplay_model_path
 from .chess_position import Square
 from .occupancy import OccupancyResult, OccupancyUpdate
-from .whole_board_data import board_region, canonical_board_image
+from .whole_board_data import CANONICAL_IMAGE_SIZE, board_region, canonical_board_image
 
 MODEL_SCHEMA_VERSION = 1
 MODEL_INPUT_SIZE = 512
+SUPPORTED_MODEL_INPUT_SIZES = (384, MODEL_INPUT_SIZE)
 MODEL_CHANNELS = 3
 DEFAULT_MODEL_PATH = (
     Path(__file__).resolve().parents[2] / "models" / "board-recognition.onnx"
@@ -71,7 +73,9 @@ def _sigmoid(values: NDArray[np.float32]) -> NDArray[np.float32]:
 
 
 class BoardRecognitionModel:
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(
+        self, path: Path | None = None, *, measure_inference: bool = False,
+    ) -> None:
         if path is None:
             path = gameplay_model_path(DEFAULT_MODEL_PATH)
         metadata_path = path.with_suffix(".json")
@@ -86,7 +90,8 @@ class BoardRecognitionModel:
         if (
             not isinstance(metadata, dict)
             or metadata.get("schema_version") != MODEL_SCHEMA_VERSION
-            or metadata.get("input_size") != MODEL_INPUT_SIZE
+            or type(metadata.get("input_size")) is not int
+            or metadata["input_size"] not in SUPPORTED_MODEL_INPUT_SIZES
             or metadata.get("input_channels") != MODEL_CHANNELS
             or metadata.get("output_order") != ["occupancy", "white"]
             or metadata.get("square_order") != "a8-h8,...,a1-h1"
@@ -111,18 +116,24 @@ class BoardRecognitionModel:
             raise ValueError(
                 f"Board Recognition AI model could not be loaded: {error}"
             ) from error
+        if set(self._network.getUnconnectedOutLayersNames()) != {"occupancy", "white"}:
+            raise ValueError("Board Recognition AI must declare occupancy and white outputs.")
         self.occupancy_threshold = float(occupancy_threshold)
         self.occupancy_uncertainty = float(occupancy_uncertainty)
         self.colour_confidence_threshold = float(colour_threshold)
         self.model_digest = digest
+        self.input_size: int = metadata["input_size"]
+        self._measure_inference = measure_inference
+        self.last_inference_ms: float | None = None
 
     def predict(self, canonical: ImageArray) -> BoardProbabilities:
-        tensor = prepare_board_input(canonical)[None, ...]
-        self._network.setInput(tensor)
+        tensor = prepare_board_input(canonical, size=self.input_size)[None, ...]
         try:
-            outputs = self._network.forward(
-                self._network.getUnconnectedOutLayersNames()
-            )
+            self._network.setInput(tensor)
+            start = perf_counter_ns() if self._measure_inference else None
+            outputs = self._network.forward(("occupancy", "white"))
+            if start is not None:
+                self.last_inference_ms = (perf_counter_ns() - start) / 1e6
         except cv2.error as error:
             raise ValueError(
                 f"Board Recognition AI inference failed: {error}"
@@ -158,6 +169,11 @@ class BoardRecognitionDetector:
             maxlen=required_observations
         )
         self.latest: BoardProbabilities | None = None
+        self.latest_uncertain_predictions = 0
+
+    @property
+    def loaded_model_digest(self) -> str | None:
+        return None if self._model is None else self._model.model_digest
 
     @property
     def model(self) -> BoardPredictor:
@@ -168,6 +184,11 @@ class BoardRecognitionDetector:
     def reset(self) -> None:
         self._history.clear()
         self.latest = None
+        self.latest_uncertain_predictions = 0
+
+    def set_model(self, model: BoardPredictor) -> None:
+        self._model = model
+        self.reset()
 
     def reset_observations(self) -> None:
         self.reset()
@@ -190,6 +211,7 @@ class BoardRecognitionDetector:
         classes = np.full((8, 8), -1, dtype=np.int8)
         classes[prediction.occupancy <= low] = 0
         classes[prediction.occupancy >= high] = 1
+        self.latest_uncertain_predictions = int(np.count_nonzero(classes == -1))
         self._history.append(classes)
         count = len(self._history)
         if count < self._required_observations:
@@ -208,6 +230,18 @@ class BoardRecognitionDetector:
             self._required_observations,
             OccupancyResult(labels, prediction.occupancy),
         )
+
+
+def load_playable_model(
+    path: Path | None, expected_digest: str = "",
+) -> BoardRecognitionModel:
+    model = BoardRecognitionModel(path)
+    if expected_digest and model.model_digest != expected_digest:
+        raise ValueError("The selected Board Recognition model has changed on disk.")
+    model.predict(
+        np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), dtype=np.uint8)
+    )
+    return model
 
 
 def classify_piece_colours(

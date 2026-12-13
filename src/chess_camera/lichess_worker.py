@@ -690,7 +690,6 @@ class LichessConnectionWorker(QObject):
     ) -> LichessPollingSnapshot:
         observed_at = monotonic()
         observed_wall_ms = int(time() * 1000)
-        snapshot = self._polling_snapshot(game)
         if authoritative.game.game_id != game.game_id:
             raise LichessProtocolError(
                 "The polling clock snapshot belongs to another game."
@@ -699,12 +698,23 @@ class LichessConnectionWorker(QObject):
             authoritative.game.state.status == "outoftime"
             and authoritative.game.state.result != "*"
         ):
+            self._polling_snapshot(game)
             return self._final_polling_snapshot(game.game_id, authoritative)
         try:
             authoritative_board = chess.Board(
                 authoritative.game.state.fen
             )
             authoritative_fen = authoritative_board.fen()
+        except ValueError as error:
+            raise LichessProtocolError(
+                "The polling clock snapshot has an invalid FEN."
+            ) from error
+        with self._polling_lock:
+            snapshot = self._polling_snapshot_locked(
+                game, opening_export=authoritative.game,
+                opening_export_fen=authoritative_fen,
+            )
+        try:
             current_board = chess.Board(snapshot.game.state.fen)
         except ValueError as error:
             raise LichessProtocolError(
@@ -960,6 +970,9 @@ class LichessConnectionWorker(QObject):
     def _polling_snapshot_locked(
         self,
         game: OngoingGame,
+        *,
+        opening_export: LichessGameFull | None = None,
+        opening_export_fen: str | None = None,
     ) -> LichessPollingSnapshot:
         try:
             current_board = chess.Board(game.current_fen)
@@ -968,6 +981,21 @@ class LichessConnectionWorker(QObject):
                 "The ongoing Lichess game has an invalid current FEN."
             ) from error
         current_fen = current_board.fen()
+        if (
+            self._polling_game_id != game.game_id
+            and opening_export is not None
+            and opening_export_fen is not None
+            and (
+                not opening_export.state.moves
+                or (
+                    len(opening_export.state.moves) == 1
+                    and opening_export_fen == current_fen
+                )
+            )
+        ):
+            self._set_polling_baseline(game.game_id, opening_export.initial_fen)
+            self._polling_fen = opening_export_fen
+            self._polling_moves = opening_export.state.moves
         if self._polling_game_id != game.game_id:
             self._set_polling_baseline(game.game_id, current_fen)
         elif current_fen != self._polling_fen:

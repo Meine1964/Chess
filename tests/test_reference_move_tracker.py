@@ -764,6 +764,9 @@ def test_rook_capture_uses_board_colour_head_at_occupied_destination(
     )
 
     assert (update.state == "accepted") is accepted
+    assert update.occupancy_head_used
+    assert update.colour_model_digest == "capture-colour"
+    assert update.uncertain_colour_predictions == len(occupied) - (piece_colour != "uncertain")
     if accepted:
         assert update.move == (source, destination)
 
@@ -808,9 +811,12 @@ def test_exact_ordinary_signature_skips_piece_color_classification(
         moved,
         game.position,
         game.physical_move_signatures,
+        settled_occupied_squares=frozenset(game.position) - {source} | {destination},
     )
     assert update.state == "accepted"
     assert update.move == (source, destination)
+    assert not update.occupancy_head_used
+    assert update.colour_model_digest is None
 
 
 def test_occupancy_overrides_only_destination_footprint_ratio(

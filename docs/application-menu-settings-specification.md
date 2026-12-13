@@ -13,6 +13,18 @@ main window.
 
 ### Tools: Vision data foundation
 
+- **Run board augmentation experiment...** launches the isolated
+  [Board Recognition pilot](./board-recognition-geometric-augmentation-experiment.md)
+  from Board setup / diagnostic mode with Lichess disconnected.
+- **Board Recognition evaluation...** opens the comparison for an external
+  pilot or Phase 2 workspace. Evaluate a row to prepare and score that
+  variant, or evaluate all installed variants together. Starting evaluation
+  automatically enters Board setup / diagnostic mode and disconnects Lichess
+  locally unless another operation must finish first. Opening the table
+  alone does not change play.
+  Evaluation does not select a gameplay model. **File > Settings > Chess >
+  Board Recognition model** selects a loadable evaluated variant explicitly
+  or restores the existing default.
 - **Occupation Image Explorer...** is available only under Tools and opens the whole-board review window. It shows the
   canonical camera image beside the FEN-rendered board, permits FEN correction,
   and lets the reviewer include or exclude individual squares from training.
@@ -113,10 +125,12 @@ after the loaded game has finished, but not during active play or while a
 creation request is pending. It shall open a native AI-game setup dialog with
 level 1 through 8, player color, and clock choices. The dialog shall be
 prefilled from the persistent defaults in File > Settings > Lichess; initial
-defaults are level 4, White, and 10+5. Changes made only in the setup dialog
-apply to that game and shall not replace the persistent defaults. Confirming
-shall create a standard game through the authenticated Lichess AI challenge
-API outside the UI thread. Cancelling shall make no state or network change.
+defaults are level 4, White, and 10+5. Confirming saves the displayed choices
+as the shared defaults for future games and restarts, even if the connection
+or challenge subsequently fails. With the clock off, retain the selected
+initial time and increment for when it is enabled again. Confirming shall
+create a standard game through the authenticated Lichess AI challenge API
+outside the UI thread. Cancelling shall make no state or network change.
 
 When the account event stream reports the selected game finished, or polling
 removes it from the ongoing-game list, the cached game state shall become
