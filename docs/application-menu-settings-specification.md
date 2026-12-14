@@ -13,22 +13,13 @@ main window.
 
 ### Tools: Vision data foundation
 
-- **Run board augmentation experiment...** launches the isolated
-  [Board Recognition pilot](./board-recognition-geometric-augmentation-experiment.md)
-  from Board setup / diagnostic mode with Lichess disconnected.
-- **Board Recognition evaluation...** opens the comparison for an external
-  pilot or Phase 2 workspace. Evaluate a row to prepare and score that
-  variant, or evaluate all installed variants together. Starting evaluation
-  automatically enters Board setup / diagnostic mode and disconnects Lichess
-  locally unless another operation must finish first. Opening the table
-  alone does not change play.
-  Evaluation does not select a gameplay model. **File > Settings > Chess >
-  Board Recognition model** selects a loadable evaluated variant explicitly
-  or restores the existing default, without leaving the current mode or
-  disconnecting Lichess. **Obstruction recognition model**, directly below it,
-  uses an evaluated AI variant in all gameplay modes or restores the default
-  **Board-edge motion (legacy)** gate. If pending game, calibration, or training work
-  blocks the switch, finish it and apply the selection again.
+- **Train and evaluate models** opens **Board Recognition evaluation...** and
+  **Obstruction AI evaluation...**. The libraries are the regular training
+  entry points: Train, Evaluate, Approve. Neither opening a library nor
+  training or evaluating a run selects a gameplay model. **Settings > Chess**
+  lists all approved runs by recipe and timestamp, plus the existing default. The isolated
+  Board Recognition augmentation pilot is still available inside
+  **Legacy comparison...**.
 - **Occupation Image Explorer...** is available only under Tools and opens the whole-board review window. It shows the
   canonical camera image beside the FEN-rendered board, permits FEN correction,
   and lets the reviewer include or exclude individual squares from training.
@@ -38,9 +29,6 @@ main window.
 - **Obstruction Image Explorer...** reviews and corrects stored obstruction
   labels. **Collect obstruction images...** captures operator-labelled clear
   or obstructed views without requiring a trained model.
-- **Obstruction AI evaluation...** compares architectures on the existing
-  reviewed still images. Evaluate one row or all rows; evaluation does not
-  activate a gameplay model. Opening the table does not start training.
 - **Record obstruction comparison...** records live edge and shadow AI
   decisions on the same board images. **Review obstruction comparison...**
   opens a saved clip to label individual frames or ranges and compare gate
@@ -53,16 +41,13 @@ main window.
   images** independently control automatic image saving. Both are on by
   default for existing behavior, and changes persist across restarts.
   These switches do not alter move detection or manual capture tools.
-- Separators divide Tools into occupation (collect, review, train, test),
-  obstruction (collect, review, train, test), and shared capture settings.
-- **Train occupation AI** and **Train obstruction AI** train in the
-  background and automatically install their respective model for gameplay
-  if it passes the independent-session rollout checks. Restart the app to
-  use a newly installed model. Failed checks leave gameplay unchanged.
-- **Live test** in **Obstruction AI evaluation...** runs the selected
-  evaluated model against the live camera. The dialog also offers
-  **Live test latest training candidate**. A white hand is projected between
-  the clocks when the tested model reports an obstruction.
+- **Live test** in either model library tests the selected evaluated run on
+  the live camera without approving it. Dataset disagreement filters and
+  obstruction comparison use the newest evaluated run in the corresponding
+  library, not the gameplay model. Missing evaluation or changed artifacts
+  are reported; ordinary image review and collection do not require a model.
+- The standalone trainers, their automatic gameplay promotion, and the
+  standalone live tests are removed. Existing gameplay selections remain readable.
 - By default, Offline legal games and active Lichess games use board-edge motion for
   obstruction detection without requiring a model. Gameplay reach images
   are saved only if **Collect gameplay obstruction images** is on.
@@ -237,18 +222,9 @@ Acceptance criteria:
 
 ### 2.7 Tools: occupation AI
 
-These commands are in the occupation section of the Tools menu.
-
-- **Train occupation AI** runs the whole-board trainer in the background.
-  Its progress window does not block other app actions. Closing it hides
-  progress; choosing the menu item again reopens the current run.
-  **Cancel training** stops the run. A successfully published candidate also
-  becomes the gameplay model for the next launch if it passes the
-  independent-session rollout checks.
-- **Test occupation AI** opens a stoppable live projector diagnostic using
-  the newest successful test candidate. Predicted White pieces are green,
-  predicted Black pieces are red, and empty squares are not highlighted.
-  The diagnostic does not use Obstruction AI or register moves.
+The Board Recognition library's **Live test** projects predicted White pieces
+in green and Black pieces in red. Empty squares are not highlighted. The
+diagnostic does not use Obstruction AI or register moves.
 
 ### 2.8 Silent pop-ups
 

@@ -517,7 +517,7 @@ The photo retains its aspect ratio and scales to fit its pane.
 
 The board Explorer offers **All images**, **Unverified AI disagreements**,
 and **All AI disagreements**. Selecting a disagreement filter checks saved
-images using the latest published occupation test candidate, without a live
+images using the newest evaluated Board Recognition library run, without a live
 camera. It flags occupancy disagreements and White/Black disagreements on
 squares predicted and labeled occupied. It uses the test candidate's occupancy
 threshold and the diagnostic's 0.5 colour decision; it cannot compare piece
@@ -527,7 +527,7 @@ The unverified filter hides manually verified squares, not entire captures;
 the all-disagreements filter ignores verification and training eligibility.
 
 The Obstruction Explorer offers **All images** and **AI disagreements**.
-The filter checks saved images with the latest published obstruction test
+The filter checks saved images with the newest evaluated Obstruction AI
 candidate, without using the live camera. It shows only saved **Obstructed**
 or **Not obstructed** labels that disagree with a confident opposite model
 decision, including verified labels. Unlabelled images and uncertain
@@ -751,45 +751,19 @@ a training command requires it; no run silently claims a different device.
 Candidate artifacts are written atomically and never replace production files
 until validation, metadata compatibility, and ONNX inference checks pass.
 
-**Tools > Train occupation AI** runs the existing whole-board trainer on the
-board-recognition dataset using DirectML, with a non-modal progress window
-and explicit cancellation. Gameplay, capture, and review remain available.
-Only one trainer can run at a time. Closing progress hides it without
-stopping the process; the menu reopens it. Closing the app cancels training.
-The trainer uses the labels read at startup; later edits and additions
-apply to future runs. If a selected image is removed before it is read,
-training fails explicitly rather than publishing an incomplete run.
-It uses the shared backbone and two 8x8, spatially shared heads; it does not
-train a separate classifier for each square. A successful run must load and
-perform ONNX inference before the candidate directory is published under
-`models/board-recognition-test/`. The diagnostic uses the latest published
-candidate regardless of its gameplay eligibility.
-Retraining keeps the existing validation capture IDs and excludes their
-entire sessions from training, including later additions to those sessions.
-New eligible captures in other sessions can enter training.
+Use **Tools > Train and evaluate models** for the [Board Recognition
+library](./board-model-library-specification.md) and [Obstruction AI
+library](./obstruction-architecture-experiment-specification.md). Both
+snapshot the dataset and keep training, evaluation and approval separate. The
+standalone trainers and their automatic gameplay promotion are no longer part of
+the app. Recent or historical evaluation artifacts must match their saved ONNX
+and metadata digests before live testing or use by a diagnostic.
 
-**Tools > Train obstruction AI** uses the same non-modal DirectML progress
-and cancellation workflow. Only one occupation or obstruction trainer can
-run at a time; requesting the other while training displays the active
-trainer instead. The obstruction trainer requires verified examples of both
-classes in the training and validation sets. It reuses frozen validation
-captures and excludes their entire sessions from training. After validation
-and a successful ONNX inference check, it publishes a separate candidate
-under `models/obstruction-detection-test/`.
-
-When a test partition is assigned, both trainers exclude every capture
-from its sessions from training and threshold selection. A session must
-not overlap the frozen validation partition.
-
-For training started from Tools, use the existing frozen test partition, or
-reserve one before fitting from sessions otherwise eligible for training,
-after setting aside validation. Prefer recent suitable sessions. Reserve
-complete verified boards for occupation and verified examples of both classes
-for obstruction, without exhausting the remaining training data (both classes
-must remain for obstruction). Freeze the selected capture IDs; later captures
-in those sessions remain excluded from fitting. If no suitable holdout can be
-reserved, training may still publish a diagnostic candidate, but cannot install
-it for gameplay. Previously trained candidates are not retroactively accepted.
+The Image Explorers use the newest evaluated run for their task when a
+disagreement filter is selected. Obstruction comparison and the optional
+gameplay capture advisory use the newest evaluated Obstruction AI run. Missing
+or invalid runs are reported; captures can still be saved without advisory
+labels. These diagnostics do not require approval or change gameplay settings.
 
 For the local physical-play rollout, check exported ONNX models on reserved
 sessions before installation. Require no obstruction classified `clear`,
@@ -804,24 +778,11 @@ colour reduces coverage. Use only verified labels included by the review mask
 and count exact boards only when all 64 labels are trusted. Both obstruction
 classes and both occupancy classes must be represented.
 
-Each successful Tools training run reports the holdout results and promotes
-only its own passing model. After candidate publication, atomically replace
-that model's active selection under `models/` to reference the published
-ONNX/JSON pair together. Without an active selection, the original manually
-installed `models/*.onnx` and sibling JSON files remain supported. An invalid
-active selection is reported, not bypassed. Both occupancy recognition and
-the reference move tracker's colour checks resolve the same active Board
-Recognition pair; neither requires a second copy in the top-level model
-directory. Generated candidate directories and active selections are local
-artifacts, not committed; another checkout must train or install its own
-gameplay models. A failed gate, unavailable
-holdout, evaluation or activation error, or cancellation must not replace the
-previous active gameplay model. A candidate that passes the inference smoke
-check remains available for diagnostics even if holdout evaluation or
-activation fails. The dialog reports whether gameplay changed and requires an
-app restart after promotion; a model already loaded by gameplay is not
-replaced in memory. After restarting, confirm the physical starting position and verify a
-legal move with the live camera.
+Existing local `.active` model selections and manually installed ONNX/JSON
+pairs remain readable as the existing default. Invalid selections are
+reported rather than silently bypassed. Train and Evaluate do not create or
+change those pointers. To change to a library model, explicitly approve the
+run and select it in Settings.
 
 The first local rollout attempt did not pass. Inverse-frequency class
 weighting was tried but not retained: the exported obstruction model rejected
@@ -879,10 +840,12 @@ it. Missing or failed advisory AI never blocks a move when the legacy gate
 is selected.
 
 **Settings > Chess > Obstruction recognition model**, directly below Board
-Recognition, explicitly selects an evaluated Obstruction AI variant from the
-workspace selected in **Tools > Obstruction AI evaluation...**, or restores
-the legacy gate. Applying the setting persists the exact artifact path and
-digest and takes effect without a restart, mode change or Lichess disconnect.
+Recognition, explicitly selects an exact approved run from the
+[Obstruction AI model library](./obstruction-architecture-experiment-specification.md),
+or restores the legacy gate. The app verifies the selected run at startup or
+a new game boundary. Approving another run does not change the selection or
+the detector in an active game. An explicit Settings switch takes
+effect without a restart, mode change or Lichess disconnect.
 Pending game/calibration/diagnostic work can block the switch; a load or save
 failure leaves the previous selection active. An unavailable saved artifact
 is reported at startup and blocks physical recognition until the user picks a
@@ -1020,7 +983,8 @@ gate is not part of this implementation.
 
 ### 12.2 Live occupation test
 
-**Tools > Test occupation AI** requires a published candidate, active
+**Tools > Train and evaluate models > Board Recognition evaluation... > Live
+test** requires a selected evaluated library model, active
 calibration, a camera frame, and the selected projector. It uses the same
 exclusive Board setup transition as generated collection; gameplay detection
 and automatic alignment are suspended until the dialog closes. Each cycle
@@ -1038,10 +1002,9 @@ report the actual recognition state.
 
 ### 12.3 Live obstruction test
 
-**Tools > Obstruction AI evaluation... > Live test** uses the chosen
+**Tools > Train and evaluate models > Obstruction AI evaluation... > Live test** uses the chosen
 evaluated model, a calibrated live camera, and the selected calibrated
-projector. The dialog also offers **Live test latest training candidate**
-for the most recent manually trained candidate.
+projector.
 It pauses gameplay and alignment in Board setup, runs inference on fresh
 full-view frames without the projected marker, and displays the model's
 decision and probability in the dialog. Only `obstructed` shows a white hand

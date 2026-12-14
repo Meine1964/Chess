@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 import cv2
@@ -8,6 +8,7 @@ from numpy.typing import NDArray
 from .board_detector import FloatArray, ImageArray
 
 OccupancyLabel = Literal["empty", "occupied", "unknown"]
+ObservedPieceColour = Literal["white", "black"]
 OccupancyGrid: TypeAlias = NDArray[np.str_]
 
 
@@ -15,6 +16,7 @@ OccupancyGrid: TypeAlias = NDArray[np.str_]
 class OccupancyResult:
     labels: OccupancyGrid
     scores: FloatArray
+    piece_colours: dict[tuple[int, int], ObservedPieceColour] = field(default_factory=dict)
 
     @property
     def occupied_squares(self) -> frozenset[tuple[int, int]]:

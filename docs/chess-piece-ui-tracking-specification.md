@@ -649,8 +649,9 @@ piece:
 The checkable Diagnostics action **Show physical occupancy only** temporarily
 renders the normal Physical position board as raw occupancy. It hides every
 piece glyph and all selected, last-move, guidance, illegal, and reconciliation
-markings, then draws the existing large black centre dot on every square in
-the current occupancy set. This is a presentation-only mode: logical pieces,
+markings, then draws a white or black centre dot for each observed occupied
+square with confident colour, or a grey dot if colour is unavailable or
+uncertain. This is a presentation-only mode: logical pieces,
 markings, orientation, and live occupancy continue updating while hidden and
 reappear unchanged when the action is disabled. The action defaults off and is
 not persisted between application starts.

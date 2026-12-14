@@ -592,7 +592,8 @@ def test_projected_promotion_settling_does_not_consume_obstruction_state() -> No
     )
 
 
-def test_promotion_confirmation_allows_changing_selected_piece() -> None:
+@pytest.mark.parametrize("reselected", [True, False])
+def test_promotion_confirmation_handles_reselection_or_cleared_choices(reselected: bool) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -614,7 +615,8 @@ def test_promotion_confirmation_allows_changing_selected_piece() -> None:
     polygons = promotion_choice_polygons(grid, "top")
     reference = np.full((600, 600, 3), 120, dtype=np.uint8)
     current = reference.copy()
-    cv2.circle(current, (375, 75), 14, (20, 20, 20), -1)
+    if reselected:
+        cv2.circle(current, (375, 75), 14, (20, 20, 20), -1)
     selection = _PendingPromotionSelection(
         ((1, 4), (0, 4)),
         "top",
@@ -631,16 +633,26 @@ def test_promotion_confirmation_allows_changing_selected_piece() -> None:
         _obstruction_blocks=MagicMock(return_value=False),
         _check_start_during_promotion_blackout=MagicMock(return_value=False),
         _show_promotion_confirmation=MagicMock(),
+        _promotion_activity_detector=MagicMock(),
+        _reference_move_tracker=MagicMock(),
+        _occupancy_detector=MagicMock(),
+        _projector_status=MagicMock(),
         _record_runtime_diagnostic=MagicMock(),
         _fail_promotion_selection=MagicMock(),
     )
 
     CameraWindow._finish_promotion_blackout(window, 4)
 
-    assert selection.piece == "q"
-    window._show_promotion_confirmation.assert_called_once_with()
+    if reselected:
+        assert selection.piece == "q"
+        window._show_promotion_confirmation.assert_called_once_with()
+    else:
+        assert selection.piece == "r"
+        assert selection.stage == "verifying"
+        window._show_promotion_confirmation.assert_not_called()
+        window._occupancy_detector.reset_observations.assert_not_called()
     details = window._record_runtime_diagnostic.call_args.kwargs["details"]
-    assert details["occupied_choices"] == ("q",)
+    assert details["occupied_choices"] == (("q",) if reselected else ())
     assert set(details["scores"]) == {"q", "r", "b", "n"}
 
 
@@ -731,6 +743,7 @@ def test_offline_promotion_checks_quick_reselection_on_fresh_black_frames(
         ("offline-game", "wrong-colour"),
         ("offline-game", "occupied-source"),
         ("offline-game", "stabilizing"),
+        ("offline-game", "obstructed"),
     ],
 )
 def test_promotion_replacement_requires_measured_occupancy(
@@ -743,9 +756,6 @@ def test_promotion_replacement_requires_measured_occupancy(
 
     from src.chess_camera.camera_app import _PendingPromotionSelection
     from src.chess_camera.occupancy import OccupancyResult, OccupancyUpdate
-    from src.chess_camera.reference_move_tracker import (
-        ReferenceTrackerUpdate,
-    )
 
     move = ((1, 1), (0, 2))
     source, destination = move
@@ -766,11 +776,6 @@ def test_promotion_replacement_requires_measured_occupancy(
     }
     controller.prepare_local_move.return_value = ("b7c8n", result)
     tracker = MagicMock()
-    tracker.observe.return_value = ReferenceTrackerUpdate(
-        "accepted",
-        move,
-        "Promotion replacement accepted.",
-    )
     begin_submission = MagicMock()
     accept_offline = MagicMock()
     labels = np.full((8, 8), "empty", dtype="<U8")
@@ -795,6 +800,7 @@ def test_promotion_replacement_requires_measured_occupancy(
             if evidence == "stabilizing" else OccupancyUpdate("stable", 3, 3, occupancy)
         )),
         latest=SimpleNamespace(occupancy=scores, white=white),
+        reset_observations=MagicMock(),
         model=SimpleNamespace(
             occupancy_threshold=0.5,
             occupancy_uncertainty=0.1,
@@ -806,7 +812,6 @@ def test_promotion_replacement_requires_measured_occupancy(
         _lichess_game_controller=controller if mode == "lichess" else None,
         _game_mode=mode,
         _piece_synchronizer=SimpleNamespace(position=controller.physical_position),
-        _legal_game=SimpleNamespace(legal_move_signatures=controller.local_move_signatures),
         _physical_board_square=lambda row, column: (row, column),
         _latest_frame=np.zeros((20, 20, 3), dtype=np.uint8),
         _calibration_result=SimpleNamespace(
@@ -822,21 +827,26 @@ def test_promotion_replacement_requires_measured_occupancy(
         _begin_lichess_local_move_submission=begin_submission,
         _accept_offline_promotion=accept_offline,
         _show_promotion_confirmation=MagicMock(),
-        _obstruction_blocks=lambda **_kwargs: False,
+        _obstruction_blocks=lambda **_kwargs: evidence == "obstructed",
     )
     window._detect_automatic_starting_position = lambda update: (
         CameraWindow._detect_automatic_starting_position(window, update)
     )
 
     CameraWindow._verify_promotion_replacement(window)
+    tracker.observe.assert_not_called()
 
     if evidence != "confirmed":
-        tracker.observe.assert_not_called()
+        tracker.stage_accepted_reference.assert_not_called()
         begin_submission.assert_not_called()
         accept_offline.assert_not_called()
         assert window._pending_promotion_selection is selection
         assert selection.piece == "n"
-        if evidence == "stabilizing":
+        if evidence == "obstructed":
+            detector.observe.assert_not_called()
+            detector.reset_observations.assert_called_once()
+            window._show_promotion_confirmation.assert_not_called()
+        elif evidence == "stabilizing":
             CameraWindow._verify_promotion_replacement(window)
             detector.observe.assert_called_once()
             window._show_promotion_confirmation.assert_not_called()
@@ -845,13 +855,11 @@ def test_promotion_replacement_requires_measured_occupancy(
                 "Clear b7 and place the selected piece on c8."
             )
         return
-    tracker.observe.assert_called_once_with(
+    tracker.stage_accepted_reference.assert_called_once_with(
         window._latest_frame,
         window._calibration_result.mapping.camera_grid,
         0,
-        controller.physical_position,
-        controller.local_move_signatures,
-        settled_occupied_squares=occupancy.occupied_squares,
+        move,
     )
     if mode == "offline-game":
         accept_offline.assert_called_once_with(move, "n")
@@ -860,6 +868,85 @@ def test_promotion_replacement_requires_measured_occupancy(
     controller.prepare_local_move.assert_called_once_with(move, "n")
     begin_submission.assert_called_once_with(move, "b7c8n", result)
     assert window._pending_promotion_selection is None
+
+
+@pytest.mark.parametrize("lichess", [False, True])
+def test_promotion_destination_click_confirms_knight_without_measured_occupancy(
+    monkeypatch, lichess: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QMessageBox
+
+    from src.chess_camera.camera_app import _PendingPromotionSelection
+
+    fen = "k7/6P1/8/8/8/8/8/K7 w - - 0 1"
+    game = LegalGame(fen)
+    controller = LichessGameController("game1234", fen, "white", "Opponent") if lichess else None
+    if controller is not None:
+        controller.accept_server_history(())
+    move = ((1, 6), (0, 6))
+    frame = np.zeros((20, 20, 3), dtype=np.uint8)
+    grid = np.zeros((9, 9, 2), dtype=np.float32)
+    selection = _PendingPromotionSelection(
+        move, "top", np.zeros((4, 4, 2), dtype=np.float32), frame,
+        stage="confirmation", piece="n",
+    )
+    window = MagicMock()
+    window._pending_promotion_selection = selection
+    window._lichess_game_controller = controller
+    window._game_mode = "diagnostic" if lichess else "offline-game"
+    window._offline_clock_enabled = False
+    window._legal_game = game
+    window._latest_frame = frame
+    window._calibration_result = SimpleNamespace(mapping=SimpleNamespace(camera_grid=grid))
+    window._board_quarter_turns = 0
+    window._obstruction_blocks.return_value = True
+    window._begin_lichess_local_move_submission.return_value = True
+    window._finish_promotion_blackout.side_effect = lambda generation: (
+        CameraWindow._finish_promotion_blackout(window, generation)
+    )
+    question = MagicMock(side_effect=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes])
+    scheduled = MagicMock()
+    monkeypatch.setattr(QMessageBox, "question", question)
+    monkeypatch.setattr(QTimer, "singleShot", scheduled)
+
+    CameraWindow._board_square_clicked(window, 0, 5)
+    question.assert_not_called()
+    CameraWindow._board_square_clicked(window, *move[1])
+    assert selection.stage == "confirmation"
+    scheduled.assert_not_called()
+    CameraWindow._board_square_clicked(window, *move[1])
+    assert "g7 to g8, promoting to knight" in question.call_args.args[2]
+    assert selection.stage == "manual-blackout"
+    scheduled.call_args.args[1]()
+    window._reference_move_tracker.stage_accepted_reference.assert_not_called()
+    window._latest_frame = frame.copy()
+    CameraWindow._update_promotion_selection(window)
+    window._reference_move_tracker.stage_accepted_reference.assert_not_called()
+
+    window._latest_frame = frame.copy()
+    window._obstruction_blocks.return_value = False
+    CameraWindow._update_promotion_selection(window)
+    window._reference_move_tracker.stage_accepted_reference.assert_called_once_with(
+        window._latest_frame, grid, 0, move,
+    )
+    window._occupancy_detector.observe.assert_not_called()
+    window._reference_move_tracker.observe.assert_not_called()
+    if controller is not None:
+        submitted_move, uci, result = window._begin_lichess_local_move_submission.call_args.args
+        assert submitted_move == move
+        assert uci == "g7g8n"
+        assert result.position[move[1]] == "N"
+        assert controller.server_fen == fen
+        assert window._pending_promotion_selection is None
+        window._accept_offline_promotion.assert_not_called()
+    else:
+        window._accept_offline_promotion.assert_called_once_with(move, "n")
+        window._begin_lichess_local_move_submission.assert_not_called()
 
 
 def test_offline_selected_promotion_commits_selected_piece() -> None:
@@ -1796,6 +1883,7 @@ def test_stable_gameplay_occupancy_updates_reference_tracker(turns: int) -> None
     from unittest.mock import MagicMock
 
     import numpy as np
+    from src.chess_camera.occupancy import OccupancyResult, OccupancyUpdate
 
     frame = np.full((300, 300, 3), 80, np.uint8)
     grid = np.zeros((9, 9, 2), np.float32)
@@ -1803,23 +1891,13 @@ def test_stable_gameplay_occupancy_updates_reference_tracker(turns: int) -> None
     labels[2, 0] = "occupied"
     scores = np.full((8, 8), 0.1, np.float32)
     scores[2, 0] = 0.9
+    result = OccupancyResult(labels, scores, {(2, 0): "white"})
     detector = SimpleNamespace(
         model=SimpleNamespace(
             occupancy_threshold=0.5,
             model_digest="gameplay-model",
         ),
-        observe=MagicMock(return_value=SimpleNamespace(
-            state="stable",
-            observation_count=3,
-            required_observations=3,
-            result=SimpleNamespace(
-                labels=labels,
-                scores=scores,
-                occupied_squares=frozenset({(2, 0)}),
-                occupied_count=1,
-                empty_count=63,
-            ),
-        )),
+        observe=MagicMock(return_value=OccupancyUpdate("stable", 3, 3, result)),
     )
     window = SimpleNamespace(
         _latest_frame=frame,
@@ -1871,7 +1949,9 @@ def test_stable_gameplay_occupancy_updates_reference_tracker(turns: int) -> None
 
     assert not window._gameplay_occupancy_refresh_pending
     detector.observe.assert_called_once_with(frame, grid, turns)
-    window._board_widget.set_occupied_squares.assert_called_once_with(frozenset({(2, 0)}))
+    window._board_widget.set_occupied_squares.assert_called_once_with(
+        frozenset({(2, 0)}), observed_colours={(2, 0): "white"},
+    )
     assert window._gameplay_confirmation_occupied_ui == frozenset({(2, 0)})
     window._update_reference_move_tracking.assert_called_once_with(
         frozenset({(2, 0)})
@@ -1895,22 +1975,26 @@ def test_illegal_correction_blackout_checks_for_starting_setup(
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
+    import numpy as np
+
     from src.chess_camera.chess_position import starting_occupied_squares
+    from src.chess_camera.occupancy import OccupancyResult, OccupancyUpdate
 
     game = LegalGame()
     game.apply_move((6, 3), (4, 3))  # d2-d4; returning it was rejected.
     starting = starting_occupied_squares()
     occupied = starting if complete_setup else starting - {(0, 0), (0, 1)}
+    labels = np.full((8, 8), "empty", dtype="<U8")
+    scores = np.zeros((8, 8), dtype=np.float32)
+    for square in occupied:
+        labels[square] = "occupied"
+        scores[square] = 1.0
+    result = OccupancyResult(labels, scores)
     detector = MagicMock()
     detector.observe.side_effect = [
-        SimpleNamespace(state="stabilizing", result=None, observation_count=count,
-                        required_observations=3)
-        for count in (1, 2)
-    ] + [
-        SimpleNamespace(state="stable", result=SimpleNamespace(
-            occupied_squares=occupied, occupied_count=len(occupied),
-            empty_count=64 - len(occupied),
-        )),
+        OccupancyUpdate("stabilizing", 1, 3, None),
+        OccupancyUpdate("stabilizing", 2, 3, None),
+        OccupancyUpdate("stable", 3, 3, result),
     ]
     window = SimpleNamespace(
         _latest_frame=object(),
@@ -2273,7 +2357,7 @@ def test_obstruction_hand_requires_positive_detection(crossing: bool) -> None:
     from unittest.mock import MagicMock
 
     window = MagicMock()
-    window._obstruction_model_path = ""
+    window._obstruction_model_path = window._obstruction_model_selection = ""
     window._game_mode = "diagnostic"
     window._lichess_game_controller = None
     window._alignment_monitor.output_mode = "black"
@@ -2301,7 +2385,7 @@ def test_board_setup_obstruction_uses_edge_observations_without_ai(monkeypatch) 
     from unittest.mock import MagicMock
 
     window = MagicMock()
-    window._obstruction_model_path = ""
+    window._obstruction_model_path = window._obstruction_model_selection = ""
     window._game_mode = "diagnostic"
     window._lichess_game_controller = None
     window._alignment_monitor.output_mode = "black"
@@ -2409,7 +2493,7 @@ def test_obstruction_baseline_reset_requires_fresh_stable_frames(
     now = 0.0
     monkeypatch.setattr("src.chess_camera.camera_app.monotonic", lambda: now)
     window = MagicMock()
-    window._obstruction_model_path = ""
+    window._obstruction_model_path = window._obstruction_model_selection = ""
     window._calibrator.active = False
     window._exclusive_board_diagnostic_active = False
     window._alignment_monitor.output_mode = "black"

@@ -43,11 +43,13 @@ from scripts.experiment_board_augmentation import (
     split,
 )
 from scripts.train_board_recognition import board_loss, board_targets
+from src.chess_camera.board_evaluation import EXTENDED_CANDIDATES, EXTENDED_MAX_EPOCHS
 from src.chess_camera.board_recognition import prepare_board_input
 from src.chess_camera.whole_board_data import StoredCapture, WholeBoardDataset
 
 PILOT_SEED = 17
 FIXED_EPOCH = 20
+EXTENDED_PATIENCE = 6
 LEARNING_RATE = 0.001
 JITTER = {"probability": 0.5, "max_translation_squares": 0.05, "max_rotation_degrees": 0.5}
 PILOT_ARMS = {"none": "A-control", "mild": "B-jitter"}
@@ -167,15 +169,16 @@ class CheckpointSelection:
     max_epochs: int
     patience: int
     best_epoch: int = 0
-    best_rank: tuple[int, int, int] | None = None
+    best_rank: tuple[int, int, int] | tuple[int, int, int, float] | None = None
+    patience_starts_at: int = 0
 
-    def update(self, epoch: int, rank: tuple[int, int, int]) -> tuple[bool, str | None]:
+    def update(self, epoch: int, rank: tuple[int, int, int] | tuple[int, int, int, float]) -> tuple[bool, str | None]:
         improved = self.best_rank is None or rank > self.best_rank
         if improved:
             self.best_rank, self.best_epoch = rank, epoch
         if epoch == self.max_epochs:
             return improved, "max_epochs"
-        if epoch >= FIXED_EPOCH and epoch - self.best_epoch >= self.patience:
+        if epoch >= FIXED_EPOCH and epoch - max(self.best_epoch, self.patience_starts_at) >= self.patience:
             return improved, "early_stopping"
         return improved, None
 
@@ -210,10 +213,25 @@ def _validate(
     }
 
 
+def _validation_progress(score: Score) -> str:
+    occupancy_loss = score["occupancy_loss"]
+    colour_loss = score["colour_loss"]
+    occupancy_text = f"{occupancy_loss:.5f}" if occupancy_loss is not None else "n/a"
+    colour_text = f"{colour_loss:.5f}" if colour_loss is not None else "n/a"
+    return (
+        f"Validation loss: occupancy {occupancy_text}, colour {colour_text} | "
+        f"Exact boards: {score['exact_boards']}/{score['full_boards']} | "
+        f"Squares: {score['false_empty']} missed, {score['false_occupied']} false occupied, "
+        f"{score['uncertain']} uncertain | "
+        f"Colour correct: {score['colour_correct_full_coverage']}/{score['colour_eligible']} occupied squares"
+    )
+
+
 def _train(
     dataset: WholeBoardDataset, training: Sequence[StoredCapture], validation: Sequence[StoredCapture],
     device: torch.device, design: Design, arm: str, seed: int, batch_size: int,
     max_epochs: int, patience: int, checkpoint_dir: Path,
+    *, extended: bool = False,
 ) -> tuple[torch.nn.Module, dict[str, Any]]:
     torch.manual_seed(seed)
     model = build_model(design)
@@ -224,13 +242,14 @@ def _train(
     transforms = np.random.default_rng(seed + 1)
     targets = [board_targets(capture) for capture in training]
     size = input_size(design)
-    selection = CheckpointSelection(max_epochs, patience)
+    selection = CheckpointSelection(max_epochs, patience, patience_starts_at=FIXED_EPOCH if extended else 0)
     curve = []
-    name = f"{design}-{arm}"
+    name = f"{design}-60e-{arm}" if extended else f"{design}-{arm}"
     selected_path = checkpoint_dir / f"{name}.best.pt"
     fixed_path = checkpoint_dir / f"{name}.epoch-{FIXED_EPOCH}.pt"
     started = perf_counter()
     for epoch in range(1, max_epochs + 1):
+        epoch_started = perf_counter()
         model.train()
         indices = order.permutation(len(training))
         losses = []
@@ -258,9 +277,10 @@ def _train(
             losses.append(value)
         clean = _validate(model.eval(), dataset, validation, device, size, batch_size)
         improved, stop_reason = selection.update(epoch, _rank(clean["overall"]))
+        training_loss = sum(losses) / len(losses)
         row = {
             "epoch": epoch, "optimizer_updates": optimizer.step_count,
-            "training_loss_mean_per_update": sum(losses) / len(losses), "clean": clean,
+            "training_loss_mean_per_update": training_loss, "clean": clean,
         }
         curve.append(row)
         if improved or epoch == FIXED_EPOCH:
@@ -269,9 +289,21 @@ def _train(
                 _save_checkpoint(selected_path, state)
             if epoch == FIXED_EPOCH:
                 _save_checkpoint(fixed_path, state)
-        print(f"{name}: epoch {epoch}/{max_epochs}, {optimizer.step_count} updates", flush=True)
+        checkpoint_status = "new best" if improved else f"best epoch {selection.best_epoch}"
+        print(
+            f"{name}: epoch {epoch}/{max_epochs} ({perf_counter() - epoch_started:.1f} s), "
+            f"{optimizer.step_count} updates | Mean training loss: {training_loss:.5f} | {checkpoint_status}\n"
+            f"  {_validation_progress(clean['overall'])}",
+            flush=True,
+        )
         if stop_reason is not None:
+            reason = (
+                f"no validation improvement for {patience} epochs"
+                if stop_reason == "early_stopping" else "epoch limit reached"
+            )
+            print(f"{name}: training stopped ({reason}); selected epoch {selection.best_epoch}.", flush=True)
             break
+    training_seconds = perf_counter() - started
     model = model.cpu()
     model.load_state_dict(torch.load(selected_path, map_location="cpu", weights_only=True)["model"])
 
@@ -285,7 +317,7 @@ def _train(
     return model, {
         "initialization_sha256": initialization,
         "learning_curve": curve, "stop_reason": stop_reason,
-        "training_and_validation_seconds": perf_counter() - started,
+        "training_and_validation_seconds": training_seconds,
         "fixed_budget": checkpoint(fixed_path, FIXED_EPOCH),
         "selected": checkpoint(selected_path, selection.best_epoch),
     }
@@ -320,7 +352,9 @@ def run(
         raise ValueError("Unknown Board Recognition design.")
     selected = DESIGNS if seed == PILOT_SEED else tuple(design for design in DESIGNS if design in requested)
     expected = {f"{design}-{arm}" for design in selected for arm in PILOT_ARMS}
-    if candidate is not None and candidate not in expected:
+    allowed = expected | set(EXTENDED_CANDIDATES) if seed == PILOT_SEED else expected
+    extended = candidate in EXTENDED_CANDIDATES
+    if candidate is not None and candidate not in allowed:
         raise ValueError(f"Unknown Board Recognition variant: {candidate}.")
     reference = None
     if seed == PILOT_SEED:
@@ -419,24 +453,26 @@ def run(
     if not isinstance(original_config, dict) or (original_config | {"revision": revision}) != config:
         raise ValueError("Continuing Phase 2 requires its original seed, designs, device, and PyTorch version.")
     arms = report["arms"]
-    if not arms.keys() <= expected or (report.get("status") == "complete" and arms.keys() != expected):
+    if not arms.keys() <= allowed or (report.get("status") == "complete" and not expected <= arms.keys()):
         raise ValueError("The existing training report does not match its configured arms.")
     for name, result in arms.items():
         path = artifacts / f"{name}.onnx"
         if _digest(path) != result["onnx_sha256"] or _digest(path.with_suffix(".json")) != result["metadata_sha256"]:
             raise ValueError(f"Completed artifact {path} no longer matches its recorded digest.")
-    if report.get("status") == "complete" or (candidate is not None and candidate in arms):
+    if (candidate is None and report.get("status") == "complete") or candidate in arms:
         return report_path
-    report["status"] = "in_progress"
-    report.pop("failure", None)
-    _write_json(report_path, report)
+    if report.get("status") != "complete" or "failure" in report:
+        report["status"] = "complete" if expected <= arms.keys() else "in_progress"
+        report.pop("failure", None)
+        _write_json(report_path, report)
     for design in selected:
         for arm, pilot_name in PILOT_ARMS.items():
-            name = f"{design}-{arm}"
+            prefix = f"{design}-60e" if extended else design
+            name = f"{prefix}-{arm}"
             if name in arms or (candidate is not None and candidate != name):
                 continue
             try:
-                if design == "current-512" and seed == PILOT_SEED:
+                if design == "current-512" and seed == PILOT_SEED and not extended:
                     print(f"{name}: exporting the saved pilot checkpoint", flush=True)
                     saved_path = source / f"{pilot_name}.pt"
                     saved = pilot_report["results"][pilot_name]
@@ -456,11 +492,19 @@ def run(
                     print(f"{name}: training on {adapter}", flush=True)
                     model, result = _train(
                         dataset, training, validation, device, design, arm, seed, batch_size,
-                        max_epochs, patience, checkpoint_dir,
+                        EXTENDED_MAX_EPOCHS if extended else max_epochs,
+                        EXTENDED_PATIENCE if extended else patience,
+                        checkpoint_dir, extended=extended,
                     )
+                    if extended:
+                        result["training_budget"] = {
+                            "max_epochs": EXTENDED_MAX_EPOCHS,
+                            "patience": EXTENDED_PATIENCE,
+                            "patience_starts_at": FIXED_EPOCH,
+                        }
                     result["source"] = "Phase 2 PyTorch development validation"
                     training_adapter = adapter
-                    other = arms.get(f"{design}-{'mild' if arm == 'none' else 'none'}")
+                    other = arms.get(f"{prefix}-{'mild' if arm == 'none' else 'none'}")
                     if other and result["initialization_sha256"] != other["initialization_sha256"]:
                         raise ValueError(f"{design} arms did not start from identical weights.")
                 path = artifacts / f"{name}.onnx"
@@ -487,12 +531,14 @@ def run(
                     ),
                 }
             except Exception as error:
-                report.update(status="failed", failure={"arm": name, "error": str(error)})
+                report.update(
+                    status="complete" if expected <= arms.keys() else "failed",
+                    failure={"arm": name, "error": str(error)},
+                )
                 _write_json(report_path, report)
                 raise
+            report["status"] = "complete" if expected <= arms.keys() else "partial"
             _write_json(report_path, report)
-    report["status"] = "complete" if arms.keys() == expected else "partial"
-    _write_json(report_path, report)
     return report_path
 
 

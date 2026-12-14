@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from random import randint
 from sqlite3 import Error as DatasetError
-from tempfile import TemporaryDirectory
 from time import monotonic, time_ns
 from typing import TYPE_CHECKING, Any, Callable, Literal
 from uuid import uuid4
@@ -44,15 +43,31 @@ from PySide6.QtWidgets import (
 )
 
 from .board_detector import FloatArray, ImageArray
-from .board_evaluation import CANDIDATES, load_results, occupancy_mistakes_per_100, row_statuses
-from .board_recognition import BoardPredictor, BoardRecognitionModel
+from .board_evaluation import (
+    CANDIDATES,
+    EXTENDED_CANDIDATES,
+    EXTENDED_DESIGNS,
+    EXTENDED_MAX_EPOCHS,
+    load_results,
+    occupancy_mistakes_per_100,
+    row_statuses,
+)
+from .board_recognition import BoardPredictor, BoardRecognitionModel, load_playable_model
+from .board_model_library import (
+    ROOT_SETTING,
+    BoardRun,
+    approve,
+    create_run,
+    evaluated_digests,
+    library_root,
+    run_approval,
+    runs,
+)
 from .chess_position import PieceCode, Position, Square, square_name, standard_position
 from .chessboard_widget import ChessboardWidget, square_at_position
 from .guidance_activity import BoardEdgeActivityDetector
 from .live_gameplay_telemetry import LiveGameplayTiming, query_live_gameplay
-from .model_installation import activate_gameplay_model
-from .obstruction_ai import DEFAULT_MODEL_PATH as OBSTRUCTION_MODEL_PATH
-from .obstruction_ai import ObstructionAiModel, ObstructionResult
+from .obstruction_ai import ObstructionAiModel, ObstructionResult, load_evaluated_obstruction_model
 from .obstruction_comparison import (
     ComparisonClip,
     ObstructionComparison,
@@ -62,8 +77,10 @@ from .obstruction_comparison import (
 )
 from .obstruction_evaluation import (
     OBSTRUCTION_CANDIDATES,
+    OBSTRUCTION_RECIPES,
     load_obstruction_workspace,
 )
+from . import obstruction_model_library as obstruction_library
 from .projector import DisplayMode
 from .projector_calibration import (
     CalibrationError,
@@ -90,9 +107,6 @@ if TYPE_CHECKING:
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _BOARD_DATA = _PROJECT_ROOT / "vision-data" / "board-recognition"
 _OBSTRUCTION_DATA = _PROJECT_ROOT / "vision-data" / "obstruction-detection"
-_TEST_MODELS = _PROJECT_ROOT / "models" / "board-recognition-test"
-_OBSTRUCTION_TEST_MODELS = OBSTRUCTION_MODEL_PATH.parent / "obstruction-detection-test"
-_CANDIDATE_FILENAME = "board-recognition.onnx"
 _EXPLORER_GEOMETRY = "vision/image_explorer_geometry"
 _BOARD_EVALUATION_WORKSPACE_SETTING = "vision/board_evaluation_workspace"
 _OBSTRUCTION_EVALUATION_WORKSPACE_SETTING = "vision/obstruction_evaluation_workspace"
@@ -103,23 +117,22 @@ _BOARD_EVALUATION_MODELS = {
     "mobilenet-v3-small": "MobileNetV3-Small",
     "current-384": "Current CNN (384 x 384)",
 }
+_BOARD_EVALUATION_MODELS.update({
+    f"{design}-60e": f"{_BOARD_EVALUATION_MODELS[design]} (up to {EXTENDED_MAX_EPOCHS} epochs)"
+    for design in EXTENDED_DESIGNS
+})
 
 
-def evaluated_obstruction_model_options(settings: QSettings) -> dict[str, tuple[str, str]]:
-    selected = str(settings.value(_OBSTRUCTION_EVALUATION_WORKSPACE_SETTING, ""))
-    if not selected:
-        return {}
-    workspace = Path(selected)
-    if not workspace.is_dir():
-        raise ValueError("The Obstruction AI evaluation workspace is unavailable.")
-    _, rows = load_obstruction_workspace(workspace)
-    options = {}
-    for candidate, (report, row) in rows.items():
-        artifact = report.with_name(f"{candidate}.onnx")
-        if artifact.is_file() and artifact.with_suffix(".json").is_file():
-            label, jitter = OBSTRUCTION_CANDIDATES[candidate]
-            options[str(artifact.resolve())] = (f"{label} - {jitter} jitter", row["model_digest"])
-    return options
+def board_recipe_label(candidate: str) -> str:
+    design, arm = candidate.rsplit("-", 1)
+    return f"{_BOARD_EVALUATION_MODELS[design]} - {arm} jitter"
+
+
+def obstruction_recipe_label(candidate: str) -> str:
+    label, jitter = OBSTRUCTION_RECIPES[candidate]
+    return f"{label} - {jitter} jitter"
+
+
 _REVIEW_FILTERS = ("All images", "Unverified AI disagreements", "All AI disagreements")
 _REVIEW_PIECES: tuple[tuple[str, PieceCode, PieceCode], ...] = (
     ("King", "K", "k"),
@@ -187,25 +200,25 @@ def _pixmap(image: ImageArray) -> QPixmap:
     return QPixmap.fromImage(qimage)
 
 
-def _latest_candidate(root: Path, train_action: str) -> Path:
-    latest = max(
-        (path for path in root.glob("[0-9]*") if path.is_dir()),
-        default=None,
-    )
-    if latest is None:
-        raise ValueError(f"No test model is available. Run {train_action} first.")
-    return latest
+def _obstruction_root(settings: QSettings | None) -> Path:
+    return obstruction_library.library_root(str(settings.value(obstruction_library.ROOT_SETTING, "")) if settings else "")
 
 
-def _load_test_model() -> BoardRecognitionModel:
-    return BoardRecognitionModel(
-        _latest_candidate(_TEST_MODELS, "Train occupation AI") / _CANDIDATE_FILENAME
-    )
+def _load_board_review_model(settings: QSettings | None) -> BoardRecognitionModel:
+    root = library_root(str(settings.value(ROOT_SETTING, "")) if settings else "")
+    for run in runs(root):
+        if (run.directory / "results.json").is_file() and run.evaluation is not None:
+            digest, _ = evaluated_digests(run)
+            return load_playable_model(run.artifact, digest)
+    raise ValueError("No evaluated Board Recognition model. Train and evaluate a model in the library first.")
 
 
-def _load_obstruction_test_model() -> ObstructionAiModel:
-    candidate = _latest_candidate(_OBSTRUCTION_TEST_MODELS, "Train obstruction AI")
-    return ObstructionAiModel(candidate / OBSTRUCTION_MODEL_PATH.name)
+def _load_obstruction_review_model(root: Path) -> ObstructionAiModel:
+    for run in obstruction_library.runs(root):
+        if (run.directory / "report.json").is_file():
+            digest, _ = obstruction_library.evaluated_digests(run)
+            return load_evaluated_obstruction_model(run.artifact, digest)
+    raise ValueError("No evaluated Obstruction AI model. Train and evaluate a model in the library first.")
 
 
 class _CapturePhoto(QLabel):
@@ -360,6 +373,7 @@ class ImageExplorer(QDialog):
         self.resize(1200, 700)
         self._dataset = dataset
         self._task = task
+        self._settings = settings
         self._captures = dataset.captures(task)
         self._index = next(
             (
@@ -601,9 +615,9 @@ class ImageExplorer(QDialog):
             try:
                 if self._task == "obstruction":
                     if self._obstruction_review_model is None:
-                        self._obstruction_review_model = _load_obstruction_test_model()
+                        self._obstruction_review_model = _load_obstruction_review_model(_obstruction_root(self._settings))
                 elif self._review_model is None:
-                    self._review_model = _load_test_model()
+                    self._review_model = _load_board_review_model(self._settings)
             except (OSError, ValueError) as error:
                 self._scan_status.setText(str(error))
                 self._set_filter_choice(self._filter_index)
@@ -1681,42 +1695,6 @@ class ObstructionCollector(QDialog):
         self._update_controls()
 
 
-def _publish_occupation_candidate(staging: Path, destination: Path) -> None:
-    model = BoardRecognitionModel(staging / _CANDIDATE_FILENAME)
-    sample = np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8)
-    prediction = model.predict(sample)
-    if not (
-        np.isfinite(prediction.occupancy).all()
-        and np.isfinite(prediction.white).all()
-    ):
-        raise ValueError("The test candidate returned non-finite predictions.")
-    staging.rename(destination)
-
-
-def _publish_obstruction_candidate(staging: Path, destination: Path) -> None:
-    model = ObstructionAiModel(staging / OBSTRUCTION_MODEL_PATH.name)
-    sample = np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8)
-    model.classify(model.predict(sample))
-    staging.rename(destination)
-
-
-def _promote_if_eligible(candidate: Path) -> str:
-    try:
-        evaluation = json.loads(candidate.with_suffix(".evaluation.json").read_text(encoding="utf-8"))
-        if (
-            not isinstance(evaluation, dict)
-            or type(evaluation.get("passed")) is not bool
-            or not isinstance(evaluation.get("message"), str)
-        ):
-            raise ValueError("Invalid gameplay holdout report.")
-        if not evaluation["passed"]:
-            return f"Test model saved. Gameplay model unchanged. {evaluation['message']}"
-        activate_gameplay_model(candidate)
-    except (OSError, ValueError) as error:
-        return f"Test model saved. Gameplay model unchanged: {error}"
-    return f"Gameplay model installed. Restart the app to use it. {evaluation['message']}"
-
-
 class _LiveVisionTest(QDialog):
     def __init__(self, window: CameraWindow, title: str, mode: DisplayMode) -> None:
         super().__init__(window)
@@ -1839,120 +1817,6 @@ class ObstructionTest(_LiveVisionTest):
             obstructed = decision == "obstructed"
             self._status.setText(f"Obstruction AI: {decision} ({probability:.0%})")
         window._projector_window.show_test_obstruction(obstructed, window._board_quarter_turns)
-
-
-class _VisionTraining(QDialog):
-    def __init__(
-        self, parent: QWidget, dataset_root: Path, task: Literal["occupation", "obstruction"],
-    ) -> None:
-        super().__init__(parent)
-        self.task = task
-        self._destination = _TEST_MODELS if task == "occupation" else _OBSTRUCTION_TEST_MODELS
-        self._destination.mkdir(parents=True, exist_ok=True)
-        self._staging = TemporaryDirectory(prefix=".training-", dir=self._destination)
-        self._dataset_root = dataset_root
-        self._running = False
-        self._cancelled = False
-        self.setWindowTitle(f"Train {task} AI")
-        self.resize(640, 400)
-        self._status = QLabel("Training a DirectML candidate and checking the gameplay holdout...")
-        self._status.setWordWrap(True)
-        self._log = QPlainTextEdit()
-        self._log.setReadOnly(True)
-        self._log.setMaximumBlockCount(500)
-        self._button = QPushButton("Cancel training")
-        self._button.clicked.connect(self._cancel_or_close)
-        layout = QVBoxLayout(self)
-        layout.addWidget(self._status)
-        layout.addWidget(self._log)
-        layout.addWidget(self._button)
-        self._process = QProcess(self)
-        self._process.setWorkingDirectory(str(_PROJECT_ROOT))
-        self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        self._process.readyReadStandardOutput.connect(self._append_output)
-        self._process.finished.connect(self._process_finished)
-        self._process.errorOccurred.connect(self._process_error)
-
-    def start(self) -> None:
-        self._running = True
-        module, filename = (
-            ("scripts.train_board_recognition", _CANDIDATE_FILENAME)
-            if self.task == "occupation"
-            else ("scripts.train_obstruction_detector", OBSTRUCTION_MODEL_PATH.name)
-        )
-        self._process.start(sys.executable, [
-            "-u", "-m", module,
-            "--dataset", str(self._dataset_root),
-            "--output", str(Path(self._staging.name) / filename),
-            "--device", "directml", "--gameplay-holdout",
-        ])
-
-    def reject(self) -> None:
-        if self._running:
-            self.hide()
-        else:
-            super().reject()
-
-    def _cancel_or_close(self) -> None:
-        if self._running:
-            self._cancelled = True
-            self._button.setEnabled(False)
-            self._status.setText("Cancelling training...")
-            self._process.kill()
-        else:
-            self.reject()
-
-    def shutdown(self) -> None:
-        self._cancelled = True
-        if self._process.state() != QProcess.ProcessState.NotRunning:
-            self._process.kill()
-            if not self._process.waitForFinished():
-                raise OSError(f"Could not stop training: {self._process.errorString()}")
-        self.reject()
-
-    def _append_output(self) -> None:
-        output = bytes(self._process.readAllStandardOutput().data()).decode("utf-8", "replace")
-        self._log.moveCursor(QTextCursor.MoveOperation.End)
-        self._log.insertPlainText(output)
-        self._log.ensureCursorVisible()
-
-    def _process_finished(self, code: int, exit_status: QProcess.ExitStatus) -> None:
-        self._append_output()
-        if self._cancelled:
-            message = "Training cancelled. Previous test model unchanged."
-        elif code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
-            message = f"Training failed (exit code {code}); see output below."
-        else:
-            try:
-                publish = (
-                    _publish_occupation_candidate if self.task == "occupation"
-                    else _publish_obstruction_candidate
-                )
-                destination = self._destination / f"{time_ns()}-{uuid4().hex}"
-                publish(Path(self._staging.name), destination)
-            except (OSError, ValueError, cv2.error) as error:
-                message = f"Candidate was not saved: {error}"
-            else:
-                filename = _CANDIDATE_FILENAME if self.task == "occupation" else OBSTRUCTION_MODEL_PATH.name
-                message = _promote_if_eligible(destination / filename)
-        self._finish(message)
-
-    def _process_error(self, error: QProcess.ProcessError) -> None:
-        if error == QProcess.ProcessError.FailedToStart:
-            self._finish(
-                "Training cancelled. Previous test model unchanged."
-                if self._cancelled else f"Could not start training: {self._process.errorString()}"
-            )
-
-    def _finish(self, message: str) -> None:
-        self._running = False
-        try:
-            self._staging.cleanup()
-        except OSError as error:
-            message += f" Could not clean up training files: {error}"
-        self._status.setText(message)
-        self._button.setText("Close")
-        self._button.setEnabled(True)
 
 
 class _ExperimentProcess(QDialog):
@@ -2078,24 +1942,6 @@ def _board_evaluation_workspaces(settings: QSettings) -> tuple[Path | None, Path
     return workspace, None
 
 
-def evaluated_board_model_options(settings: QSettings) -> dict[str, tuple[str, str]]:
-    workspace, _ = _board_evaluation_workspaces(settings)
-    if workspace is None:
-        return {}
-    saved = load_results(workspace)
-    options = {}
-    for candidate, state in row_statuses(workspace, saved).items():
-        if state != "current":
-            continue
-        result = saved["rows"][candidate]
-        design, arm = candidate.rsplit("-", 1)
-        label = f"{_BOARD_EVALUATION_MODELS[design]} - {arm} jitter (seed {result['seed']})"
-        options[str(workspace / "artifacts" / f"{candidate}.onnx")] = (
-            label, result["artifact_digest"],
-        )
-    return options
-
-
 def _count_cell(metrics: dict[str, Any], numerator: str, denominator: str) -> str:
     return f"{metrics[numerator]}/{metrics[denominator]}" if metrics.get(denominator) else "--"
 
@@ -2131,10 +1977,14 @@ def _board_accuracy_cells(groups: dict[str, Any]) -> tuple[str, ...]:
     return tuple("\n".join(parts) or "--" for parts in cells)
 
 
-def _controlled_board_evaluation(result: dict[str, Any]) -> tuple[tuple[str, ...], str, str]:
+def _controlled_board_evaluation(
+    result: dict[str, Any], *, compact: bool = False,
+) -> tuple[tuple[str, ...], str, str]:
+    blind = result["accuracy"].get("blind", {})
+    development = ("Dev" if blind else "") if compact else "Development set"
     accuracy = _board_accuracy_cells({
-        label: result["accuracy"].get(split, {})
-        for split, label in (("dev", "Development set"), ("blind", "Blind holdout"))
+        development: result["accuracy"].get("dev", {}),
+        "Blind holdout": blind,
     })
     timing = result["timing"]
     latency = f"{timing['median_ms']:.1f} / {timing['p95_ms']:.1f} ms"
@@ -2162,6 +2012,7 @@ def _live_board_evaluation(digest: str) -> tuple[str, str]:
 
 def _board_evaluation_rows(
     workspace: Path | None, *, pilot_workspace: Path | None = None,
+    training_arms: dict[str, Any] | None = None,
 ) -> list[tuple[str, str, str, str, bool, str | None, tuple[str, ...]]]:
     pilot = _pilot_board_evaluation(workspace) if workspace else {}
     if not pilot and pilot_workspace is not None:
@@ -2187,8 +2038,13 @@ def _board_evaluation_rows(
         if result is not None:
             digest = result["artifact_digest"]
             label = f"{label} (seed {result['seed']})"
+            if name in EXTENDED_CANDIDATES and result.get("selected_epoch") is not None:
+                label += f"\nSelected epoch: {result['selected_epoch']}"
             accuracy, latency, timing_scope = _controlled_board_evaluation(result)
             live = _live_board_evaluation(digest)
+        curve = (training_arms or {}).get(name, {}).get("learning_curve")
+        if curve:
+            label += f"\nEpochs completed: {len(curve)}"
         if pilot_values is not None:
             accuracy = tuple(
                 pilot_value if value == "--" else value
@@ -2222,6 +2078,9 @@ class _BoardEvaluationDialog(QDialog):
         controls = QHBoxLayout()
         controls.addWidget(choose)
         controls.addWidget(self._evaluate_all)
+        pilot = QPushButton("Run board augmentation experiment...")
+        pilot.clicked.connect(lambda: tools.run_board_augmentation_experiment())
+        controls.addWidget(pilot)
         controls.addStretch()
         controls.addWidget(close)
         self._table = QTableWidget()
@@ -2286,12 +2145,15 @@ class _BoardEvaluationDialog(QDialog):
         self._table.setRowCount(1)
         available = False
         try:
-            if can_prepare and pilot is None and workspace is not None:
+            training_arms = {}
+            if workspace is not None:
                 training_report = workspace / "phase2-training-report.json"
                 if training_report.is_file():
                     training = json.loads(training_report.read_text(encoding="utf-8"))
-                    can_prepare = training["config"]["seed"] == 17
-            rows = _board_evaluation_rows(workspace, pilot_workspace=pilot)
+                    training_arms = training.get("arms", {})
+                    if can_prepare and pilot is None:
+                        can_prepare = training["config"]["seed"] == 17
+            rows = _board_evaluation_rows(workspace, pilot_workspace=pilot, training_arms=training_arms)
         except (OSError, ValueError, KeyError, TypeError) as error:
             status += f"\nCould not read evaluation results: {error}"
             rows = _board_evaluation_rows(None)
@@ -2306,7 +2168,10 @@ class _BoardEvaluationDialog(QDialog):
             index = self._table.rowCount()
             self._table.insertRow(index)
             if state == "Unavailable" and not installed and can_prepare:
-                state = "Ready to export" if candidate.startswith("current-512-") else "Ready to train"
+                state = (
+                    "Ready to export" if candidate in ("current-512-none", "current-512-mild")
+                    else "Ready to train"
+                )
             for column, value in enumerate((label, arm, state, *values)):
                 if column == self._TIMING_COLUMN and timing_scope == "partial" and not partial_only:
                     value += "\nRectification excluded"
@@ -2357,6 +2222,239 @@ class _BoardEvaluationDialog(QDialog):
         self._refresh()
 
 
+def _library_item(text: str) -> QTableWidgetItem:
+    item = QTableWidgetItem(text)
+    item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    return item
+
+
+class _LibraryTable(QTableWidget):
+    def __init__(self, columns: tuple[tuple[str, str], ...]) -> None:
+        super().__init__(1, len(columns))
+        for column, (caption, definition) in enumerate(columns):
+            self.setHorizontalHeaderItem(column, _library_item(caption))
+            item = _library_item(definition)
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self.setItem(0, column, item)
+        self.setWordWrap(True)
+        self.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._resize_rows_timer = QTimer(self)
+        self._resize_rows_timer.setSingleShot(True)
+        self._resize_rows_timer.timeout.connect(self.resizeRowsToContents)
+        self.horizontalHeader().sectionResized.connect(lambda *_: self._resize_rows_timer.start(0))
+
+
+class _BoardLibraryDialog(QDialog):
+    _TIMING_COLUMN = 6
+    _TIMING_DEFINITION = "Benchmark time per board, not move acceptance. 95% took no longer than p95."
+
+    def __init__(self, tools: WholeBoardVisionTools) -> None:
+        super().__init__(tools.window)
+        self._tools = tools
+        self._settings = tools.window._settings
+        self._runs: list[BoardRun] = []
+        self.setWindowTitle("Board Recognition evaluation")
+        self.resize(1250, 620)
+        self._status = QLabel()
+        self._status.setWordWrap(True)
+        self._recipe = QComboBox()
+        for candidate in CANDIDATES:
+            self._recipe.addItem(board_recipe_label(candidate), candidate)
+        columns = (
+            ("Run (UTC)", "Run identifier, starting with its UTC timestamp."),
+            ("Recipe", "Model architecture, epoch budget (if shown), and training jitter."),
+            ("Training + validation", "Elapsed training and validation time, excluding export and evaluation."),
+            ("Epochs (selected / run)", "Best checkpoint epoch / total epochs completed."),
+            ("Clean errors / 100", "Wrong or uncertain occupancy per 100 reviewed squares on aligned boards."),
+            ("Misaligned errors / 100", "Same rate on boards with simulated misalignment."),
+            ("Board time median / p95", self._TIMING_DEFINITION),
+            ("Status", "Training, evaluation, or gameplay approval status."),
+        )
+        self._table = _LibraryTable(columns)
+        train = QPushButton("Train")
+        train.clicked.connect(self._train)
+        self._evaluate_button = QPushButton("Evaluate")
+        self._evaluate_button.clicked.connect(self._evaluate)
+        self._approve_button = QPushButton("Approve")
+        self._approve_button.clicked.connect(self._approve)
+        self._live_button = QPushButton("Live test")
+        self._live_button.clicked.connect(self._live_test)
+        self._table.itemSelectionChanged.connect(self._selection_changed)
+        choose = QPushButton("Change library location...")
+        choose.clicked.connect(self._choose_root)
+        self._import_button = QPushButton("Import previous experiments")
+        self._import_button.clicked.connect(self._import)
+        legacy = QPushButton("Legacy comparison...")
+        legacy.clicked.connect(lambda: _BoardEvaluationDialog(tools).exec())
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        actions = QHBoxLayout()
+        for widget in (self._recipe, train, self._evaluate_button, self._approve_button, self._live_button):
+            actions.addWidget(widget)
+        controls = QHBoxLayout()
+        for widget in (choose, self._import_button, legacy, close):
+            controls.addWidget(widget)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._status)
+        layout.addWidget(self._table)
+        layout.addLayout(actions)
+        layout.addLayout(controls)
+        self._refresh()
+
+    def _root(self) -> Path:
+        return library_root(str(self._settings.value(ROOT_SETTING, "")))
+
+    def _selected(self) -> BoardRun | None:
+        index = self._table.currentRow() - 1
+        return self._runs[index] if 0 <= index < len(self._runs) else None
+
+    def _selection_changed(self) -> None:
+        run = self._selected()
+        ready = bool(run and run.artifact.is_file() and (run.directory / "benchmark.json").is_file())
+        self._evaluate_button.setEnabled(ready)
+        self._approve_button.setEnabled(ready and bool(run and (run.directory / "results.json").is_file()))
+        self._live_button.setEnabled(bool(run and run.artifact.is_file() and (run.directory / "results.json").is_file()))
+
+    def _refresh(self, select: BoardRun | None = None) -> None:
+        root = self._root()
+        self._status.setText(f"Model library: {root}")
+        self._table.setRowCount(1)
+        self._runs = []
+        timing_rows: dict[int, str] = {}
+        try:
+            for run in runs(root):
+                record, result = run.record, run.evaluation
+                clean = stress = latency = "--"
+                status = record.get("status", "pending")
+                if status in ("pending", "training"):
+                    status = "Not completed"
+                if result is not None:
+                    accuracy, latency, scope = _controlled_board_evaluation(result, compact=True)
+                    clean, stress = accuracy[:2]
+                    timing_rows[len(self._runs) + 1] = scope
+                    status = "Evaluated"
+                approval_error = ""
+                try:
+                    if run_approval(run.directory, run.artifact) is not None:
+                        status = "Approved for gameplay"
+                except (OSError, ValueError) as error:
+                    status, approval_error = "Approval invalid", str(error)
+                elapsed = record.get("training_seconds")
+                values = (
+                    run.directory.name, board_recipe_label(run.candidate),
+                    f"{elapsed:,.1f} s" if elapsed is not None else "--",
+                    f"{record.get('selected_epoch') or '--'} / {record.get('completed_epochs') or '--'}",
+                    clean, stress, latency, status,
+                )
+                self._runs.append(run)
+                index = len(self._runs)
+                self._table.insertRow(index)
+                for column, value in enumerate(values):
+                    item = _library_item(value)
+                    if column == 7 and (error_detail := approval_error or record.get("error")):
+                        item.setToolTip(str(error_detail))
+                    self._table.setItem(index, column, item)
+                if run == select:
+                    self._table.selectRow(index)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self._status.setText(f"{root}\nCould not load library: {error}")
+        timing_definition = self._TIMING_DEFINITION
+        timing_scopes = set(timing_rows.values())
+        if timing_scopes == {"partial"}:
+            timing_definition += "\nAll timings start with already-rectified boards."
+        elif "partial" in timing_scopes:
+            timing_definition += "\n* Starts with an already-rectified board."
+            for index, scope in timing_rows.items():
+                item = self._table.item(index, self._TIMING_COLUMN)
+                if scope == "partial" and item is not None:
+                    item.setText(f"{item.text()} *")
+        self._table.item(0, self._TIMING_COLUMN).setText(timing_definition)
+        self._table.resizeRowsToContents()
+        self._selection_changed()
+        source, _ = _board_evaluation_workspaces(self._settings)
+        self._import_button.setEnabled(
+            source is not None and (source / "artifacts").is_dir() and not (root / "legacy-import.json").is_file()
+        )
+
+    def _choose_root(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "Choose model library location", str(self._root()))
+        if not selected:
+            return
+        root = Path(selected).resolve()
+        if root.is_relative_to(_PROJECT_ROOT):
+            QMessageBox.warning(self, self.windowTitle(), "Choose a library outside the checkout.")
+            return
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            self._settings.setValue(ROOT_SETTING, str(root))
+            self._settings.sync()
+            if self._settings.status() != QSettings.Status.NoError:
+                raise OSError("Could not save the library location.")
+        except OSError as error:
+            QMessageBox.warning(self, self.windowTitle(), str(error))
+        self._refresh()
+
+    def _process(self, title: str, args: list[str], report: Path, run: BoardRun | None = None) -> None:
+        self._tools._run_board_experiment(_ExperimentProcess(self, title, args, report), automatic_setup=True)
+        self._refresh(run)
+
+    def _train(self) -> None:
+        title = "Train Board Recognition model"
+        if not self._tools.board_experiment_ready(title, automatic_setup=True):
+            return
+        try:
+            run = create_run(self._root(), self._recipe.currentData(), status="pending")
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, title, str(error))
+            return
+        self._process(title, [
+            "-m", "scripts.train_board_library_run", "--run", str(run.directory),
+            "--dataset", str(_BOARD_DATA),
+        ], run.directory / "training.json", run)
+
+    def _evaluate(self) -> None:
+        run = self._selected()
+        title = "Evaluate Board Recognition model"
+        if run is not None and self._tools.board_experiment_ready(title, automatic_setup=True):
+            self._process(title, [
+                "-m", "src.chess_camera.board_evaluation", "--workspace", str(run.directory),
+                "--candidate", run.candidate,
+            ], run.directory / "results.json", run)
+
+    def _approve(self) -> None:
+        run = self._selected()
+        if run is None or QMessageBox.question(
+            self, "Approve Board Recognition model",
+            f"Approve {board_recipe_label(run.candidate)} ({run.directory.name}) for gameplay?\n"
+            "This adds the run to Settings > Chess without changing your current selection or other approvals.",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            approve(self._root(), run)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, self.windowTitle(), str(error))
+        self._refresh(run)
+
+    def _live_test(self) -> None:
+        run = self._selected()
+        if run is not None:
+            self._tools.test_occupation(run)
+
+    def _import(self) -> None:
+        source, _ = _board_evaluation_workspaces(self._settings)
+        title = "Import previous Board Recognition experiments"
+        if source is not None and self._tools.board_experiment_ready(title, automatic_setup=True):
+            root = self._root()
+            self._process(title, [
+                "-m", "scripts.train_board_library_run", "--library", str(root),
+                "--import-workspace", str(source),
+            ], root / "legacy-import.json")
+
+
 @dataclass(frozen=True)
 class _ReachFrame:
     image: ImageArray
@@ -2405,14 +2503,11 @@ class _ObstructionEvaluationDialog(QDialog):
         choose.clicked.connect(self._choose_workspace)
         self._evaluate_all = QPushButton("Evaluate all")
         self._evaluate_all.clicked.connect(lambda: self._evaluate())
-        latest = QPushButton("Live test latest training candidate")
-        latest.clicked.connect(lambda: self._tools.test_obstruction())
         close = QPushButton("Close")
         close.clicked.connect(self.reject)
         controls = QHBoxLayout()
         controls.addWidget(choose)
         controls.addWidget(self._evaluate_all)
-        controls.addWidget(latest)
         controls.addStretch()
         controls.addWidget(close)
         layout = QVBoxLayout(self)
@@ -2519,6 +2614,245 @@ class _ObstructionEvaluationDialog(QDialog):
         self._refresh()
 
 
+class _ObstructionLibraryDialog(QDialog):
+    def __init__(self, tools: WholeBoardVisionTools) -> None:
+        super().__init__(tools.window)
+        self._tools = tools
+        self._settings = tools.window._settings
+        self._rows: list[tuple[str, obstruction_library.ObstructionRun | None]] = []
+        self.setWindowTitle("Obstruction AI evaluation")
+        self.resize(1250, 620)
+        self._status = QLabel()
+        self._status.setWordWrap(True)
+        self._table = _LibraryTable((
+            ("Run (UTC)", "Run identifier, starting with its UTC timestamp."),
+            ("Recipe", "Architecture, training jitter, completed epochs and exported checkpoint."),
+            ("Training time", "Includes per-epoch validation when used; excludes snapshot, export, and evaluation."),
+            ("False clears", "Called clear / labelled obstructed. Lower is better."),
+            ("False blocks", "Called obstructed or unknown / labelled clear. Lower is better."),
+            ("Unknown", "Uncertain results on clear / obstructed images."),
+            ("Median / p95 (ms)", "Resize, normalization and inference on already-rectified images."),
+            ("Validation loss", "Exported checkpoint's mean binary cross-entropy on validation images. Lower is better."),
+            ("Status", "Training, evaluation, or gameplay approval status."),
+        ))
+        actions = QHBoxLayout()
+        controls = QHBoxLayout()
+
+        def button(layout: QHBoxLayout, label: str, action: Callable[[], None]) -> QPushButton:
+            control = QPushButton(label)
+            control.clicked.connect(action)
+            layout.addWidget(control)
+            return control
+
+        self._train_button = button(actions, "Train", self._train)
+        self._evaluate_button = button(actions, "Evaluate", self._evaluate)
+        self._approve_button = button(actions, "Approve", self._approve)
+        self._live_button = button(actions, "Live test", self._live_test)
+        self._history = QPushButton("Show run history")
+        self._history.setCheckable(True)
+        self._history.toggled.connect(lambda _: self._refresh())
+        actions.addWidget(self._history)
+        self._table.itemSelectionChanged.connect(self._selection_changed)
+        button(controls, "Change library location...", self._choose_root)
+        self._import_button = button(controls, "Import previous experiments", self._import)
+        button(controls, "Legacy comparison...", self._legacy)
+        button(controls, "Close", self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._status)
+        layout.addWidget(self._table)
+        layout.addLayout(actions)
+        layout.addLayout(controls)
+        self._refresh()
+
+    def _root(self) -> Path:
+        return _obstruction_root(self._settings)
+
+    def _selected_row(self) -> tuple[str, obstruction_library.ObstructionRun | None] | None:
+        selected = self._table.selectionModel().selectedRows()
+        index = selected[0].row() - 1 if selected else -1
+        return self._rows[index] if 0 <= index < len(self._rows) else None
+
+    def _selected(self) -> obstruction_library.ObstructionRun | None:
+        row = self._selected_row()
+        return row[1] if row is not None else None
+
+    def _selection_changed(self) -> None:
+        row = self._selected_row()
+        run = row[1] if row is not None else None
+        ready = bool(run and run.artifact.is_file() and run.artifact.with_suffix(".json").is_file())
+        evaluated = ready and bool(run and (run.directory / "report.json").is_file())
+        self._train_button.setEnabled(row is not None)
+        self._evaluate_button.setEnabled(ready)
+        self._approve_button.setEnabled(evaluated)
+        self._live_button.setEnabled(evaluated)
+
+    def _refresh(self, select: obstruction_library.ObstructionRun | None = None) -> None:
+        root = self._root()
+        history = self._history.isChecked()
+        selected_row = (select.candidate, select) if select is not None else self._selected_row()
+        self._history.setText("Show recipes" if history else "Show run history")
+        view = "Run history: all timestamped runs." if history else "Select a recipe to train. Each row shows its latest run."
+        self._status.setText(
+            f"Model library: {root}\n{view}\nHeld-out image scores do not measure gameplay reopening delay. "
+            "Timings measured in separate runs are not directly comparable."
+        )
+        self._rows = []
+        self._table.setRowCount(1)
+        try:
+            runs = obstruction_library.runs(root)
+            latest = {run.candidate: run for run in reversed(runs)}
+            visible: list[tuple[str, obstruction_library.ObstructionRun | None]] = [
+                (run.candidate, run) for run in runs
+            ] if history else [
+                (candidate, latest.get(candidate)) for candidate in OBSTRUCTION_RECIPES
+            ]
+            selected_index = None
+            for candidate, run in visible:
+                record, result = (run.record, run.evaluation) if run is not None else ({}, None)
+                status = record.get("status", "pending") if run is not None else "Not trained"
+                if status in ("pending", "training"):
+                    status = "Not completed"
+                scores = ("--",) * 4
+                if result is not None:
+                    scores = (
+                        f"{result['false_clears']} / {result['obstructed_images']}",
+                        f"{result['false_blocks']} / {result['clear_images']}",
+                        f"{result['unknown_clear']} / {result['unknown_obstructed']}",
+                        f"{result['median_ms']:.2f} / {result['p95_ms']:.2f}",
+                    )
+                    status = "Evaluated"
+                approval_error = ""
+                if run is not None:
+                    try:
+                        if run_approval(run.directory, run.artifact) is not None:
+                            status = "Approved for gameplay"
+                    except (OSError, ValueError) as error:
+                        status, approval_error = "Approval invalid", str(error)
+                elapsed = record.get("training_seconds")
+                validation_loss = record.get("validation_loss")
+                epochs = record.get("completed_epochs")
+                selected_epoch = record.get("selected_epoch")
+                recipe = obstruction_recipe_label(candidate)
+                if epochs is not None:
+                    recipe += f"\n{epochs} epochs completed"
+                if selected_epoch is not None:
+                    recipe += f"; exported epoch {selected_epoch}" if epochs is not None else f"\nExported epoch {selected_epoch}"
+                values = (
+                    run.directory.name if run is not None else "--", recipe,
+                    f"{elapsed:,.1f} s" if elapsed is not None else "--", *scores,
+                    f"{validation_loss:.5f}" if validation_loss is not None else "--", status,
+                )
+                self._rows.append((candidate, run))
+                index = len(self._rows)
+                self._table.insertRow(index)
+                for column, value in enumerate(values):
+                    item = _library_item(value)
+                    if column == len(values) - 1 and (error_detail := approval_error or record.get("error")):
+                        item.setToolTip(str(error_detail))
+                    self._table.setItem(index, column, item)
+                if selected_row is not None and candidate == selected_row[0] and (not history or run == selected_row[1]):
+                    selected_index = index
+            if selected_index is not None:
+                self._table.selectRow(selected_index)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self._status.setText(f"{root}\nCould not load library: {error}")
+        self._table.setVerticalHeaderLabels(["", *(str(index) for index in range(1, len(self._rows) + 1))])
+        self._table.resizeRowsToContents()
+        self._selection_changed()
+        source = self._legacy_source()
+        self._import_button.setEnabled(
+            source is not None and not (root / "legacy-import.json").is_file()
+            and ((source / "report.json").is_file() or any(source.glob("run-*/report.json")))
+        )
+
+    def _legacy_source(self) -> Path | None:
+        value = str(self._settings.value(_OBSTRUCTION_EVALUATION_WORKSPACE_SETTING, ""))
+        return Path(value) if value else None
+
+    def _legacy(self) -> None:
+        dialog = _ObstructionEvaluationDialog(self._tools)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+            self._refresh(self._selected())
+
+    def _choose_root(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "Choose obstruction model library", str(self._root()))
+        if not selected:
+            return
+        root = Path(selected).resolve()
+        try:
+            if root.is_relative_to(_PROJECT_ROOT):
+                raise ValueError("Choose a library outside the checkout.")
+            root.mkdir(parents=True, exist_ok=True)
+            self._settings.setValue(obstruction_library.ROOT_SETTING, str(root))
+            self._settings.sync()
+            if self._settings.status() != QSettings.Status.NoError:
+                raise OSError("Could not save the library location.")
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, self.windowTitle(), str(error))
+        self._refresh()
+
+    def _process(
+        self, title: str, args: list[str], report: Path, run: obstruction_library.ObstructionRun | None = None,
+    ) -> None:
+        job = _ExperimentProcess(self, title, [
+            "-m", "scripts.run_obstruction_library", "--dataset", str(_OBSTRUCTION_DATA), *args,
+        ], report)
+        self._tools._run_board_experiment(job, automatic_setup=True)
+        self._refresh(run)
+
+    def _train(self) -> None:
+        row = self._selected_row()
+        title = "Train Obstruction AI"
+        if row is None or not self._tools.board_experiment_ready(title, automatic_setup=True):
+            return
+        try:
+            run = obstruction_library.create_run(self._root(), row[0], status="pending")
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, title, str(error))
+            return
+        self._process(title, ["--train", str(run.directory)], run.artifact.parent / "training.json", run)
+
+    def _evaluate(self) -> None:
+        run = self._selected()
+        title = "Evaluate Obstruction AI"
+        if run is not None and self._tools.board_experiment_ready(title, automatic_setup=True):
+            self._process(title, ["--evaluate", str(run.directory)], run.directory / "report.json", run)
+
+    def _approve(self) -> None:
+        run = self._selected()
+        if run is None or QMessageBox.question(
+            self, "Approve Obstruction AI",
+            f"Approve {obstruction_recipe_label(run.candidate)} ({run.directory.name}) for gameplay?\n"
+            "This adds the run to Settings > Chess without changing your current selection or other approvals.",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            obstruction_library.approve(self._root(), run)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, self.windowTitle(), str(error))
+        self._refresh(run)
+
+    def _live_test(self) -> None:
+        run = self._selected()
+        if run is not None:
+            try:
+                digest, _ = obstruction_library.evaluated_digests(run)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, self.windowTitle(), str(error))
+                return
+            self._tools.test_obstruction(run.artifact, expected_digest=digest)
+
+    def _import(self) -> None:
+        source = self._legacy_source()
+        title = "Import previous obstruction experiments"
+        if source is not None and self._tools.board_experiment_ready(title, automatic_setup=True):
+            root = self._root()
+            self._process(title, ["--import-workspace", str(source), "--library", str(root)], root / "legacy-import.json")
+
+
 class _GameplayObstruction:
     def __init__(self) -> None:
         self.detector = BoardEdgeActivityDetector(
@@ -2580,10 +2914,11 @@ def _save_reach_frames(
     board_id: int,
     piece_set_id: int,
     illumination: int,
+    model_root: Path,
 ) -> str | None:
     advisory_error = None
     try:
-        model = _load_obstruction_test_model()
+        model = _load_obstruction_review_model(model_root)
     except (OSError, ValueError, RuntimeError, cv2.error) as error:
         model = None
         advisory_error = f"Gameplay obstruction advisory unavailable: {error}"
@@ -2630,7 +2965,6 @@ class WholeBoardVisionTools:
 
     def __post_init__(self) -> None:
         self._diagnostic_dialog: QDialog | None = None
-        self._training_dialog: _VisionTraining | None = None
         self.board_dataset = WholeBoardDataset.create(_BOARD_DATA)
         self.obstruction_dataset = WholeBoardDataset.create(_OBSTRUCTION_DATA)
         self.board_id = max(
@@ -2724,6 +3058,7 @@ class WholeBoardVisionTools:
                     _save_reach_frames, self.obstruction_dataset, samples, grid.copy(),
                     window._board_quarter_turns, self.session_id, self.board_id,
                     self.piece_set_id, window._board_illumination_percent,
+                    _obstruction_root(window._settings),
                 )
                 self._reach_write_timer.start()
         return blocking
@@ -2739,7 +3074,7 @@ class WholeBoardVisionTools:
     def record_obstruction_comparison(self) -> None:
         window = self.window
         title = "Record obstruction comparison"
-        if window._obstruction_model_path:
+        if window._obstruction_model_path or getattr(window, "_obstruction_model_selection", ""):
             QMessageBox.information(window, title, "Select Board-edge motion (legacy) in Settings first.")
             return
         if self._obstruction_comparison is not None:
@@ -2755,7 +3090,7 @@ class WholeBoardVisionTools:
             destination = Path(folder).resolve()
             if destination.is_relative_to(_PROJECT_ROOT):
                 raise ValueError("Choose an output folder outside the checkout.")
-            model = _load_obstruction_test_model()
+            model = _load_obstruction_review_model(_obstruction_root(window._settings))
             directory = destination / f"obstruction-comparison-{uuid4().hex[:12]}"
             self._obstruction_comparison = ObstructionComparison(directory, model, monotonic())
         except (OSError, ValueError, cv2.error) as error:
@@ -2847,12 +3182,6 @@ class WholeBoardVisionTools:
 
         window._run_exclusive_board_diagnostic(title, run)
 
-    def train_occupation(self) -> None:
-        self._train("occupation")
-
-    def train_obstruction(self) -> None:
-        self._train("obstruction")
-
     def board_operation_in_progress(self) -> bool:
         window = self.window
         return (
@@ -2863,7 +3192,6 @@ class WholeBoardVisionTools:
             or window._exclusive_board_diagnostic_active
             or window._reset_to_start_requested
             or window._pending_promotion_selection is not None
-            or (self._training_dialog is not None and self._training_dialog._running)
         )
 
     def board_experiment_ready(self, title: str, *, automatic_setup: bool = False) -> bool:
@@ -2907,14 +3235,14 @@ class WholeBoardVisionTools:
         self._run_board_experiment(_BoardAugmentationExperiment(window, workspace))
 
     def show_board_evaluation(self) -> None:
-        dialog = _BoardEvaluationDialog(self)
+        dialog = _BoardLibraryDialog(self)
         try:
             dialog.exec()
         finally:
             dialog.deleteLater()
 
     def show_obstruction_evaluation(self) -> None:
-        dialog = _ObstructionEvaluationDialog(self)
+        dialog = _ObstructionLibraryDialog(self)
         try:
             dialog.exec()
         finally:
@@ -2938,53 +3266,28 @@ class WholeBoardVisionTools:
         finally:
             dialog.deleteLater()
 
-    def _train(self, task: Literal["occupation", "obstruction"]) -> None:
-        dialog = self._training_dialog
-        if dialog is not None and dialog.task != task and not dialog._running:
-            dialog.reject()
-            dialog = None
-        if dialog is None:
-            dataset = self.board_dataset if task == "occupation" else self.obstruction_dataset
-            try:
-                dialog = _VisionTraining(self.window, dataset.root, task)
-            except OSError as error:
-                QMessageBox.warning(self.window, f"Train {task} AI", str(error))
-                return
-            self._training_dialog = dialog
-
-            def release_dialog() -> None:
-                self._training_dialog = None
-                dialog.deleteLater()
-
-            dialog.finished.connect(release_dialog)
-            dialog.start()
-        dialog.showNormal()
-        dialog.raise_()
-        dialog.activateWindow()
-
-    def test_occupation(self) -> None:
+    def test_occupation(self, run: BoardRun) -> None:
         title = "Test occupation AI"
         window = self.window
         if window._calibration_result is None or window._latest_frame is None:
             QMessageBox.warning(window, title, "A live camera and active calibration are required.")
             return
         try:
-            model = _load_test_model()
+            digest, _ = evaluated_digests(run)
+            model = load_playable_model(run.artifact, digest)
         except (OSError, ValueError) as error:
             QMessageBox.warning(window, title, str(error))
             return
         self._run_live_test(title, lambda: OccupationTest(window, model))
 
-    def test_obstruction(self, artifact: Path | None = None, *, expected_digest: str | None = None) -> None:
+    def test_obstruction(self, artifact: Path, *, expected_digest: str) -> None:
         title = "Test obstruction AI"
         window = self.window
         if window._calibration_result is None or window._latest_frame is None:
             QMessageBox.warning(window, title, "A live camera and active calibration are required.")
             return
         try:
-            model = _load_obstruction_test_model() if artifact is None else ObstructionAiModel(artifact)
-            if expected_digest is not None and model.model_digest != expected_digest:
-                raise ValueError("The obstruction model no longer matches the evaluated result.")
+            model = load_evaluated_obstruction_model(artifact, expected_digest)
         except (OSError, ValueError) as error:
             QMessageBox.warning(window, title, str(error))
             return
@@ -3194,11 +3497,6 @@ class WholeBoardVisionTools:
             self._reach_writer = None
         if self._diagnostic_dialog is not None:
             self._diagnostic_dialog.reject()
-        if self._training_dialog is not None:
-            try:
-                self._training_dialog.shutdown()
-            except OSError as error:
-                QMessageBox.warning(self.window, self._training_dialog.windowTitle(), str(error))
 
 
 def install_vision_tools(window: "CameraWindow") -> WholeBoardVisionTools:
@@ -3213,14 +3511,6 @@ def install_vision_tools(window: "CameraWindow") -> WholeBoardVisionTools:
     capture_error = menu.addAction("Capture occupation error")
     capture_error.setShortcut(QKeySequence("Ctrl+Shift+O"))
     capture_error.triggered.connect(tools.capture_occupation_error)
-    menu.addAction("Train occupation AI").triggered.connect(tools.train_occupation)
-    menu.addAction("Run board augmentation experiment...").triggered.connect(
-        tools.run_board_augmentation_experiment
-    )
-    menu.addAction("Board Recognition evaluation...").triggered.connect(
-        tools.show_board_evaluation
-    )
-    menu.addAction("Test occupation AI").triggered.connect(tools.test_occupation)
     menu.addSeparator()
     menu.addAction("Collect obstruction images...").triggered.connect(
         tools.collect_obstruction_images
@@ -3228,10 +3518,12 @@ def install_vision_tools(window: "CameraWindow") -> WholeBoardVisionTools:
     menu.addAction("Obstruction Image Explorer...").triggered.connect(
         tools.show_obstruction_explorer
     )
-    menu.addAction("Train obstruction AI").triggered.connect(tools.train_obstruction)
-    menu.addAction("Obstruction AI evaluation...").triggered.connect(tools.show_obstruction_evaluation)
     menu.addAction("Record obstruction comparison...").triggered.connect(tools.record_obstruction_comparison)
     menu.addAction("Review obstruction comparison...").triggered.connect(tools.review_obstruction_comparison)
+    menu.addSeparator()
+    models = menu.addMenu("Train and evaluate models")
+    models.addAction("Board Recognition evaluation...").triggered.connect(tools.show_board_evaluation)
+    models.addAction("Obstruction AI evaluation...").triggered.connect(tools.show_obstruction_evaluation)
     menu.addSeparator()
     menu.addAction("Select board and piece set...").triggered.connect(
         tools.select_equipment

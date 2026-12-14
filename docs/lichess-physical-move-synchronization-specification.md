@@ -1089,19 +1089,46 @@ Completion shall require all four virtual squares to be empty, the promotion
 source to remain empty, and the destination to be occupied by the moving color.
 Final replacement verification in Offline and Lichess play shall use fresh,
 distinct, unobstructed black-projector frames and a new Board Recognition
-stability window. Require the source to be confirmed empty, the destination
-to be confirmed occupied, and the latest frame to support both labels and
-the moving colour on the destination. Pass measured occupancy, not the
-expected post-move position, to the reference tracker. Empty, uncertain,
-or wrong-colour destination evidence shall not advance the game or replace
-the reference. Resume confirmation with the provisional choice intact.
-Automated tests cover the reported empty destination, unstable or stale
-occupancy, wrong colour, and successful Offline and Lichess completion.
+stability window that begins during the replacement blackout and continues
+without restarting when the virtual squares are confirmed clear. Require the
+source to be confirmed empty, the destination to be confirmed occupied, and
+the latest frame to support both labels and the moving colour on the
+destination. Once those checks pass, complete the selected promotion
+automatically. Stage the verified frame as the next reference without asking
+the reference tracker to recognize the already identified move again. Empty,
+uncertain, or wrong-colour destination evidence shall not advance the game or
+replace the reference. Resume confirmation with the provisional choice intact.
+While the obstruction gate blocks verification, report that wait and rebuild
+stability from clear frames. Automated tests cover insufficient evidence,
+obstruction, and successful Offline and Lichess completion without a second
+move classification.
 The camera cannot prove physical piece type, so the last unambiguous virtual
 selection is authoritative for the UCI promotion suffix; the destination icon
-is instruction and confirmation feedback, not optical proof. Only then shall
-the exact move be submitted to Lichess and, after server acceptance, committed
-to the physical position and camera reference.
+is instruction and confirmation feedback, not optical proof. Offline commits
+through the normal legal move and clock path. Lichess submits the exact move,
+and commits it to the physical position and camera reference only after server
+acceptance.
+
+#### Desktop confirmation when promotion recognition fails
+
+If a local promotion is already pending and a piece has been selected,
+clicking the promotion destination on the desktop board offers **Confirm
+promotion** in both Offline and Lichess play. The dialog names the move and
+piece. Confirm only after the source and virtual choice squares are empty
+and the intended piece or a same-colour substitute is on the destination.
+Other squares do not submit a move while promotion is pending. Declining
+leaves automatic verification unchanged. If the promotion or piece changes
+while the confirmation dialog is open, discard the stale confirmation.
+
+The explicit confirmation replaces only optical verification of the
+physical position. Clear projection and wait for a fresh unobstructed
+calibrated frame after the normal blackout delay. Stage that frame as the
+next reference without asking the occupancy or move classifier to approve
+it. Revalidate the exact selected promotion: Offline commits through the
+normal legal move and clock path; Lichess submits the exact promotion suffix
+and changes the accepted local position and reference only on server
+acceptance. Keep the existing submission and reconciliation failure paths.
+Do not treat manual verification as an AI success in gameplay telemetry.
 
 Cancellation, loss of calibration, an uncertain network result, or failure to
 complete replacement shall not silently apply a queen. The existing authority,

@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from statistics import median
 from time import perf_counter
-from typing import Literal, Sequence
+from typing import Literal, Sequence, TypedDict
 
 import cv2
 import numpy as np
@@ -17,6 +17,7 @@ from torch import nn
 
 from scripts.board_architecture_models import RGB_MEAN, RGB_STD
 from scripts.directml_training import DirectmlAdam, ObstructionVisionNet
+from scripts.experiment_board_architectures import CheckpointSelection, EXTENDED_PATIENCE, FIXED_EPOCH
 from scripts.experiment_board_augmentation import jitter
 from scripts.train_obstruction_detector import select_safe_threshold
 from src.chess_camera.obstruction_ai import (
@@ -28,7 +29,9 @@ from src.chess_camera.obstruction_ai import (
     prepare_obstruction_input,
 )
 from src.chess_camera.obstruction_evaluation import (
-    OBSTRUCTION_CANDIDATES,
+    EXTENDED_CANDIDATES,
+    EXTENDED_MAX_EPOCHS,
+    OBSTRUCTION_RECIPES,
     load_obstruction_report,
     obstruction_report_identity,
 )
@@ -142,15 +145,44 @@ def count_decisions(
     }
 
 
+class TrainingStats(TypedDict):
+    training_seconds: float
+    completed_epochs: int
+    selected_epoch: int
+
+
+def _validation_logits(model: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
+    with torch.no_grad():
+        return torch.cat([model(batch).cpu() for batch in inputs.split(8)])
+
+
+def _validation_metrics(logits: torch.Tensor, labels: np.ndarray) -> tuple[np.ndarray, float, dict[str, float]]:
+    targets = torch.as_tensor(labels, dtype=logits.dtype)
+    loss = float(nn.functional.binary_cross_entropy_with_logits(logits, targets).item())
+    if not torch.isfinite(logits).all().item() or not np.isfinite(loss):
+        raise ValueError("Non-finite obstruction validation logits or loss.")
+    probabilities = logits.sigmoid().numpy()
+    threshold, metrics = select_safe_threshold(probabilities, labels, uncertainty=UNCERTAINTY)
+    return probabilities, threshold, {**metrics, "loss": loss}
+
+
 def _train(
     model: nn.Module, images: np.ndarray, clean: np.ndarray, labels: np.ndarray, *,
     augmented: bool, seed: int, epochs: int, batch_size: int, device: torch.device, name: str,
-) -> None:
+    validation: tuple[np.ndarray, np.ndarray] | None = None,
+) -> TrainingStats:
     model.to(device).train()
     optimizer = DirectmlAdam(list(model.parameters()), learning_rate=0.001)
     order_rng = np.random.default_rng(seed)
     jitter_rng = np.random.default_rng(seed + 1)
+    selection = CheckpointSelection(epochs, EXTENDED_PATIENCE, patience_starts_at=FIXED_EPOCH)
+    best: dict[str, torch.Tensor] | None = None
+    validation_inputs = torch.from_numpy(validation[0]).to(device) if validation is not None else None
+    completed = 0
+    started = perf_counter()
     for epoch in range(epochs):
+        losses = []
+        epoch_started = perf_counter()
         for indices in np.array_split(order_rng.permutation(len(labels)), np.arange(batch_size, len(labels), batch_size)):
             batch = clean[indices]
             if augmented:
@@ -163,9 +195,44 @@ def _train(
             targets = torch.from_numpy(labels[indices]).to(device)
             optimizer.zero_grad()
             loss = nn.functional.binary_cross_entropy_with_logits(model(inputs), targets)
+            value = float(loss.detach().cpu().item())
+            if not np.isfinite(value):
+                raise ValueError(f"{name}: non-finite loss at epoch {epoch + 1}.")
+            losses.append(value)
             loss.backward()
             optimizer.step()
-        print(f"{name}: epoch {epoch + 1}/{epochs}", flush=True)
+        completed = epoch + 1
+        progress = f"{name}: epoch {completed}/{epochs} | Mean training loss: {sum(losses) / len(losses):.5f}"
+        stop = None
+        if validation is not None and validation_inputs is not None:
+            _, _, metrics = _validation_metrics(_validation_logits(model.eval(), validation_inputs), validation[1])
+            obstructed = int(np.count_nonzero(validation[1]))
+            clear = len(validation[1]) - obstructed
+            rank = (
+                -round(metrics["false_clear_rate"] * obstructed),
+                round(metrics["clear_recall"] * clear),
+                round(metrics["obstructed_recall"] * obstructed),
+                -metrics["loss"],
+            )
+            improved, stop = selection.update(completed, rank)
+            if improved:
+                best = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+            model.train()
+            progress += (
+                f" | Validation loss: {metrics['loss']:.5f} | "
+                f"Validation false clears: {-rank[0]}/{obstructed}; clear: {rank[1]}/{clear}; "
+                f"obstructed: {rank[2]}/{obstructed} | Best epoch: {selection.best_epoch}"
+            )
+        print(f"{progress} | {perf_counter() - epoch_started:.1f} s", flush=True)
+        if stop is not None:
+            break
+    elapsed = perf_counter() - started
+    if best is not None:
+        model.load_state_dict(best)
+    return {
+        "training_seconds": elapsed, "completed_epochs": completed,
+        "selected_epoch": selection.best_epoch if best is not None else completed,
+    }
 
 
 def _export(
@@ -173,16 +240,13 @@ def _export(
 ) -> tuple[ObstructionAiModel, dict[str, float]]:
     model.cpu().eval()
     inputs = torch.from_numpy(validation)
+    probabilities, threshold, metrics = _validation_metrics(_validation_logits(model, inputs), labels)
     with torch.no_grad():
-        probabilities = torch.cat([
-            torch.sigmoid(model(batch)) for batch in inputs.split(8)
-        ]).numpy()
         example = inputs[:1]
         torch.onnx.export(
             model, example, str(path), input_names=["current"], output_names=["obstruction"],
             opset_version=17,
         )
-    threshold, metrics = select_safe_threshold(probabilities, labels, uncertainty=UNCERTAINTY)
     metadata = {
         "schema_version": MODEL_SCHEMA_VERSION,
         "input_size": MODEL_INPUT_SIZE,
@@ -199,14 +263,43 @@ def _export(
     return runtime, metrics
 
 
+def score_arms(
+    arms: list[tuple[str, ObstructionAiModel, dict[str, float]]],
+    test_images: Sequence[np.ndarray], labels: Sequence[int], timed_frames: int,
+) -> list[dict[str, object]]:
+    samples: dict[str, list[float]] = {name: [] for name, _, _ in arms}
+    for round_index in range(3):
+        offset = round_index % len(arms)
+        for name, model, _ in arms[offset:] + arms[:offset]:
+            for index in range(20):
+                model.predict(test_images[index % len(test_images)])
+            for index in range(timed_frames):
+                image = test_images[index % len(test_images)]
+                started = perf_counter()
+                model.classify(model.predict(image))
+                samples[name].append((perf_counter() - started) * 1000)
+    return [
+        {
+            "candidate": name, "model_digest": model.model_digest, "threshold": model.threshold,
+            "validation_metrics": validation_metrics,
+            **count_decisions(labels, [model.classify(model.predict(image)) for image in test_images]),
+            "median_ms": median(samples[name]), "p95_ms": float(np.percentile(samples[name], 95)),
+        }
+        for name, model, validation_metrics in arms
+    ]
+
+
 def run(
     dataset_root: Path, workspace: Path, *, epochs: int = 20, batch_size: int = 8,
     seed: int = 17, device_name: str = "directml",
     designs: Sequence[Design] = DESIGNS, timed_frames: int = 200,
-    candidate: str | None = None, reference_report: Path | None = None,
+    candidate: str | None = None, reference_report: Path | None = None, train_only: bool = False,
 ) -> None:
     if min(epochs, batch_size, timed_frames) < 1:
         raise ValueError("Epochs, batch size and timed frames must be positive.")
+    extended = candidate in EXTENDED_CANDIDATES
+    if extended:
+        epochs = EXTENDED_MAX_EPOCHS
     workspace = workspace.resolve()
     if workspace.is_relative_to(Path(__file__).resolve().parents[1]) or workspace.is_relative_to(dataset_root.resolve()):
         raise ValueError("Choose a fresh workspace outside the checkout and dataset.")
@@ -225,8 +318,9 @@ def run(
         != obstruction_report_identity(load_obstruction_report(reference_report))
     ):
         raise ValueError("The dataset split or training settings changed. Choose a new experiment folder.")
+    suffix = "-60e" if extended else ""
     variants = [
-        (design, augmented, f"{design}-{'mild' if augmented else 'none'}")
+        (design, augmented, f"{design}{suffix}-{'mild' if augmented else 'none'}")
         for design in designs for augmented in (False, True)
     ]
     selected = [variant for variant in variants if candidate is None or variant[2] == candidate]
@@ -256,32 +350,38 @@ def run(
     ])
     print("Split: " + ", ".join(f"{name}={len(split[name])}" for name in PARTITIONS), flush=True)
     arms: list[tuple[str, ObstructionAiModel, dict[str, float]]] = []
+    training_stats: dict[str, TrainingStats] = {}
     for design, augmented, name in selected:
         torch.manual_seed(seed)
         model = _build(design)
-        _train(
+        stats = _train(
             model, training_images, training_inputs, targets["train"], augmented=augmented,
             seed=seed, epochs=epochs, batch_size=batch_size, device=device, name=name,
+            validation=(validation_inputs, targets["validation"]) if extended else None,
+        )
+        training_stats[name] = stats
+        print(
+            f"{name}: completed {stats['completed_epochs']} epochs in {stats['training_seconds']:.1f} seconds; "
+            f"exporting checkpoint from epoch {stats['selected_epoch']}.", flush=True,
         )
         runtime, metrics = _export(
             model, workspace / f"{name}.onnx", validation_inputs, targets["validation"],
             validation_examples,
         )
+        print(f"{name}: exported checkpoint validation loss: {metrics['loss']:.5f}.", flush=True)
         arms.append((name, runtime, metrics))
+    if train_only:
+        (workspace / "training.json").write_text(json.dumps({
+            **report,
+            "models": {
+                name: {"model_digest": model.model_digest, "validation_metrics": metrics, **training_stats[name]}
+                for name, model, metrics in arms
+            },
+        }, indent=2), encoding="utf-8")
+        return
     test_images = [dataset.image(row) for row in split["test"]]
-    samples: dict[str, list[float]] = {name: [] for name, _, _ in arms}
-    for round_index in range(3):
-        offset = round_index % len(arms)
-        for name, model, _ in arms[offset:] + arms[:offset]:
-            for index in range(20):
-                model.predict(test_images[index % len(test_images)])
-            for index in range(timed_frames):
-                image = test_images[index % len(test_images)]
-                started = perf_counter()
-                model.classify(model.predict(image))
-                samples[name].append((perf_counter() - started) * 1000)
     counts = [int(value) for value in targets["test"]]
-    results = []
+    results = score_arms(arms, test_images, counts, timed_frames)
     lines = [
         "# Obstruction AI architecture comparison", "",
         f"Seed {seed}; {epochs} epochs; batch {batch_size}; training device: {device_name}.", "",
@@ -294,19 +394,15 @@ def run(
         "| Model | False clears / obstructed | False blocks / clear | Unknown (clear / obstructed) | Median / p95 (ms) |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
-    for name, model, validation_metrics in arms:
-        decisions = [model.classify(model.predict(image)) for image in test_images]
-        metrics = count_decisions(counts, decisions)
-        p50 = median(samples[name])
-        p95 = float(np.percentile(samples[name], 95))
-        results.append({
-            "candidate": name, "model_digest": model.model_digest, "threshold": model.threshold,
-            "validation_metrics": validation_metrics, **metrics, "median_ms": p50, "p95_ms": p95,
-        })
+    for metrics in results:
+        name = str(metrics["candidate"])
+        metrics.update(training_stats[name])
+        metrics["metadata_digest"] = hashlib.sha256((workspace / f"{name}.json").read_bytes()).hexdigest()
         lines.append(
             f"| {name} | {metrics['false_clears']}/{metrics['obstructed_images']} "
             f"| {metrics['false_blocks']}/{metrics['clear_images']} "
-            f"| {metrics['unknown_clear']} / {metrics['unknown_obstructed']} | {p50:.2f} / {p95:.2f} |"
+            f"| {metrics['unknown_clear']} / {metrics['unknown_obstructed']} "
+            f"| {metrics['median_ms']:.2f} / {metrics['p95_ms']:.2f} |"
         )
     lines.extend(["", "No model was activated. Per-image scores do not measure gameplay reopening delay.", ""])
     complete = {**report, "results": results}
@@ -326,7 +422,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--device", choices=("directml", "cpu"), default="directml")
-    parser.add_argument("--candidate", choices=OBSTRUCTION_CANDIDATES)
+    parser.add_argument("--candidate", choices=OBSTRUCTION_RECIPES)
     parser.add_argument("--reference-report", type=Path)
     args = parser.parse_args()
     run(args.dataset, args.workspace, epochs=args.epochs, batch_size=args.batch_size,

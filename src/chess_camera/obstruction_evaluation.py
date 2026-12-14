@@ -13,6 +13,12 @@ OBSTRUCTION_CANDIDATES = {
     )
     for jitter in ("none", "mild")
 }
+EXTENDED_MAX_EPOCHS = 60
+EXTENDED_CANDIDATES = {
+    f"{candidate.removesuffix(f'-{jitter}')}-60e-{jitter}": (f"{label} (up to {EXTENDED_MAX_EPOCHS} epochs)", jitter)
+    for candidate, (label, jitter) in OBSTRUCTION_CANDIDATES.items()
+}
+OBSTRUCTION_RECIPES = OBSTRUCTION_CANDIDATES | EXTENDED_CANDIDATES
 
 
 def load_obstruction_report(path: Path) -> dict[str, Any]:
@@ -31,7 +37,7 @@ def load_obstruction_report(path: Path) -> dict[str, Any]:
     for row in rows:
         if (
             not isinstance(row, dict)
-            or not isinstance(row.get("candidate"), str) or row["candidate"] not in OBSTRUCTION_CANDIDATES
+            or not isinstance(row.get("candidate"), str) or row["candidate"] not in OBSTRUCTION_RECIPES
             or not isinstance(row.get("model_digest"), str)
             or re.fullmatch(r"[a-f0-9]{64}", row["model_digest"]) is None
             or any(type(row.get(key)) is not int or row[key] < 0 for key in (

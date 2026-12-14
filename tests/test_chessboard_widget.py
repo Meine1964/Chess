@@ -544,7 +544,10 @@ def test_occupancy_only_hides_and_restores_retained_board_state(
     widget = ChessboardWidget()
     widget.resize(320, 320)
     widget.set_pieces({(0, 0): "r"})
-    widget.set_occupied_squares({(0, 0), (0, 1)})
+    widget.set_occupied_squares(
+        {(0, 0), (0, 1), (0, 2)},
+        observed_colours={(0, 0): "white", (0, 1): "black"},
+    )
     widget.set_illegal_source((0, 1))
     widget.show()
     application.processEvents()
@@ -555,8 +558,9 @@ def test_occupancy_only_hides_and_restores_retained_board_state(
     occupancy = widget.grab().toImage()
 
     assert widget.occupancy_only
-    assert QColor(occupancy.pixel(20, 20)).name() == "#111111"
-    assert QColor(occupancy.pixel(60, 20)).name() == "#111111"
+    assert occupancy.pixelColor(20, 20).name() == "#ffffff"
+    assert occupancy.pixelColor(60, 20).name() == "#000000"
+    assert occupancy.pixelColor(100, 20).name() == "#808080"
     assert occupancy != normal
     assert widget.pieces == {(0, 0): "r"}
     assert widget.illegal_source == (0, 1)
@@ -564,6 +568,12 @@ def test_occupancy_only_hides_and_restores_retained_board_state(
     widget.set_occupancy_only(False)
     application.processEvents()
     assert widget.grab().toImage() == normal
+    widget.set_occupancy_only(True)
+    widget.set_occupied_squares({(0, 0)})
+    assert widget.grab().toImage().pixelColor(20, 20).name() == "#808080"
+    widget.set_occupied_squares(())
+    assert not widget.occupied_squares
+    assert widget.grab().toImage().pixelColor(20, 20).name() != "#808080"
     widget.close()
 
 
@@ -1029,17 +1039,13 @@ def test_main_commands_are_available_from_menus(
         "Collect generated positions...",
         "Occupation Image Explorer...",
         "Capture occupation error",
-        "Train occupation AI",
-        "Run board augmentation experiment...",
-        "Board Recognition evaluation...",
-        "Test occupation AI",
         None,
         "Collect obstruction images...",
         "Obstruction Image Explorer...",
-        "Train obstruction AI",
-        "Obstruction AI evaluation...",
         "Record obstruction comparison...",
         "Review obstruction comparison...",
+        None,
+        "Train and evaluate models",
         None,
         "Select board and piece set...",
         "Collect gameplay occupation images",
@@ -1047,6 +1053,11 @@ def test_main_commands_are_available_from_menus(
         "Automatic capture interval...",
     ]
     tools_actions = {action.text(): action for action in tools_menu.actions()}
+    model_menu = tools_actions["Train and evaluate models"].menu()
+    assert model_menu is not None
+    assert [action.text() for action in model_menu.actions()] == [
+        "Board Recognition evaluation...", "Obstruction AI evaluation...",
+    ]
     occupation = tools_actions["Collect gameplay occupation images"]
     obstruction = tools_actions["Collect gameplay obstruction images"]
     assert occupation.isChecked() and obstruction.isChecked()
@@ -1304,16 +1315,37 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             )
 
     window = SettingsTestWindow()
-    monkeypatch.setattr(
-        camera_app, "evaluated_board_model_options",
-        lambda settings: {"trial.onnx": ("Trial model", "digest")},
-    )
+    window._board_model_path = "existing-file.onnx"
+    from src.chess_camera import board_model_library, obstruction_model_library
+    from src.chess_camera.board_evaluation import _digest_artifact
+
+    library = tmp_path / "library"
+    window._settings.setValue(board_model_library.ROOT_SETTING, str(library))
+
+    def publish(run):
+        run.artifact.parent.mkdir(exist_ok=True)
+        run.artifact.write_bytes(b"model")
+        run.artifact.with_suffix(".json").write_text("{}", encoding="utf-8")
+        digests = _digest_artifact(run.artifact)
+        assert digests is not None
+        board_model_library.write_approval(run.directory, digests)
+        return board_model_library.approval_key(run.directory), digests[0]
+
+    board_run = board_model_library.create_run(library, "residual-60e-mild")
+    board_key, board_digest = publish(board_run)
+    other_board_key, _ = publish(board_model_library.create_run(library, "residual-none"))
+    changed = board_model_library.create_run(library, "residual-mild")
+    publish(changed)
+    changed.artifact.with_suffix(".json").write_text('{"changed":true}', encoding="utf-8")
+    board_model_library.create_run(library, "current-512-mild", status="trained")
     select_model = MagicMock()
     monkeypatch.setattr(window, "_select_board_recognition_model", select_model)
-    monkeypatch.setattr(
-        camera_app, "evaluated_obstruction_model_options",
-        lambda settings: {"obstruction.onnx": ("Obstruction trial", "obstruction-digest")},
-    )
+
+    obstruction_root = tmp_path / "obstruction"
+    window._settings.setValue(obstruction_model_library.ROOT_SETTING, str(obstruction_root))
+    obstruction_run = obstruction_model_library.create_run(obstruction_root, "multiscale-60e-mild")
+    obstruction_key, obstruction_digest = publish(obstruction_run)
+    other_obstruction_key, _ = publish(obstruction_model_library.create_run(obstruction_root, "multiscale-none"))
     select_obstruction = MagicMock()
     monkeypatch.setattr(window, "_select_obstruction_model", select_obstruction)
     vision_tools = MagicMock()
@@ -1390,11 +1422,17 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             )
             model = dialog.findChild(QComboBox, "boardRecognitionModel")
             assert model is not None
-            model.setCurrentIndex(model.findData("trial.onnx"))
+            assert {model.itemData(i) for i in range(model.count())} == {"", board_key, other_board_key}
+            assert model.currentIndex() == -1
+            model.setCurrentIndex(model.findData(board_key))
+            assert "up to 60 epochs" in model.currentText() and board_run.directory.name in model.currentText()
             obstruction_model = dialog.findChild(QComboBox, "obstructionRecognitionModel")
             assert obstruction_model is not None
+            assert {obstruction_model.itemData(i) for i in range(obstruction_model.count())} == {
+                "", obstruction_key, other_obstruction_key,
+            }
             assert obstruction_model.currentText() == "Board-edge motion (legacy)"
-            obstruction_model.setCurrentIndex(obstruction_model.findData("obstruction.onnx"))
+            obstruction_model.setCurrentIndex(obstruction_model.findData(obstruction_key))
             buttons = dialog.findChild(QDialogButtonBox)
             assert buttons is not None
             apply_button = buttons.button(
@@ -1402,8 +1440,10 @@ def test_lichess_ai_defaults_apply_and_cancel_transactionally(
             )
             assert apply_button is not None
             apply_button.click()
-            select_model.assert_called_once_with("trial.onnx", "digest")
-            select_obstruction.assert_called_once_with("obstruction.onnx", "obstruction-digest")
+            select_model.assert_called_once_with(str(board_run.artifact), board_digest, selection=board_key)
+            select_obstruction.assert_called_once_with(
+                str(obstruction_run.artifact), obstruction_digest, selection=obstruction_key,
+            )
         else:
             assert board_illumination.value() == 35
             assert clock_offset.value() == 75

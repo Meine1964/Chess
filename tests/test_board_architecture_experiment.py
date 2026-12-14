@@ -34,6 +34,104 @@ def test_checkpoint_selection_respects_budget_rank_and_earliest_tie() -> None:
     assert capped.update(21, first) == (True, "max_epochs")
 
 
+def test_extended_checkpoint_patience_starts_after_epoch_twenty() -> None:
+    pytest.importorskip("torch")
+    from scripts.experiment_board_architectures import CheckpointSelection
+
+    selection = CheckpointSelection(max_epochs=60, patience=6, patience_starts_at=20)
+    for epoch in range(1, 26):
+        assert selection.update(epoch, (1, 0, 0))[1] is None
+    assert selection.update(26, (2, 0, 0)) == (True, None)
+    for epoch in range(27, 32):
+        assert selection.update(epoch, (2, 0, 0)) == (False, None)
+    assert selection.update(32, (2, 0, 0)) == (False, "early_stopping")
+
+
+def test_training_progress_reports_epoch_metrics_and_selected_checkpoint(tmp_path, monkeypatch, capsys) -> None:
+    torch = pytest.importorskip("torch")
+    import numpy as np
+
+    from scripts import experiment_board_architectures as phase2
+
+    class TinyBoard(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.heads = torch.nn.Conv2d(1, 2, 1)
+
+        def forward(self, inputs):
+            return self.heads(inputs).split(1, dim=1)
+
+    sample = np.ones((1, 1, 1), dtype=np.float32)
+    score = {
+        "occupancy_loss": 0.125, "colour_loss": None,
+        "exact_boards": 2, "full_boards": 3,
+        "false_empty": 1, "false_occupied": 2, "uncertain": 3,
+        "colour_correct_full_coverage": 0, "colour_eligible": 0,
+    }
+    monkeypatch.setattr(phase2, "build_model", lambda design: TinyBoard())
+    monkeypatch.setattr(phase2, "prepare_board_input", lambda image, *, size: image)
+    monkeypatch.setattr(phase2, "board_targets", lambda capture: (sample, sample, sample))
+    monkeypatch.setattr(phase2, "_validate", lambda *args: {"overall": score})
+    phase2._train(
+        SimpleNamespace(image=lambda capture: sample), [None], [None],
+        torch.device("cpu"), "residual", "none", 17, 1, 21, 2, tmp_path,
+    )
+
+    output = capsys.readouterr().out
+    assert "epoch 1/21" in output and "Mean training loss:" in output and "new best" in output
+    assert "Validation loss: occupancy 0.12500, colour n/a" in output
+    assert "Exact boards: 2/3" in output
+    assert "1 missed, 2 false occupied, 3 uncertain" in output
+    assert "best epoch 1" in output
+    assert "training stopped (no validation improvement for 2 epochs); selected epoch 1." in output
+
+
+def test_board_evaluation_offers_extended_training_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+
+    from src.chess_camera import whole_board_tools
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    settings = QSettings(str(tmp_path / "test.ini"), QSettings.Format.IniFormat)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "phase2-manifest.json").write_text("{}", encoding="utf-8")
+    settings.setValue(whole_board_tools._BOARD_EVALUATION_WORKSPACE_SETTING, str(workspace))
+    parent._settings = settings
+    dialog = whole_board_tools._BoardEvaluationDialog(SimpleNamespace(window=parent))
+    clicked = []
+    monkeypatch.setattr(dialog, "_evaluate", clicked.append)
+    try:
+        table = dialog._table
+        rows = [row for row in range(1, table.rowCount()) if "up to 60 epochs" in table.item(row, 0).text()]
+        assert len(rows) == 10
+        for row in rows:
+            assert table.item(row, 2).text() == "Ready to train"
+            button = table.cellWidget(row, table.columnCount() - 1)
+            assert isinstance(button, QPushButton) and button.isEnabled()
+            button.click()
+        assert clicked == [
+            "current-512-60e-none", "current-512-60e-mild", "multiscale-60e-none", "multiscale-60e-mild",
+            "residual-60e-none", "residual-60e-mild",
+            "mobilenet-v3-small-60e-none", "mobilenet-v3-small-60e-mild",
+            "current-384-60e-none", "current-384-60e-mild",
+        ]
+        (workspace / "phase2-training-report.json").write_text(json.dumps({
+            "config": {"seed": 17},
+            "arms": {"current-384-60e-mild": {"learning_curve": [{}] * 26}},
+        }), encoding="utf-8")
+        dialog._refresh()
+        assert "Epochs completed: 26" in table.item(rows[-1], 0).text()
+        assert "Epochs completed" not in table.item(rows[-2], 0).text()
+    finally:
+        dialog.close()
+        parent.close()
+        app.processEvents()
+
+
 @pytest.mark.parametrize("design", ("current-512", "residual", "multiscale", "mobilenet-v3-small", "current-384"))
 def test_synthetic_onnx_export_loads_and_forwards_in_opencv(design: str, tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
@@ -143,7 +241,11 @@ def test_initial_reuses_pilot_pair_and_repeat_uses_same_artifact_names(
 
     trained = []
 
-    def fake_train(dataset, training, validation, device, design, arm, seed, batch_size, max_epochs, patience, directory):
+    def fake_train(
+        dataset, training, validation, device, design, arm, seed, batch_size,
+        max_epochs, patience, directory, *, extended=False,
+    ):
+        assert extended == (max_epochs == 60)
         trained.append((design, arm, seed, batch_size, max_epochs, patience))
         return torch.nn.Linear(1, 1), {
             "initialization_sha256": design, "stop_reason": "max_epochs",
@@ -151,7 +253,7 @@ def test_initial_reuses_pilot_pair_and_repeat_uses_same_artifact_names(
         }
 
     def fake_export(model, design, path, **metadata):
-        if design == "current-512" and metadata["seed"] == 17:
+        if design == "current-512" and metadata["seed"] == 17 and "-60e-" not in path.stem:
             assert model.weight.item() == (1 if path.stem.endswith("-none") else 2)
             assert metadata["epoch"] == 20
         path.write_bytes(b"stub ONNX")
@@ -207,6 +309,21 @@ def test_initial_reuses_pilot_pair_and_repeat_uses_same_artifact_names(
     assert arms["current-512-none"]["training_revision"] == "pilot revision"
     assert arms["current-512-none"]["preparation_revision"] == "original revision"
 
+    extended_designs = ("current-512", "multiscale", "residual", "mobilenet-v3-small", "current-384")
+    extended_names = [f"{design}-60e-{arm}" for design in extended_designs for arm in ("none", "mild")]
+    for name in extended_names:
+        evaluate_board_candidate.run(initial, name)
+    evaluate_board_candidate.run(initial, extended_names[0])
+    extended_report_bytes = path.read_bytes()
+    extended_report = json.loads(extended_report_bytes)
+    assert extended_report["status"] == "complete"
+    assert all(extended_report["arms"][name] == result for name, result in arms.items())
+    assert list(extended_report["arms"])[len(arms):] == extended_names
+    assert evaluated[-(len(extended_names) + 1):] == [*extended_names, extended_names[0]]
+    assert trained[-len(extended_names):] == [
+        (design, arm, 17, 4, 60, 6) for design in extended_designs for arm in ("none", "mild")
+    ]
+
     repeat_report = phase2.run(repeat, initial_workspace=initial, seed=23, designs=("residual",))
     repeated = json.loads(repeat_report.read_bytes())["arms"]
     assert set(repeated) == {"current-512-none", "current-512-mild", "residual-none", "residual-mild"}
@@ -220,9 +337,10 @@ def test_initial_reuses_pilot_pair_and_repeat_uses_same_artifact_names(
         (pilot / "dataset", initial / "dataset", True),
         (initial / "dataset", repeat / "dataset", False),
     ]
-    assert path.read_bytes() == initial_report
+    assert path.read_bytes() == extended_report_bytes
+    before_rerun = len(trained)
     rerun = phase2.run(repeat, initial_workspace=initial, seed=23, designs=("residual",))
-    assert rerun == repeat_report and len(trained) == 12
+    assert rerun == repeat_report and len(trained) == before_rerun
 
     rows[0].image_sha256 = "changed"
     with pytest.raises(ValueError, match="frozen split and training settings"):

@@ -14,7 +14,8 @@ from PySide6.QtGui import (
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QSizePolicy, QStyle, QWidget
 
-from .chess_position import PieceCode, Position, piece_asset_filename
+from .chess_position import PieceCode, Position, Square, piece_asset_filename
+from .occupancy import ObservedPieceColour
 
 LICHESS_LIGHT = QColor("#f0d9b5")
 LICHESS_DARK = QColor("#b58863")
@@ -75,6 +76,7 @@ class ChessboardWidget(QWidget):
             tuple[int, int]
         ] = frozenset()
         self._occupied_squares: frozenset[tuple[int, int]] = frozenset()
+        self._observed_colours: dict[Square, ObservedPieceColour] = {}
         self._occupancy_only = False
         self._pieces: Position = {}
         self._piece_renderers: dict[PieceCode, QSvgRenderer] = {}
@@ -260,6 +262,8 @@ class ChessboardWidget(QWidget):
     def set_occupied_squares(
         self,
         squares: Collection[tuple[int, int]],
+        *,
+        observed_colours: Mapping[Square, ObservedPieceColour] | None = None,
     ) -> None:
         occupied = frozenset(squares)
         for row, column in occupied:
@@ -267,9 +271,15 @@ class ChessboardWidget(QWidget):
                 raise ValueError(
                     "Occupied squares must be inside the 8x8 board."
                 )
-        if occupied == self._occupied_squares:
+        if observed_colours is None and occupied == self._occupied_squares:
+            return
+        colours = {} if observed_colours is None else dict(observed_colours)
+        if not colours.keys() <= occupied:
+            raise ValueError("Observed colours must be on occupied squares.")
+        if occupied == self._occupied_squares and colours == self._observed_colours:
             return
         self._occupied_squares = occupied
+        self._observed_colours = colours
         self.update()
 
     @property
@@ -395,8 +405,15 @@ class ChessboardWidget(QWidget):
                 ):
                     diameter = square_size * 0.44
                     center = rectangle.center()
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor("#111111"))
+                    if self._occupancy_only:
+                        observed = self._observed_colours.get((row, column))
+                        fill = {"white": "#ffffff", "black": "#000000"}.get(observed or "", "#808080")
+                        outline = "#202020" if observed != "black" else "#e0e0e0"
+                        painter.setPen(QPen(QColor(outline), max(1.0, square_size * 0.035)))
+                        painter.setBrush(QColor(fill))
+                    else:
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(QColor("#111111"))
                     painter.drawEllipse(
                         QRectF(
                             center.x() - diameter / 2,

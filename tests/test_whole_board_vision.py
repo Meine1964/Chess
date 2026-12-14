@@ -31,7 +31,6 @@ from src.chess_camera.board_recognition import (
 from src.chess_camera import camera_app
 from src.chess_camera.chessboard_widget import LICHESS_DARK, LICHESS_LIGHT, rotate_square
 from src.chess_camera.legal_game import LegalGame
-from src.chess_camera.model_installation import activate_gameplay_model, gameplay_model_path
 from src.chess_camera.obstruction_ai import (
     ObstructionAiModel,
     prepare_obstruction_input,
@@ -221,7 +220,6 @@ def test_experiment_launcher_requires_idle_board_setup(tmp_path, monkeypatch) ->
     window._pending_promotion_selection = None
     tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
     tools.window = window
-    tools._training_dialog = None
     notice = MagicMock()
     monkeypatch.setattr(whole_board_tools.QMessageBox, "information", notice)
     choose_folder = MagicMock(return_value=str(tmp_path))
@@ -273,7 +271,6 @@ def test_board_evaluation_automatically_leaves_play_but_respects_busy_guard(monk
     window._activate_board_setup_mode = lambda: setattr(window, "_game_mode", "diagnostic")
     tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
     tools.window = window
-    tools._training_dialog = None
     notice = MagicMock()
     monkeypatch.setattr(whole_board_tools.QMessageBox, "information", notice)
 
@@ -342,107 +339,6 @@ def test_experiment_progress_reports_completion_or_cancels_child(
     app.processEvents()
 
 
-@pytest.mark.parametrize("task", ["occupation", "obstruction"])
-def test_training_window_is_nonmodal_and_can_reopen_or_cancel(tmp_path, monkeypatch, task) -> None:
-    app = QApplication.instance() or QApplication([])
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    script = "train_board_recognition" if task == "occupation" else "train_obstruction_detector"
-    (scripts / f"{script}.py").write_text(
-        "import time\ntime.sleep(30)\n", encoding="utf-8",
-    )
-    models = tmp_path / "models"
-    monkeypatch.setattr(whole_board_tools, "_PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(whole_board_tools, "_TEST_MODELS", models)
-    monkeypatch.setattr(whole_board_tools, "_OBSTRUCTION_TEST_MODELS", models)
-    parent = QWidget()
-    parent.show()
-    tools = WholeBoardVisionTools.__new__(WholeBoardVisionTools)
-    tools.window = parent
-    tools.board_dataset = SimpleNamespace(root=tmp_path)
-    tools.obstruction_dataset = SimpleNamespace(root=tmp_path)
-    tools._training_dialog = None
-    tools._diagnostic_dialog = None
-    start = tools.train_occupation if task == "occupation" else tools.train_obstruction
-    other = tools.train_obstruction if task == "occupation" else tools.train_occupation
-    start()
-    dialog = tools._training_dialog
-    assert dialog is not None
-    try:
-        assert dialog._process.waitForStarted(5000)
-        assert not dialog.isModal()
-        assert app.activeModalWidget() is None
-        pid = dialog._process.processId()
-        dialog.close()
-        assert not dialog.isVisible()
-        assert dialog._process.state() == QProcess.ProcessState.Running
-        other()
-        assert tools._training_dialog is dialog
-        assert dialog.isVisible()
-        assert dialog._process.processId() == pid
-
-        dialog._button.click()
-        if dialog._process.state() != QProcess.ProcessState.NotRunning:
-            assert dialog._process.waitForFinished(5000)
-        assert "Training cancelled" in dialog._status.text()
-        assert not list(models.iterdir())
-        dialog._button.click()
-        assert tools._training_dialog is None
-    finally:
-        tools.close()
-        parent.close()
-
-
-def test_occupation_candidate_is_published_only_after_inference(tmp_path, monkeypatch) -> None:
-    staging = tmp_path / ".training"
-    staging.mkdir()
-    (staging / "board-recognition.onnx").write_bytes(b"candidate")
-    (staging / "board-recognition.json").write_text("{}", encoding="utf-8")
-    previous = tmp_path / "1"
-    previous.mkdir()
-    (previous / "board-recognition.onnx").write_bytes(b"prior model")
-    new = tmp_path / "2"
-    model = MagicMock()
-    factory = MagicMock(return_value=model)
-    monkeypatch.setattr(whole_board_tools, "BoardRecognitionModel", factory)
-    model.predict.side_effect = ValueError("invalid graph")
-    with pytest.raises(ValueError, match="invalid graph"):
-        whole_board_tools._publish_occupation_candidate(staging, new)
-    assert not new.exists()
-
-    model.predict.side_effect = None
-    grid = np.zeros((8, 8), np.float32)
-    model.predict.return_value = BoardProbabilities(grid, grid)
-    whole_board_tools._publish_occupation_candidate(staging, new)
-    factory.assert_called_with(staging / "board-recognition.onnx")
-    assert not staging.exists()
-    assert (new / "board-recognition.onnx").read_bytes() == b"candidate"
-    assert (new / "board-recognition.json").is_file()
-    assert (previous / "board-recognition.onnx").read_bytes() == b"prior model"
-
-
-def test_obstruction_candidate_is_published_only_after_inference(tmp_path, monkeypatch) -> None:
-    staging = tmp_path / ".training"
-    staging.mkdir()
-    candidate = staging / "obstruction-detection.onnx"
-    candidate.write_bytes(b"candidate")
-    destination = tmp_path / "published"
-    model = MagicMock()
-    factory = MagicMock(return_value=model)
-    monkeypatch.setattr(whole_board_tools, "ObstructionAiModel", factory)
-    model.predict.side_effect = ValueError("invalid graph")
-    with pytest.raises(ValueError, match="invalid graph"):
-        whole_board_tools._publish_obstruction_candidate(staging, destination)
-    assert not destination.exists()
-
-    model.predict.side_effect = None
-    model.predict.return_value = 0.75
-    whole_board_tools._publish_obstruction_candidate(staging, destination)
-    factory.assert_called_with(candidate)
-    model.classify.assert_called_once_with(0.75)
-    assert (destination / candidate.name).read_bytes() == b"candidate"
-
-
 def test_obstruction_training_keeps_frozen_sessions_out_of_training(tmp_path) -> None:
     dataset = WholeBoardDataset.create(tmp_path)
     dataset.register_board(1)
@@ -475,45 +371,6 @@ def test_obstruction_training_keeps_frozen_sessions_out_of_training(tmp_path) ->
     assert not {added_same_session, test_capture, added_same_test_session} & {
         capture.capture_id for capture in training + validation
     }
-
-
-@pytest.mark.parametrize("task, stem", [
-    ("occupation", "board-recognition"), ("obstruction", "obstruction-detection"),
-])
-def test_training_only_activates_passing_published_model(tmp_path, monkeypatch, task, stem) -> None:
-    app = QApplication.instance() or QApplication([])
-    root = tmp_path / f"{stem}-test"
-    monkeypatch.setattr(whole_board_tools, "_TEST_MODELS", root)
-    monkeypatch.setattr(whole_board_tools, "_OBSTRUCTION_TEST_MODELS", root)
-    default = tmp_path / f"{stem}.onnx"
-    assert gameplay_model_path(default) == default
-    parent = QWidget()
-    model = MagicMock()
-    grid = np.zeros((8, 8), np.float32)
-    model.predict.return_value = BoardProbabilities(grid, grid)
-    monkeypatch.setattr(whole_board_tools, "BoardRecognitionModel", lambda _path: model)
-    monkeypatch.setattr(whole_board_tools, "ObstructionAiModel", lambda _path: model)
-    original = default
-    for passed in (False, True, False):
-        dialog = whole_board_tools._VisionTraining(parent, tmp_path, task)
-        staging = root / next(path.name for path in root.glob(".training-*"))
-        candidate = staging / default.name
-        candidate.write_bytes(b"onnx")
-        candidate.with_suffix(".json").write_text("{}", encoding="utf-8")
-        candidate.with_suffix(".evaluation.json").write_text(
-            json.dumps({"passed": passed, "message": "Holdout result."}), encoding="utf-8",
-        )
-        dialog._process_finished(0, QProcess.ExitStatus.NormalExit)
-        published = whole_board_tools._latest_candidate(root, "training") / default.name
-        assert published.is_file()
-        if passed:
-            original = published
-            assert "Restart" in dialog._status.text()
-        else:
-            assert "Gameplay model unchanged" in dialog._status.text()
-        assert gameplay_model_path(default) == original
-    parent.close()
-    app.processEvents()
 
 
 def test_holdout_reserves_only_independent_sessions_and_scores_false_clears(tmp_path) -> None:
@@ -726,7 +583,7 @@ def test_offline_motion_gates_short_reach_independently_of_capture(
     load_model = MagicMock(return_value=model)
     if not candidate_available:
         load_model.side_effect = ValueError("No test candidate.")
-    monkeypatch.setattr(whole_board_tools, "_load_obstruction_test_model", load_model)
+    monkeypatch.setattr(whole_board_tools, "_load_obstruction_review_model", load_model)
 
     def observe(frame):
         return gate.observe(frame, grid, collect_images=collect_images)
@@ -755,12 +612,12 @@ def test_offline_motion_gates_short_reach_independently_of_capture(
     dataset.register_board(1)
     dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
     advisory_error = whole_board_tools._save_reach_frames(
-        dataset, samples, grid, 0, "offline-game", 1, 1, 20,
+        dataset, samples, grid, 0, "offline-game", 1, 1, 20, tmp_path / "library",
     )
     assert advisory_error == (
         None if candidate_available else "Gameplay obstruction advisory unavailable: No test candidate."
     )
-    load_model.assert_called_once_with()
+    load_model.assert_called_once_with(tmp_path / "library")
     captures = dataset.captures("obstruction")
     assert {capture.metadata["reach_phase"] for capture in captures} == {"entry", "handling", "quiet"}
     assert len({capture.metadata["reach_id"] for capture in captures}) == 1
@@ -1401,7 +1258,7 @@ def test_explorer_filters_disagreements_and_remembers_confirmed_labels(
     white = np.zeros_like(occupancy)
     model = MagicMock(occupancy_threshold=0.5)
     model.predict.return_value = BoardProbabilities(occupancy, white)
-    monkeypatch.setattr(whole_board_tools, "_load_test_model", lambda: model)
+    monkeypatch.setattr(whole_board_tools, "_load_board_review_model", lambda settings: model)
 
     explorer = ImageExplorer(dataset, parent, capture_id=capture_id)
     explorer._filter.setCurrentIndex(1)
@@ -1853,13 +1710,13 @@ def test_obstruction_explorer_filters_confident_disagreements(tmp_path, monkeypa
     model.classify.side_effect = lambda probability: whole_board_tools.ObstructionAiModel.classify(
         model, probability,
     )
-    load = MagicMock(side_effect=ValueError("Train obstruction AI first."))
-    monkeypatch.setattr(whole_board_tools, "_load_obstruction_test_model", load)
+    load = MagicMock(side_effect=ValueError("No evaluated Obstruction AI model."))
+    monkeypatch.setattr(whole_board_tools, "_load_obstruction_review_model", load)
 
     explorer = ImageExplorer(dataset, parent, task="obstruction")
     explorer._filter.setCurrentIndex(1)
     assert explorer._filter.currentText() == "All images"
-    assert "Train obstruction AI first." in explorer._scan_status.text()
+    assert "No evaluated Obstruction AI model." in explorer._scan_status.text()
 
     load.side_effect = None
     load.return_value = model
@@ -1988,6 +1845,9 @@ def test_board_model_selection_updates_both_consumers_only_after_load(
     predictor = object()
     load = MagicMock(side_effect=[ValueError("incompatible artifact"), predictor])
     monkeypatch.setattr(camera_app, "load_playable_model", load)
+    window._install_board_recognition_model = (
+        lambda model, path, digest: camera_app.CameraWindow._install_board_recognition_model(window, model, path, digest)
+    )
 
     with pytest.raises(ValueError, match="apply the model selection again"):
         camera_app.CameraWindow._select_board_recognition_model(window, "trial.onnx", "digest")
@@ -2030,9 +1890,6 @@ def test_obstruction_evaluation_loads_batch_report_and_runs_only_selected_arm(tm
     }), encoding="utf-8")
     (tmp_path / "current-none.onnx").touch()
     (tmp_path / "current-none.json").touch()
-    assert whole_board_tools.evaluated_obstruction_model_options(parent._settings) == {
-        str((tmp_path / "current-none.onnx").resolve()): ("Current CNN - none jitter", "a" * 64),
-    }
     tools = SimpleNamespace(
         window=parent, board_experiment_ready=MagicMock(return_value=True), _run_board_experiment=MagicMock(),
         test_obstruction=MagicMock(),
@@ -2072,7 +1929,7 @@ def test_obstruction_live_test_refuses_artifact_that_does_not_match_result(tmp_p
     loader = MagicMock(return_value=model)
     warning = MagicMock()
     monkeypatch.setattr(tools, "_run_live_test", live_test)
-    monkeypatch.setattr(whole_board_tools, "ObstructionAiModel", loader)
+    monkeypatch.setattr("src.chess_camera.obstruction_ai.ObstructionAiModel", loader)
     monkeypatch.setattr(QMessageBox, "warning", warning)
     artifact = tmp_path / "variant.onnx"
 
@@ -2146,7 +2003,7 @@ def test_board_evaluation_retains_pilot_results_without_installing_models(tmp_pa
         assert dialog.isMaximized()
         assert dialog.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint
         table = dialog._table
-        assert table.rowCount() == 11
+        assert table.rowCount() == 1 + len(whole_board_tools.CANDIDATES)
         assert table.item(1, 3).text() == "1.2 (3/256)"
         assert table.item(1, 4).text() == "--"
         assert table.item(1, 5).text() == "--"
@@ -2167,7 +2024,6 @@ def test_board_evaluation_retains_pilot_results_without_installing_models(tmp_pa
             assert table.horizontalHeader().length() == table.viewport().width()
         assert table.rowHeight(1) >= 4 * table.fontMetrics().height()
         assert not dialog._evaluate_all.isEnabled()
-        assert not whole_board_tools.evaluated_board_model_options(parent._settings)
 
         (tmp_path / "dataset").mkdir()
         (tmp_path / "pilot-report.json").rename(tmp_path / "report.json")
@@ -2228,6 +2084,28 @@ def test_board_evaluation_shows_shared_timing_scope_once(tmp_path, second_scope)
         dialog.close()
         parent.close()
         app.processEvents()
+
+
+def test_stable_occupancy_labels_only_confident_current_piece_colours() -> None:
+    frame, grid = camera_frame_and_grid()
+    model = MagicMock(occupancy_threshold=0.5, occupancy_uncertainty=0.1, colour_confidence_threshold=0.8)
+    occupancy = np.zeros((8, 8), dtype=np.float32)
+    occupancy[0, :4] = 0.95
+    latest = occupancy.copy()
+    latest[0, 3] = 0.5
+    white = np.full((8, 8), 0.95, dtype=np.float32)
+    white[0, 1:3] = (0.05, 0.5)
+    model.predict.side_effect = [
+        BoardProbabilities(occupancy, white), BoardProbabilities(occupancy, white),
+        BoardProbabilities(latest, white),
+    ]
+    detector = BoardRecognitionDetector(model=model)
+    detector.observe(frame, grid)
+    detector.observe(frame, grid)
+    result = detector.observe(frame, grid).result
+    assert result is not None
+    assert result.occupied_squares == frozenset((0, col) for col in range(4))
+    assert result.piece_colours == {(0, 0): "white", (0, 1): "black"}
 
 
 @pytest.mark.parametrize("colour_threshold", [0.49, 0.5, 0.8])
@@ -2301,7 +2179,7 @@ def test_board_model_returns_spatial_heads_and_detector_stabilizes(
     published.parent.mkdir(parents=True)
     model_path.rename(published)
     model_path.with_suffix(".json").rename(published.with_suffix(".json"))
-    activate_gameplay_model(published)
+    model_path.with_suffix(".active").write_text(f"{published.parent.name}\n", encoding="ascii")
     monkeypatch.setattr("src.chess_camera.board_recognition.DEFAULT_MODEL_PATH", model_path)
     colours = ReferenceMoveTracker().classify_piece_colors(frame, grid, 0, {(0, 0)})
     assert colours[(0, 0)].label == "white"

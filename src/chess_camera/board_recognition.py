@@ -18,7 +18,7 @@ from numpy.typing import NDArray
 from .board_detector import FloatArray, ImageArray
 from .model_installation import gameplay_model_path
 from .chess_position import Square
-from .occupancy import OccupancyResult, OccupancyUpdate
+from .occupancy import ObservedPieceColour, OccupancyResult, OccupancyUpdate
 from .whole_board_data import CANONICAL_IMAGE_SIZE, board_region, canonical_board_image
 
 MODEL_SCHEMA_VERSION = 1
@@ -30,6 +30,14 @@ DEFAULT_MODEL_PATH = (
 )
 
 PieceColorLabel = Literal["empty", "white", "black", "uncertain"]
+
+
+def _confident_colour(probability: float, threshold: float) -> ObservedPieceColour | None:
+    if probability >= threshold:
+        return "white"
+    if probability <= 1.0 - threshold:
+        return "black"
+    return None
 
 
 @dataclass(frozen=True)
@@ -224,11 +232,18 @@ class BoardRecognitionDetector:
         labels = np.full((8, 8), "unknown", dtype="<U8")
         labels[occupied_count >= self._required_agreement] = "occupied"
         labels[empty_count >= self._required_agreement] = "empty"
+        colours: dict[Square, ObservedPieceColour] = {}
+        threshold = self.model.colour_confidence_threshold
+        for row, column in np.argwhere((labels == "occupied") & (classes == 1)):
+            square = int(row), int(column)
+            colour = _confident_colour(float(prediction.white[square]), threshold)
+            if colour is not None:
+                colours[square] = colour
         return OccupancyUpdate(
             "stable",
             count,
             self._required_observations,
-            OccupancyResult(labels, prediction.occupancy),
+            OccupancyResult(labels, prediction.occupancy, colours),
         )
 
 
@@ -275,11 +290,12 @@ def classify_piece_colours(
                 result[square] = PieceColorClassification("empty", 0.0, 1.0)
                 continue
             probability = float(probabilities[row, column])
-            if probability >= threshold:
+            colour = _confident_colour(probability, threshold)
+            if colour == "white":
                 label: PieceColorLabel = "white"
                 distance = 1.0 - probability
                 margin = probability - threshold
-            elif probability <= 1.0 - threshold:
+            elif colour == "black":
                 label = "black"
                 distance = probability
                 margin = 1.0 - threshold - probability

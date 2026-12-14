@@ -34,11 +34,19 @@ The Physical position board shows the latest accepted piece identities. When
 **Diagnostics > Show physical occupancy only** is enabled, it temporarily:
 
 - hides retained piece identities and move/reconciliation markings;
-- draws a large black centre dot on every currently occupied square;
+- draws a large white or black centre dot for an occupied square with a
+  confident colour prediction, and a grey dot when the colour is uncertain
+  or there is no camera colour observation for the displayed occupancy;
 - leaves unknown squares unmarked;
 - changes rendering only and does not mutate logical or physical state.
 
 Disabling the option immediately restores the normal piece-aware rendering.
+Colours come from the same Board Recognition observation used for stable
+occupancy, using the model's colour confidence threshold. Do not infer them
+from the retained piece map or run an extra inference for the diagnostic.
+An occupancy change without observed colours clears the previous colours.
+Clearing occupancy during Board Recognition evaluation setup requires no
+colour observation and must not prevent the evaluation process from opening.
 
 ## 4. Orientation
 

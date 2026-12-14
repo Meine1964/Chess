@@ -71,11 +71,18 @@ from .board_detector import FloatArray, ImageArray
 from .board_recognition import BoardRecognitionModel
 from .whole_board_data import canonical_board_image, parse_fen_piece_placement
 
+EXTENDED_MAX_EPOCHS = 60
+EXTENDED_DESIGNS = ("current-512", "multiscale", "residual", "mobilenet-v3-small", "current-384")
+EXTENDED_CANDIDATES = tuple(
+    f"{design}-60e-{arm}"
+    for design in EXTENDED_DESIGNS
+    for arm in ("none", "mild")
+)
 CANDIDATES = tuple(
     f"{design}-{arm}"
     for design in ("current-512", "residual", "multiscale", "mobilenet-v3-small", "current-384")
     for arm in ("none", "mild")
-)
+) + EXTENDED_CANDIDATES
 CONTROL = CANDIDATES[0]
 SCHEMA_VERSION = 1
 WARMUP = 20

@@ -131,6 +131,8 @@ from .board_recognition import (
     PieceColorLabel,
     load_playable_model,
 )
+from .board_model_library import BoardRun, FAMILIES, ROOT_SETTING, approval_key, approved_model, library_root, run_approval
+from . import obstruction_model_library as obstruction_library
 from .offline_clock import OfflineClock, OfflineClockSnapshot
 from .obstruction_ai import (
     OBSTRUCTION_MAX_OBSERVATION_GAP_MS,
@@ -139,10 +141,10 @@ from .obstruction_ai import (
     load_evaluated_obstruction_model,
 )
 from .whole_board_tools import (
+    board_recipe_label,
     close_vision_tools,
-    evaluated_board_model_options,
-    evaluated_obstruction_model_options,
     install_vision_tools,
+    obstruction_recipe_label,
     vision_discontinuity,
     vision_move_accepted,
     vision_move_rejected,
@@ -186,7 +188,9 @@ _SETTINGS_APPLICATION = "ChessboardCamera"
 _CAMERA_SETTING = "camera/device_id"
 _BOARD_MODEL_PATH_SETTING = "vision/active_board_model_path"
 _BOARD_MODEL_DIGEST_SETTING = "vision/active_board_model_digest"
+_BOARD_MODEL_APPROVAL_SETTING = "vision/active_board_model_family"
 _OBSTRUCTION_MODEL_PATH_SETTING = "vision/active_obstruction_model_path"
+_OBSTRUCTION_MODEL_APPROVAL_SETTING = "vision/active_obstruction_model_family"
 _OBSTRUCTION_MODEL_DIGEST_SETTING = "vision/active_obstruction_model_digest"
 _CAMERA_NAME_SETTING = "camera/device_name"
 _PROJECTOR_SETTING = "projector/screen_name"
@@ -309,6 +313,8 @@ class _PendingPromotionSelection:
     last_manipulation_frame: ImageArray | None = None
     blackout_frame: ImageArray | None = None
     blackout_ready: bool = False
+    manual_fen: str | None = None
+    manual_controller: LichessGameController | None = None
 
 
 @dataclass
@@ -1556,15 +1562,20 @@ class CameraWindow(QMainWindow):
         )
         self._board_model_path = str(self._settings.value(_BOARD_MODEL_PATH_SETTING, ""))
         self._board_model_digest = str(self._settings.value(_BOARD_MODEL_DIGEST_SETTING, ""))
+        self._board_model_selection = str(self._settings.value(_BOARD_MODEL_APPROVAL_SETTING, ""))
+        self._recognition_model_lichess_game: str | None = None
         selected_board_model: BoardRecognitionModel | None = None
-        if self._board_model_path:
+        if self._board_model_path or self._board_model_selection:
             try:
+                if self._board_model_selection:
+                    approval = approved_model(self._board_library_root(), self._board_model_selection)
+                    self._board_model_path, self._board_model_digest = str(approval.artifact), approval.digest
                 if not self._board_model_digest:
                     raise ValueError("The saved Board Recognition model has no artifact digest.")
                 selected_board_model = load_playable_model(
                     Path(self._board_model_path), self._board_model_digest
                 )
-            except ValueError as error:
+            except (OSError, ValueError) as error:
                 QTimer.singleShot(
                     0, lambda message=str(error): _show_message(
                         self, "Board Recognition model",
@@ -1574,15 +1585,26 @@ class CameraWindow(QMainWindow):
                 self._board_model_path = self._board_model_digest = ""
         self._occupancy_detector = BoardRecognitionDetector(model=selected_board_model)
         self._obstruction_model_path = str(self._settings.value(_OBSTRUCTION_MODEL_PATH_SETTING, ""))
+        self._obstruction_model_digest = str(self._settings.value(_OBSTRUCTION_MODEL_DIGEST_SETTING, ""))
+        self._obstruction_model_selection = str(self._settings.value(_OBSTRUCTION_MODEL_APPROVAL_SETTING, ""))
         self._obstruction_ai: ObstructionDetector | None = None
         self._obstruction_ai_gate = ObstructionClearGate()
         self._obstruction_ai_observed_at: float | None = None
-        if self._obstruction_model_path:
+        if self._obstruction_model_path or self._obstruction_model_selection:
             try:
-                digest = str(self._settings.value(_OBSTRUCTION_MODEL_DIGEST_SETTING, ""))
-                model = load_evaluated_obstruction_model(Path(self._obstruction_model_path), digest)
+                if self._obstruction_model_selection:
+                    approval = obstruction_library.approved_model(
+                        self._obstruction_library_root(), self._obstruction_model_selection,
+                    )
+                    self._obstruction_model_path = str(approval.artifact)
+                    self._obstruction_model_digest = approval.digest
+                model = load_evaluated_obstruction_model(
+                    Path(self._obstruction_model_path), self._obstruction_model_digest,
+                )
                 self._obstruction_ai = ObstructionDetector(model)
-            except ValueError as error:
+            except (OSError, ValueError) as error:
+                if self._obstruction_model_selection:
+                    self._obstruction_model_path = self._obstruction_model_digest = ""
                 QTimer.singleShot(0, lambda message=str(error): _show_message(
                     self, "Obstruction recognition model",
                     f"{message}\n\nPhysical recognition is paused. Select a valid model or Board-edge motion in Settings.",
@@ -2836,39 +2858,62 @@ class CameraWindow(QMainWindow):
 
         chess_tab = QWidget()
         chess_layout = QFormLayout()
+
+        def add_approved_models(
+            selector: QComboBox, families: dict[str, str], root: Path,
+            open_run: Callable[[Path], BoardRun | obstruction_library.ObstructionRun],
+            recipe_label: Callable[[str], str], active_choice: str, active_path: str,
+        ) -> str:
+            unavailable = []
+            selected = active_choice
+            directories = (
+                path.parent for family in families for path in (root / family).glob("*/run.json")
+            )
+            for directory in sorted(directories, key=lambda path: path.name, reverse=True):
+                try:
+                    run = open_run(directory)
+                    approval = run_approval(directory, run.artifact)
+                except (OSError, ValueError) as error:
+                    unavailable.append(f"{directory.name}: {error}")
+                    continue
+                if approval is None:
+                    continue
+                key = approval_key(directory)
+                selector.addItem(f"{recipe_label(run.candidate)} ({directory.name})", key)
+                if active_choice == directory.parent.name and active_path == str(approval.artifact):
+                    selected = key
+            if unavailable:
+                selector.setToolTip("\n".join(unavailable))
+            selector.setPlaceholderText("Current selection is not available as an approved option")
+            selector.setCurrentIndex(selector.findData(selected))
+            return selected
+
         model_selector = QComboBox()
         model_selector.setObjectName("boardRecognitionModel")
         model_selector.addItem("Existing default", "")
         active_model_path = getattr(self, "_board_model_path", "")
-        try:
-            model_options = evaluated_board_model_options(self._settings)
-        except (OSError, ValueError) as error:
-            model_options = {}
-            model_selector.setToolTip(f"Could not read evaluated models: {error}")
-            chess_layout.addRow(QLabel(f"Could not read evaluated models: {error}"))
-        for path, (label, _) in model_options.items():
-            model_selector.addItem(label, path)
-        if active_model_path and model_selector.findData(active_model_path) < 0:
-            model_selector.addItem(f"Current model ({Path(active_model_path).stem})", active_model_path)
-        model_selector.setCurrentIndex(model_selector.findData(active_model_path))
+        active_board_selection = getattr(self, "_board_model_selection", "")
+        initial_board_choice = add_approved_models(
+            model_selector, FAMILIES, self._board_library_root(), BoardRun.open, board_recipe_label,
+            active_board_selection or active_model_path, active_model_path,
+        )
         chess_layout.addRow("Board Recognition model:", model_selector)
+        if active_board_selection:
+            chess_layout.addRow("Loaded run:", QLabel(Path(active_model_path).parent.parent.name if active_model_path else "Default"))
         obstruction_selector = QComboBox()
         obstruction_selector.setObjectName("obstructionRecognitionModel")
         obstruction_selector.addItem("Board-edge motion (legacy)", "")
         active_obstruction_path = getattr(self, "_obstruction_model_path", "")
-        try:
-            obstruction_options = evaluated_obstruction_model_options(self._settings)
-        except (OSError, ValueError) as error:
-            obstruction_options = {}
-            chess_layout.addRow(QLabel(f"Could not read evaluated obstruction models: {error}"))
-        if not obstruction_options:
-            obstruction_selector.setToolTip("Choose a completed workspace in Tools > Obstruction AI evaluation.")
-        for path, (label, _) in obstruction_options.items():
-            obstruction_selector.addItem(label, path)
-        if active_obstruction_path and obstruction_selector.findData(active_obstruction_path) < 0:
-            obstruction_selector.addItem(f"Saved model ({Path(active_obstruction_path).stem})", active_obstruction_path)
-        obstruction_selector.setCurrentIndex(obstruction_selector.findData(active_obstruction_path))
+        active_obstruction_selection = getattr(self, "_obstruction_model_selection", "")
+        initial_obstruction_choice = add_approved_models(
+            obstruction_selector, obstruction_library.FAMILIES, self._obstruction_library_root(),
+            obstruction_library.ObstructionRun.open, obstruction_recipe_label,
+            active_obstruction_selection or active_obstruction_path, active_obstruction_path,
+        )
         chess_layout.addRow("Obstruction recognition model:", obstruction_selector)
+        if active_obstruction_selection:
+            loaded = Path(active_obstruction_path).parent.parent.name if active_obstruction_path else "Unavailable"
+            chess_layout.addRow("Loaded obstruction run:", QLabel(loaded))
         promotion_mode = QComboBox()
         promotion_mode.addItem("Auto-queen", "auto-queen")
         promotion_mode.addItem(
@@ -3010,19 +3055,37 @@ class CameraWindow(QMainWindow):
         )
 
         def apply_values() -> bool:
-            model_path = model_selector.currentData()
-            if model_path != getattr(self, "_board_model_path", ""):
-                digest = model_options[model_path][1] if model_path else ""
+            model_choice = model_selector.currentData()
+            current_selection = getattr(self, "_board_model_selection", "")
+            current_choice = (
+                initial_board_choice if current_selection and current_selection == active_board_selection
+                else current_selection or getattr(self, "_board_model_path", "")
+            )
+            if model_choice is not None and model_choice != current_choice:
                 try:
-                    self._select_board_recognition_model(model_path, digest)
+                    if model_choice:
+                        approval = approved_model(self._board_library_root(), model_choice)
+                        self._select_board_recognition_model(str(approval.artifact), approval.digest, selection=model_choice)
+                    else:
+                        self._select_board_recognition_model("", "")
                 except (OSError, ValueError) as error:
                     _show_message(self, "Board Recognition model", str(error))
                     return False
-            obstruction_path = obstruction_selector.currentData()
-            if obstruction_path != getattr(self, "_obstruction_model_path", ""):
-                digest = obstruction_options[obstruction_path][1] if obstruction_path else ""
+            selected_obstruction = obstruction_selector.currentData()
+            current_selection = getattr(self, "_obstruction_model_selection", "")
+            current_obstruction = (
+                initial_obstruction_choice if current_selection and current_selection == active_obstruction_selection
+                else current_selection or getattr(self, "_obstruction_model_path", "")
+            )
+            if selected_obstruction is not None and selected_obstruction != current_obstruction:
                 try:
-                    self._select_obstruction_model(obstruction_path, digest)
+                    if selected_obstruction:
+                        approval = obstruction_library.approved_model(self._obstruction_library_root(), selected_obstruction)
+                        self._select_obstruction_model(
+                            str(approval.artifact), approval.digest, selection=selected_obstruction,
+                        )
+                    else:
+                        self._select_obstruction_model("", "")
                 except (OSError, ValueError) as error:
                     _show_message(self, "Obstruction recognition model", str(error))
                     return False
@@ -3183,7 +3246,10 @@ class CameraWindow(QMainWindow):
         self._settings.setValue(_BOARD_ILLUMINATION_SETTING, percent)
         self._settings.sync()
 
-    def _select_board_recognition_model(self, path: str, digest: str) -> None:
+    def _board_library_root(self) -> Path:
+        return library_root(str(self._settings.value(ROOT_SETTING, "")))
+
+    def _select_board_recognition_model(self, path: str, digest: str, *, selection: str = "") -> None:
         if (
             self._vision_tools.board_operation_in_progress()
             or self._pending_lichess_local_move is not None
@@ -3197,13 +3263,20 @@ class CameraWindow(QMainWindow):
         model = load_playable_model(Path(path) if path else None, digest)
         previous_path = self._settings.value(_BOARD_MODEL_PATH_SETTING, "")
         previous_digest = self._settings.value(_BOARD_MODEL_DIGEST_SETTING, "")
+        previous_selection = self._settings.value(_BOARD_MODEL_APPROVAL_SETTING, "")
         self._settings.setValue(_BOARD_MODEL_PATH_SETTING, path)
         self._settings.setValue(_BOARD_MODEL_DIGEST_SETTING, digest)
+        self._settings.setValue(_BOARD_MODEL_APPROVAL_SETTING, selection)
         self._settings.sync()
         if self._settings.status() != QSettings.Status.NoError:
             self._settings.setValue(_BOARD_MODEL_PATH_SETTING, previous_path)
             self._settings.setValue(_BOARD_MODEL_DIGEST_SETTING, previous_digest)
+            self._settings.setValue(_BOARD_MODEL_APPROVAL_SETTING, previous_selection)
             raise OSError("Could not save the Board Recognition model selection.")
+        self._board_model_selection = selection
+        self._install_board_recognition_model(model, path, digest)
+
+    def _install_board_recognition_model(self, model: BoardRecognitionModel, path: str, digest: str) -> None:
         self._occupancy_detector.set_model(model)
         self._reference_move_tracker.set_board_recognition_model(model)
         self._reference_move_tracker.reset_activity()
@@ -3213,7 +3286,23 @@ class CameraWindow(QMainWindow):
         self._board_model_path = path
         self._board_model_digest = digest
 
-    def _select_obstruction_model(self, path: str, digest: str) -> None:
+    def _refresh_approved_board_model(self) -> None:
+        selection = getattr(self, "_board_model_selection", "")
+        if not selection:
+            return
+        try:
+            approval = approved_model(self._board_library_root(), selection)
+            path = str(approval.artifact)
+            if (path, approval.digest) != (self._board_model_path, self._board_model_digest):
+                model = load_playable_model(approval.artifact, approval.digest)
+                self._install_board_recognition_model(model, path, approval.digest)
+        except (OSError, ValueError) as error:
+            _show_message(self, "Board Recognition model", f"{error}\n\nKeeping the currently loaded model.")
+
+    def _obstruction_library_root(self) -> Path:
+        return obstruction_library.library_root(str(self._settings.value(obstruction_library.ROOT_SETTING, "")))
+
+    def _select_obstruction_model(self, path: str, digest: str, *, selection: str = "") -> None:
         if (
             self._vision_tools.board_operation_in_progress()
             or self._vision_tools.obstruction_comparison_active
@@ -3227,14 +3316,22 @@ class CameraWindow(QMainWindow):
         )
         previous_path = self._settings.value(_OBSTRUCTION_MODEL_PATH_SETTING, "")
         previous_digest = self._settings.value(_OBSTRUCTION_MODEL_DIGEST_SETTING, "")
+        previous_selection = self._settings.value(_OBSTRUCTION_MODEL_APPROVAL_SETTING, "")
         self._settings.setValue(_OBSTRUCTION_MODEL_PATH_SETTING, path)
         self._settings.setValue(_OBSTRUCTION_MODEL_DIGEST_SETTING, digest)
+        self._settings.setValue(_OBSTRUCTION_MODEL_APPROVAL_SETTING, selection)
         self._settings.sync()
         if self._settings.status() != QSettings.Status.NoError:
             self._settings.setValue(_OBSTRUCTION_MODEL_PATH_SETTING, previous_path)
             self._settings.setValue(_OBSTRUCTION_MODEL_DIGEST_SETTING, previous_digest)
+            self._settings.setValue(_OBSTRUCTION_MODEL_APPROVAL_SETTING, previous_selection)
             raise OSError("Could not save the Obstruction recognition model selection.")
+        self._obstruction_model_selection = selection
+        CameraWindow._install_obstruction_model(self, detector, path, digest)
+
+    def _install_obstruction_model(self, detector: ObstructionDetector | None, path: str, digest: str) -> None:
         self._obstruction_model_path = path
+        self._obstruction_model_digest = digest
         self._obstruction_ai = detector
         self._obstruction_ai_gate.reset()
         self._obstruction_ai_observed_at = None
@@ -3251,6 +3348,20 @@ class CameraWindow(QMainWindow):
         self._latest_stable_occupied_ui = None
         self._offline_resync_confirmation = None
         self._update_obstruction_indicator()
+
+    def _refresh_approved_obstruction_model(self) -> None:
+        selection = getattr(self, "_obstruction_model_selection", "")
+        if not selection:
+            return
+        try:
+            approval = obstruction_library.approved_model(self._obstruction_library_root(), selection)
+            path = str(approval.artifact)
+            if (path, approval.digest) != (self._obstruction_model_path, self._obstruction_model_digest):
+                detector = ObstructionDetector(load_evaluated_obstruction_model(approval.artifact, approval.digest))
+                CameraWindow._install_obstruction_model(self, detector, path, approval.digest)
+        except (OSError, ValueError) as error:
+            CameraWindow._install_obstruction_model(self, None, "", "")
+            _show_message(self, "Obstruction recognition model", f"{error}\n\nPhysical recognition is paused.")
 
     def _set_promotion_mode(self, mode: str) -> None:
         if mode not in ("auto-queen", "select-promoted-piece"):
@@ -4284,10 +4395,61 @@ class CameraWindow(QMainWindow):
         message_box.exec()
 
     def _board_square_clicked(self, row: int, column: int) -> None:
+        promotion = getattr(self, "_pending_promotion_selection", None)
+        if promotion is not None:
+            if (row, column) == promotion.move[1] and promotion.piece is not None:
+                CameraWindow._confirm_promotion_on_board(self, promotion)
+            else:
+                self._piece_status.setText(
+                    "Finish the pending promotion first. After selecting a piece, "
+                    "click the promotion destination to confirm it manually."
+                )
+            return
         if self._game_mode == "offline-game" and self._lichess_game_controller is None:
             CameraWindow._select_offline_board_square(self, (row, column))
             return
         self._project_board_square(row, column)
+
+    def _confirm_promotion_on_board(self, selection: _PendingPromotionSelection) -> None:
+        if selection.stage == "manual-blackout":
+            self._piece_status.setText("Waiting for a fresh, clear view to complete the confirmed promotion.")
+            return
+        piece = selection.piece
+        if piece is None:
+            return
+        controller = self._lichess_game_controller
+        fen = self._legal_game.fen if controller is None else controller.server_fen
+        piece_name = {"q": "queen", "r": "rook", "b": "bishop", "n": "knight"}[piece]
+        source, destination = map(square_name, selection.move)
+        answer = QMessageBox.question(
+            self, "Confirm promotion",
+            f"Confirm {source} to {destination}, promoting to {piece_name}?\n\n"
+            f"Verify that {source} and the projected choice squares are empty, "
+            f"and that {destination} holds the piece or a same-colour substitute.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self._pending_promotion_selection is not selection or selection.piece != piece:
+            self._piece_status.setText("The pending promotion changed; no manual move was applied.")
+            return
+        selection.generation += 1
+        generation = selection.generation
+        selection.stage = "manual-blackout"
+        selection.manual_controller = controller
+        selection.manual_fen = fen
+        selection.blackout_frame = self._latest_frame
+        selection.blackout_ready = False
+        self._projector_window.show_black()
+        self._alignment_monitor.set_black()
+        self._piece_status.setText("Waiting for a fresh, clear view to complete the confirmed promotion.")
+
+        def finish() -> None:
+            if self._pending_promotion_selection is selection:
+                self._finish_promotion_blackout(generation)
+
+        QTimer.singleShot(1000, finish)
 
     def _project_board_square(self, row: int, column: int) -> None:
         clicked_square = f"{chr(ord('a') + column)}{8 - row}"
@@ -4878,7 +5040,7 @@ class CameraWindow(QMainWindow):
         )
 
     def _request_obstruction_baseline_reset(self) -> None:
-        if self._obstruction_model_path:
+        if self._obstruction_model_path or getattr(self, "_obstruction_model_selection", ""):
             self._projector_status.setText("The selected Obstruction AI has no baseline to reset.")
             return
         self._obstruction_baseline_settling.reset()
@@ -4894,7 +5056,7 @@ class CameraWindow(QMainWindow):
         frame = self._latest_frame
         calibration = self._calibration_result
         deadline = self._obstruction_baseline_deadline
-        ai_selected = bool(self._obstruction_model_path)
+        ai_selected = bool(self._obstruction_model_path or getattr(self, "_obstruction_model_selection", ""))
         if (
             frame is None
             or calibration is None
@@ -5143,7 +5305,7 @@ class CameraWindow(QMainWindow):
         return telemetry
 
     def _live_gameplay_tracker_update(
-        self, update: ReferenceTrackerUpdate, at: float, *, promotion: bool = False,
+        self, update: ReferenceTrackerUpdate, at: float,
     ) -> LiveGameplayTelemetry | None:
         telemetry = getattr(self, "_live_gameplay_telemetry", None)
         if telemetry is None:
@@ -5153,8 +5315,8 @@ class CameraWindow(QMainWindow):
             return None
         if update.state in (
             "uninitialized", "illegal-removal", "illegal-relocation",
-            "compound-correction-restored",
-        ) or (update.state == "watching" and not promotion):
+            "compound-correction-restored", "watching",
+        ):
             telemetry.discard()
             return None
         telemetry = CameraWindow._live_gameplay_frame(self, at)
@@ -5361,7 +5523,7 @@ class CameraWindow(QMainWindow):
             if update.state == "stable" and not CameraWindow._apply_offline_board_confirmation(self):
                 CameraWindow._verify_offline_camera_resync(self, update)
             return
-        self._board_widget.set_occupied_squares(occupied_ui)
+        self._board_widget.set_occupied_squares(occupied_ui, observed_colours=update.result.piece_colours)
         if update.state == "stable":
             stable_occupied = occupied_ui
             previous_ai_occupied = self._latest_stable_occupied_ui
@@ -6303,6 +6465,9 @@ class CameraWindow(QMainWindow):
         if self._obstruction_blocks():
             self._occupancy_detector.reset_observations()
             return
+        if selection.stage == "manual-blackout":
+            CameraWindow._finish_manual_promotion(self, selection)
+            return
         if self._check_start_during_promotion_blackout():
             return
         selection.blackout_ready = False
@@ -6354,7 +6519,6 @@ class CameraWindow(QMainWindow):
             selection.stage = "verifying"
             self._promotion_activity_detector.reset()
             self._reference_move_tracker.reset_activity()
-            self._occupancy_detector.reset_observations()
             self._projector_status.setText(
                 "Projector is black; verifying promotion replacement."
             )
@@ -6440,7 +6604,8 @@ class CameraWindow(QMainWindow):
         }[selection.piece]
         instruction = (
             f"{piece_name.capitalize()} selected. Move the pawn to another "
-            "option or place that replacement piece on the promotion square."
+            "option or place that replacement piece on the promotion square. "
+            f"To confirm manually, click {square_name(selection.move[1])} on the UI board."
         )
         message = (
             instruction
@@ -6449,6 +6614,43 @@ class CameraWindow(QMainWindow):
         )
         self._piece_status.setText(message)
         self._projector_status.setText(message)
+
+    def _finish_manual_promotion(self, selection: _PendingPromotionSelection) -> None:
+        calibration = self._calibration_result
+        frame = self._latest_frame
+        piece = selection.piece
+        controller = self._lichess_game_controller
+        if calibration is None or frame is None or piece is None:
+            self._fail_promotion_selection("Promotion confirmation lost its calibrated view or selected piece.")
+            return
+        if controller is None and (
+            self._game_mode != "offline-game" or CameraWindow._offline_clock_has_expired(self)
+        ):
+            self._fail_promotion_selection("The Offline game is no longer available for this promotion.")
+            return
+        fen = self._legal_game.fen if controller is None else controller.server_fen
+        if controller is not selection.manual_controller or fen != selection.manual_fen:
+            self._fail_promotion_selection("The game position changed before the promotion could be confirmed.")
+            return
+        move = selection.move
+        try:
+            if controller is not None:
+                uci, result = controller.prepare_local_move(move, piece)
+            self._reference_move_tracker.stage_accepted_reference(
+                frame, calibration.mapping.camera_grid, self._board_quarter_turns, move,
+            )
+        except (ValueError, cv2.error) as error:
+            self._fail_promotion_selection(f"Manual promotion could not be completed: {error}")
+            return
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.discard()
+        if controller is None:
+            self._accept_offline_promotion(move, piece)
+        elif self._begin_lichess_local_move_submission(move, uci, result):
+            self._pending_promotion_selection = None
+        else:
+            self._show_promotion_confirmation("The Lichess connection is not ready.")
 
     def _verify_promotion_replacement(self) -> None:
         selection = self._pending_promotion_selection
@@ -6480,15 +6682,11 @@ class CameraWindow(QMainWindow):
                 "Promotion replacement lost its accepted source piece."
             )
             return
-        signatures = (
-            controller.local_move_signatures
-            if controller is not None
-            else self._legal_game.legal_move_signatures
-        )
         if self._obstruction_blocks():
             self._occupancy_detector.reset_observations()
             self._reference_move_tracker.reset_activity()
             selection.blackout_frame = self._latest_frame
+            self._occupancy_status.setText("Waiting for a clear view of the promotion square.")
             return
         if self._latest_frame is selection.blackout_frame:
             return
@@ -6551,44 +6749,30 @@ class CameraWindow(QMainWindow):
             )
             return
         try:
-            update = self._reference_move_tracker.observe(
+            prepared = (
+                None if controller is None
+                else controller.prepare_local_move(selection.move, selection.piece)
+            )
+            self._reference_move_tracker.stage_accepted_reference(
                 self._latest_frame,
                 grid,
                 self._board_quarter_turns,
-                tracking_position,
-                signatures,
-                settled_occupied_squares=occupancy.result.occupied_squares,
+                selection.move,
             )
         except (ValueError, cv2.error) as error:
             self._fail_promotion_selection(
                 f"Promotion replacement verification failed: {error}"
             )
             return
-        CameraWindow._live_gameplay_tracker_update(self, update, observed_at, promotion=True)
-        if update.state == "accepted" and update.move == selection.move:
-            if controller is None:
-                self._accept_offline_promotion(
-                    selection.move,
-                    selection.piece,
-                )
-                return
-            try:
-                uci, result = controller.prepare_local_move(
-                    selection.move,
-                    selection.piece,
-                )
-            except ValueError as error:
-                self._fail_promotion_selection(str(error))
-                return
-            move = selection.move
-            self._pending_promotion_selection = None
-            CameraWindow._submit_live_tracked_lichess_move(
-                self, telemetry, "capture-promotion" if "x" in result.san else "promotion",
-                move, uci, result,
-            )
+        if prepared is None:
+            self._accept_offline_promotion(selection.move, selection.piece)
             return
-        if update.state in ("watching", "ambiguous", "illegal-removal"):
-            self._show_promotion_confirmation()
+        uci, result = prepared
+        self._pending_promotion_selection = None
+        CameraWindow._submit_live_tracked_lichess_move(
+            self, telemetry, "capture-promotion" if "x" in result.san else "promotion",
+            selection.move, uci, result,
+        )
 
     def _offline_board_action_blocked(self) -> bool:
         return (
@@ -7183,6 +7367,8 @@ class CameraWindow(QMainWindow):
         self._board_widget.set_reconciliation_squares(())
         self._piece_synchronizer.reset()
         self._legal_game.reset()
+        CameraWindow._refresh_approved_board_model(self)
+        CameraWindow._refresh_approved_obstruction_model(self)
         telemetry = getattr(self, "_live_gameplay_telemetry", None)
         if telemetry is not None:
             telemetry.reset_offline_game()
@@ -8907,6 +9093,8 @@ class CameraWindow(QMainWindow):
             )
             return
         is_standard_position = position == standard_position()
+        CameraWindow._refresh_approved_board_model(self)
+        CameraWindow._refresh_approved_obstruction_model(self)
         pending_games = (
             None
             if is_standard_position
@@ -10307,8 +10495,6 @@ class CameraWindow(QMainWindow):
         game: LichessGameFull,
     ) -> None:
         self._latest_lichess_game = game
-        if game.game_id == getattr(self, "_lichess_resync_game_id", None):
-            return
         if (
             self._lichess_game_id != game.game_id
             or self._lichess_player_color is None
@@ -10317,6 +10503,12 @@ class CameraWindow(QMainWindow):
                 "Lichess physical synchronization is waiting for account "
                 "game metadata."
             )
+            return
+        if game.game_id != getattr(self, "_recognition_model_lichess_game", None):
+            self._recognition_model_lichess_game = game.game_id
+            CameraWindow._refresh_approved_board_model(self)
+            CameraWindow._refresh_approved_obstruction_model(self)
+        if game.game_id == getattr(self, "_lichess_resync_game_id", None):
             return
         self._cancel_offline_recovery_for_lichess()
         if (

@@ -67,8 +67,8 @@ detection and move tracking are out of scope.
   Record the dataset identity, capture IDs, and source revision. The runtime
   dataset, existing frozen partitions, model files and active selection,
   settings, and calibration must remain unchanged.
-- Run training outside the app process. Do not invoke **Tools > Train occupation AI** or any
-  model activation code. Write manifests, models, and reports only to the
+- Run training outside the app process. Do not invoke model activation code.
+  Write manifests, models, and reports only to the
   experiment workspace. Train on another computer or while the chess PC is
   idle; do not compete with live gameplay for compute.
 - Before fitting, freeze an experiment-only split by capture session. Reserve
@@ -162,7 +162,8 @@ games, not during live play.
 
 ### Run the comparison
 
-For one variant, open **Tools > Board Recognition evaluation...**, choose the
+For one variant, open **Tools > Train and evaluate models > Board Recognition
+evaluation... > Legacy comparison...**, choose the
 completed pilot folder, and click **Evaluate** on that row. The app writes new outputs
 to the separate `-phase2` workspace without altering the pilot or activating
 the model.
@@ -200,7 +201,7 @@ and training revisions for newly completed variants. Older entries retain
 their original provenance: the initial report revision for Phase 2 training,
 or the original pilot manifest revision for reused checkpoints.
 
-Open **Tools > Board Recognition evaluation...**, choose the workspace, and select
+Open **Legacy comparison...** in the Board Recognition library, choose the workspace, and select
 **Evaluate all**. The same benchmark runs from the command line:
 
 ```powershell
@@ -249,6 +250,35 @@ preprocessing and initialization; include all preprocessing in the timing.
 The primary comparison is between deployable configurations, not a claim
 that pretraining or architecture alone caused any difference. The pilot's
 512 x 512 no-jitter arm is the comparison control.
+
+The legacy comparison, available from [Board Recognition evaluation](./board-model-library-specification.md),
+also offers ten separate **up to 60 epochs** rows: the current 512 CNN,
+multi-scale CNN, higher-resolution residual CNN, MobileNetV3-Small, and
+current 384 CNN, each with no jitter or the same mild jitter.
+Evaluating a new row trains it from scratch
+on the frozen seed-17 split with the existing optimizer, batch size, and
+validation ranking. It saves the epoch-20 checkpoint and learning curve,
+and exports and scores the best validation checkpoint, which may be earlier
+than epoch 20. Train for at most 60 epochs and stop after six consecutive
+epochs without a validation improvement, counting patience only after epoch
+20. The earliest early stop is epoch 26. The original arms, reports, and
+artifacts keep their existing IDs and training budgets. The extended rows
+have separate checkpoint, artifact, and result IDs in the same workspace and
+reuse its benchmark. A row is evaluated only after successful training and
+export; failures are reported without replacing results for the original
+arms. Re-evaluating a prepared row scores its saved artifact. Adding these
+rows does not train or activate a model automatically.
+
+For each completed training epoch, the progress window shows the mean
+training loss per update, clean validation occupancy and colour losses,
+exact boards, missed/false/uncertain squares, colour accuracy at full
+coverage, the best checkpoint so far, and time for the epoch. A missing
+validation loss is shown as `n/a`. The final training message gives the stop
+reason and the selected checkpoint before export. These are measurements
+already computed during training; the progress view adds no validation
+passes and does not change checkpoint selection or stopping.
+The comparison table shows the total number of completed epochs from the
+training report separately from the selected checkpoint when recorded.
 
 Reuse the pilot's seed-17, 20-epoch checkpoints (`A-control` and `B-jitter`)
 and their `report.json`. The exact-board results were 30/32 clean and 86/128
@@ -352,7 +382,7 @@ games and move types are not directly comparable.
 
 ### In-app evaluation and model selection
 
-**Tools > Board Recognition evaluation** shows one row per model and jitter
+The Board Recognition library's **Legacy comparison...** shows one row per model and jitter
 arm, with the selected checkpoint's results and its seed identified.
 The evaluation window opens maximized and can be restored from its title bar.
 Show saved pilot scores without a source prefix when no newer score is
@@ -412,7 +442,7 @@ cells individually. Timings without rectification cannot rank full-board speed.
   configuration changes, mark the affected results stale and exclude them
   from current rankings.
 - **Settings > Chess > Board Recognition model** lets the user explicitly
-  select any installed, evaluated, loadable model in Board setup, Offline
+  select an [approved model type](./board-model-library-specification.md) in Board setup, Offline
   play, or while connected to Lichess, including during an active game.
   Applying the selection must preserve the current mode, Lichess connection,
   accepted game position, and accepted camera reference. Pending game
