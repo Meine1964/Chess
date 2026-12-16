@@ -10068,7 +10068,6 @@ class CameraWindow(QMainWindow):
         current = self._latest_lichess_game
         if (
             current is not None
-            and current.state.status == "outoftime"
             and current.state.result != "*"
             and remembered in (None, current.game_id)
         ):

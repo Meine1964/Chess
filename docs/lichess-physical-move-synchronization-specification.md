@@ -339,15 +339,15 @@ draw without waiting for another polling snapshot. Submitting a draw offer is
 not terminal and shall continue to wait for the opponent's authoritative
 response.
 
-For an authoritative `outoftime` result, both on-screen and projected clocks
-shall remain visible and stop advancing. The losing player's clock shall be
-shown as `0:00`, while the winner's last reported time shall remain unchanged.
-Keep the finished game displayed in the existing half-screen layout and keep
-the Lichess connection open when the game leaves the ongoing list. Do not
-automatically switch to another game even if it is the only ongoing game.
-Keep the timed-out game selected until an explicit switch, new game, or
-disconnect. A later active snapshot for the same game must not bring back
-live clocks or erase the
+For every authoritative terminal result, both on-screen and projected clocks
+shall remain visible and stop advancing. For `outoftime`, the losing player's
+clock shall be shown as `0:00`, while the winner's last reported time shall
+remain unchanged. Keep the finished game displayed in the existing half-screen
+layout and keep the Lichess connection open when the game leaves the ongoing
+list. Do not automatically switch to another game even if it is the only
+ongoing game. Keep the finished game selected until an explicit switch, new
+game, or disconnect. A later active snapshot for the same game must not bring
+back live clocks or erase the
 result. A terminal export takes precedence over the ongoing-game clock and
 position, even while the ongoing list still includes that game.
 The projected losing clock shall also show a geometric expiration flag
@@ -481,8 +481,10 @@ It should be a pure, directly testable state machine.
 
 ### 5.1 Active-game selection
 
-When polling reports exactly one ongoing game, the application shall select it
-automatically. When polling reports multiple ongoing games, the application
+When polling reports exactly one ongoing game and no finished selected game is
+being retained, the application shall select it automatically. A retained
+terminal game shall remain selected while other ongoing games are listed as
+explicit alternatives. When polling reports multiple ongoing games, the application
 shall not assume that the first API result is the game visible in the user's
 browser. It shall display all ongoing games in an explicit selector and pause
 game snapshots, board updates, and physical synchronization until the user
@@ -1899,7 +1901,10 @@ promotion slices are implemented:
 - Up to two moves discovered during initial fresh-game attachment may queue.
 - Later polling updates may append multiple moves in server order.
 - Multiple ongoing games require explicit selection; a single game is selected
-  automatically.
+  automatically only when no authoritative terminal game is retained.
+- Checkmate, resignation, draw, abort, and timeout retain the selected final
+  board, result, stopped clocks, half-screen layout, and projector result until
+  an explicit switch, new game, or disconnect.
 - Polling maintains a current-position legal cursor from authenticated FEN and
   `lastMove` observations without using delayed public game exports.
 - The Lichess board advances immediately while the physical board remains
@@ -1954,7 +1959,7 @@ promotion slices are implemented:
 - Starting a new Lichess game clears pending motion-latency attribution so the
   first accepted move cannot inherit a pre-game motion timestamp.
 
-The complete quality gate contains 819 passing tests. Live
+The complete quality gate contains 821 passing tests. Live
 ordinary-move, polling, reconciliation, and guidance acceptance has been
 exercised on the target camera/projector setup. Lichess capture, castling, en
 passant, and auto-queen behavior is automated-test validated and awaits live
@@ -1963,6 +1968,11 @@ The live game `O2uHsMVZ` confirmed that `Qxg5+` could be accepted by Lichess
 and followed by `Kh2` before submission confirmation; this previously caused
 false reconciliation and suppressed guidance. The history-prefix recovery is
 automated-test validated against that sequence and awaits a live retest.
+The live game `hxKZv2kP` confirmed that a normal checkmate result could be
+displayed briefly and then replaced by an older sole ongoing game's 10-minute
+clocks and reconciliation markers. Terminal-game retention now covers every
+authoritative result, and the checkmate-plus-stale-game sequence is
+automated-test validated; a live retest remains pending.
 The dedicated player, clock, status, and result display is automated-test
 validated and awaits live acceptance. Draw-offer, draw-response, and
 resignation and abort controls are automated-test validated and await live

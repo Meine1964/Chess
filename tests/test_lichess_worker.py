@@ -1276,6 +1276,41 @@ def test_polling_fetches_terminal_move_when_game_disappears() -> None:
     assert final_snapshot.game.state.status == "mate"
     assert final_snapshot.game.state.result == "0-1"
     assert worker._polling_game_id is None
+    assert worker._retained_terminal_game_id == "Fz54fOC3"
+
+
+def test_polling_does_not_replace_retained_mate_with_only_ongoing_game() -> None:
+    client = PollingFallbackClient()
+    worker = LichessConnectionWorker(
+        cast(LichessReadOnlyClient, client)
+    )
+    terminal_state = LichessGameState(
+        (),
+        chess.STARTING_FEN,
+        "white",
+        81_000,
+        613_000,
+        0,
+        0,
+        "mate",
+        "white",
+        "1-0",
+    )
+    worker._remember_terminal_game("finished1", terminal_state)
+    worker.select_game("finished1")
+    ongoing_events: list[tuple[OngoingGame, ...]] = []
+    account_events: list[AccountGameEvent] = []
+    game_events: list[object] = []
+    worker.ongoing_games_received.connect(ongoing_events.append)
+    worker.account_event_received.connect(account_events.append)
+    worker.game_event_received.connect(game_events.append)
+
+    assert worker._poll_ongoing_game(None) is None
+
+    assert worker._selected_game() == "finished1"
+    assert ongoing_events == [client.get_ongoing_games()]
+    assert account_events == []
+    assert game_events == []
 
 
 def test_polling_retains_cursor_while_terminal_export_is_still_active(

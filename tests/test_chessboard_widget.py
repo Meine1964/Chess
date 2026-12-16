@@ -829,6 +829,71 @@ def test_remembered_lichess_game_is_not_replaced_by_another_game(
     selector.close()
 
 
+def test_mated_game_is_retained_when_another_game_remains_ongoing(
+    application: QApplication,
+) -> None:
+    from types import SimpleNamespace
+
+    from src.chess_camera.camera_app import CameraWindow
+    from src.chess_camera.lichess_client import (
+        LichessGameFull,
+        LichessGameState,
+        LichessPlayer,
+    )
+
+    terminal = LichessGameFull(
+        "finished1",
+        "unused",
+        LichessPlayer("white", "Local", 1500),
+        LichessPlayer("black", "Remote", None),
+        LichessGameState(
+            (),
+            "unused",
+            "white",
+            81_000,
+            613_000,
+            0,
+            0,
+            "mate",
+            "white",
+            "1-0",
+        ),
+    )
+    available = OngoingGame(
+        "older1",
+        "older1abcd",
+        "white",
+        "unused",
+        "Older opponent",
+        True,
+    )
+    selector = QComboBox()
+    worker = MagicMock()
+    window = cast(
+        CameraWindow,
+        SimpleNamespace(
+            _show_lichess_connected=MagicMock(),
+            _latest_lichess_game=terminal,
+            _preferred_lichess_game_id=terminal.game_id,
+            _last_lichess_game_prompt_ids=frozenset(),
+            _lichess_game_selector=selector,
+            _start_new_lichess_game_button=MagicMock(),
+            _lichess_ai_creation_thread=None,
+            _pending_created_lichess_game_id=None,
+            _rebuild_lichess_games_menu=MagicMock(),
+            _lichess_worker=worker,
+        ),
+    )
+
+    CameraWindow._lichess_ongoing_games_received(window, (available,))
+
+    assert selector.currentData() == terminal.game_id
+    assert selector.findData(available.game_id) == 1
+    assert selector.isEnabled()
+    worker.select_game.assert_called_once_with(terminal.game_id)
+    selector.close()
+
+
 def test_multiple_game_dialog_previews_position_without_hash(
     application: QApplication,
 ) -> None:
