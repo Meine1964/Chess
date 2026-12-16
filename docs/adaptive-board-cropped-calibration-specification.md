@@ -632,13 +632,18 @@ The moved-board active-mapping fallback is implemented and automated-test
 validated: coded discovery is attempted normally, an unreliable fit can remap
 the active mapping to a fresh black-frame board grid, and the resulting seed
 continues through the selected calibration stage. Full calibration still
-performs dense Gray-code measurement and validation. Hardware confirmation
-with a deliberately moved populated board remains pending.
+performs dense Gray-code measurement and validation. If startup alignment
+recovery rejects a loaded saved calibration, invalidation shall retain that
+same-camera/projector mapping as a calibration-only fallback seed. A subsequent
+Simple or Full calibration may remap it to the fresh board grid even though no
+mapping remains active for gameplay. Other calibration invalidation paths clear
+the fallback, and successful activation clears any obsolete retained seed.
+Hardware confirmation with a deliberately moved populated board remains
+pending.
 Replaying the captured marker frames that previously failed reaches Gray
 code and passes dot validation with simulated later frames. Live hardware
 confirmation remains separate from that replay.
 
 Validation:
 
-- Projector calibration and projector tests: 131 passed.
-- Full repository quality gate: 506 passed.
+- Projector calibration module after retained-seed recovery fix: 125 passed.

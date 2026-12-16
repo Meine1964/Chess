@@ -1236,6 +1236,47 @@ def test_adaptive_calibration_uses_live_verified_grid_for_failure_reason() -> No
     )
 
 
+def test_adaptive_calibration_uses_mapping_retained_after_recovery_failure(
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.camera_app import CameraWindow
+
+    mapping = SimpleNamespace(camera_grid=_detection().grid_points)
+    geometry = SimpleNamespace(width=lambda: 1280, height=lambda: 720)
+    window = SimpleNamespace(
+        _latest_frame=np.zeros((120, 120, 3), dtype=np.uint8),
+        _open_projector=MagicMock(return_value=True),
+        _focus_dialog=None,
+        _clearance_view_visible=False,
+        _suspend_selected_square=MagicMock(),
+        _projector_selector=SimpleNamespace(currentIndex=lambda: 0),
+        _screens=[SimpleNamespace(geometry=lambda: geometry)],
+        _record_runtime_diagnostic=MagicMock(),
+        _calibrator=MagicMock(),
+        _calibration_result=None,
+        _calibration_fallback_mapping=mapping,
+        _camera_geometry_ready=False,
+    )
+
+    started = CameraWindow._start_adaptive_projector_calibration(
+        window,
+        "full",
+    )
+
+    assert started is True
+    window._calibrator.start_adaptive_cropped.assert_called_once_with(
+        1280,
+        720,
+        completion_stage="full",
+        verified_camera_grid=None,
+        active_mapping=mapping,
+    )
+    details = window._record_runtime_diagnostic.call_args.kwargs["details"]
+    assert details["previous_calibration_available"] is True
+
+
 def test_adaptive_discovery_falls_back_to_mapping_remapped_for_moved_board() -> None:
     from unittest.mock import MagicMock
 
@@ -4281,9 +4322,11 @@ def test_failed_alignment_recovery_is_reported_without_dialog(
 
     from src.chess_camera.camera_app import CameraWindow
 
+    mapping = object()
     window = SimpleNamespace(
         _projector_window=MagicMock(),
         _invalidate_calibration=MagicMock(),
+        _calibration_result=SimpleNamespace(mapping=mapping),
         _set_calibration_indicator=MagicMock(),
         _camera_calibration_indicator=object(),
         _projector_calibration_indicator=object(),
@@ -4308,6 +4351,7 @@ def test_failed_alignment_recovery_is_reported_without_dialog(
     assert not message_box.mock_calls
     window._projector_window.show_black.assert_called_once_with()
     window._invalidate_calibration.assert_called_once_with()
+    assert window._calibration_fallback_mapping is mapping
     window._set_calibration_indicator.assert_called_once_with(
         window._projector_calibration_indicator
         if projector_only else window._camera_calibration_indicator,

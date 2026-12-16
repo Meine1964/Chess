@@ -1793,6 +1793,7 @@ class CameraWindow(QMainWindow):
         self._projector_alignment_verified = False
         self._calibration_result: CalibrationResult | None = None
         self._verified_calibration_result: CalibrationResult | None = None
+        self._calibration_fallback_mapping: MappingResult | None = None
         self._pending_alignment_mapping: (
             tuple[MappingResult, float] | None
         ) = None
@@ -3854,13 +3855,18 @@ class CameraWindow(QMainWindow):
         self._suspend_selected_square()
         selected_index = self._projector_selector.currentIndex()
         screen_geometry = self._screens[selected_index].geometry()
+        active_mapping = (
+            self._calibration_result.mapping
+            if self._calibration_result is not None
+            else getattr(self, "_calibration_fallback_mapping", None)
+        )
         self._record_runtime_diagnostic(
             "calibration-start-requested",
             f"{title} requested.",
             details={
                 "operation": completion_stage,
                 "previous_calibration_available": (
-                    self._calibration_result is not None
+                    active_mapping is not None
                 ),
             },
             include_images=True,
@@ -3877,9 +3883,7 @@ class CameraWindow(QMainWindow):
                     else None
                 ),
                 active_mapping=(
-                    None
-                    if self._calibration_result is None
-                    else self._calibration_result.mapping
+                    active_mapping
                 ),
             )
         except (RuntimeError, ValueError) as error:
@@ -4612,6 +4616,7 @@ class CameraWindow(QMainWindow):
         self._projector_alignment_verified = projector_alignment_verified
         self._calibration_result = result
         self._verified_calibration_result = result
+        self._calibration_fallback_mapping = None
         self._board_orientation_needs_detection = True
         self._piece_side_orientation_needs_detection = True
         self._suspend_selected_square()
@@ -4655,6 +4660,7 @@ class CameraWindow(QMainWindow):
         self._projector_alignment_verified = False
         self._calibration_result = None
         self._verified_calibration_result = None
+        self._calibration_fallback_mapping = None
         self._suspend_selected_square()
         self._reset_occupancy(
             "Occupancy unavailable: projector/camera calibration is not verified."
@@ -7614,6 +7620,23 @@ class CameraWindow(QMainWindow):
         ):
             return
         self._offline_move_marking_blackout_pending = False
+        if (
+            reason == "stable"
+            and self._latest_frame is not None
+            and self._calibration_result is not None
+        ):
+            try:
+                self._reference_move_tracker.set_reference(
+                    self._latest_frame,
+                    self._calibration_result.mapping.camera_grid,
+                    self._board_quarter_turns,
+                )
+                self._persist_move_reference()
+            except (ValueError, cv2.error) as error:
+                self._occupancy_status.setText(
+                    "Projector black settled, but the accepted visual "
+                    f"reference could not be refreshed: {error}"
+                )
         self._reference_move_tracker.reset_activity()
         self._projector_status.setText(
             "Projector black confirmed by the camera; watching for the next "
@@ -11834,7 +11857,13 @@ class CameraWindow(QMainWindow):
     ) -> None:
         self._projector_window.show_black()
         self._projector_window.set_calibration_overlays_suppressed(False)
+        fallback_mapping = (
+            None
+            if getattr(self, "_calibration_result", None) is None
+            else self._calibration_result.mapping
+        )
         self._invalidate_calibration()
+        self._calibration_fallback_mapping = fallback_mapping
         if details.get("reason") == "startup-projector-check":
             self._set_calibration_indicator(
                 self._projector_calibration_indicator,

@@ -486,6 +486,34 @@ class ReferenceMoveTracker:
                 "candidates",
                 (),
             )
+            if len(geometric_candidates) == 1:
+                castling_signature = geometric_candidates[0].signature
+                if (
+                    castling_signature.kind == "castling"
+                    and len(castling_signature.changes) == 4
+                    and castling_signature not in compound_signatures
+                ):
+                    matched_signature = castling_signature
+                    move = (
+                        castling_signature.source,
+                        castling_signature.destination,
+                    )
+                    decision_details = {
+                        "verification": "geometry-only-castling",
+                        "uci": castling_signature.uci,
+                        "source_score": float(
+                            scores[castling_signature.source]
+                        ),
+                        "destination_score": float(
+                            scores[castling_signature.destination]
+                        ),
+                        "changed_scores": {
+                            square_name(change.square): float(
+                                scores[change.square]
+                            )
+                            for change in castling_signature.changes
+                        },
+                    }
             fast_candidates = tuple(
                 evidence.signature
                 for evidence in geometric_candidates
@@ -499,41 +527,61 @@ class ReferenceMoveTracker:
                 for signature in fast_candidates
             }
             if (
-                fast_candidates
+                move is None
+                and fast_candidates
                 and len(fast_candidates) == len(geometric_candidates)
                 and len(relocations) == 1
             ):
                 geometric_signature = fast_candidates[0]
                 verification = "geometry-only"
+                colour_details: dict[str, object] = {}
                 if geometric_signature.kind != "ordinary":
                     occupied = settled_occupied_squares
                     moving_piece = position.get(geometric_signature.source)
-                    evidence_matches = False
+                    evidence_matches = moving_piece is not None
                     if occupied is not None and moving_piece is not None:
                         piece_colors = self.classify_piece_colors(
                             frame,
                             camera_grid,
                             ui_quarter_turns,
                             occupied,
+                            required_colour_squares=(
+                                geometric_signature.destination,
+                            ),
                         )
                         self._record_colour_verification(piece_colors, occupied)
-                        source_colour = piece_colors.get(
-                            geometric_signature.source
-                        )
                         destination_colour = piece_colors.get(
                             geometric_signature.destination
                         )
                         expected_colour = (
                             "white" if moving_piece.isupper() else "black"
                         )
-                        evidence_matches = (
-                            geometric_signature.source not in occupied
-                            and geometric_signature.destination in occupied
-                            and source_colour is not None
-                            and source_colour.label == "empty"
-                            and destination_colour is not None
-                            and destination_colour.label == expected_colour
+                        observed_colour = (
+                            "missing"
+                            if destination_colour is None
+                            else destination_colour.label
                         )
+                        colour_details = {
+                            "source_occupancy": (
+                                "occupied"
+                                if geometric_signature.source in occupied
+                                else "empty"
+                            ),
+                            "source_occupancy_disagreed": (
+                                geometric_signature.source in occupied
+                            ),
+                            "destination_colour": observed_colour,
+                            "destination_colour_disagreed": (
+                                observed_colour != expected_colour
+                            ),
+                        }
+                    else:
+                        colour_details = {
+                            "source_occupancy": "unavailable",
+                            "source_occupancy_disagreed": False,
+                            "destination_colour": "unavailable",
+                            "destination_colour_disagreed": False,
+                        }
                     if evidence_matches:
                         verification = (
                             "stable-unique-capture"
@@ -558,6 +606,7 @@ class ReferenceMoveTracker:
                         "destination_score": float(
                             scores[geometric_signature.destination]
                         ),
+                        **colour_details,
                     }
         if complete_candidate_signatures and move is None:
             if piece_colors is None:
@@ -833,6 +882,20 @@ class ReferenceMoveTracker:
                             }
                         else:
                             illegal_relocation = True
+        if matched_signature is not None and decision_details is None:
+            decision_details = {
+                "verification": "legal-signature",
+                "uci": matched_signature.uci,
+                "source_score": float(scores[matched_signature.source]),
+                "destination_score": float(
+                    scores[matched_signature.destination]
+                ),
+            }
+            if matched_signature.kind == "castling":
+                decision_details["changed_scores"] = {
+                    square_name(change.square): float(scores[change.square])
+                    for change in matched_signature.changes
+                }
         if (
             move is None
             and pending_castling is not None
@@ -931,6 +994,7 @@ class ReferenceMoveTracker:
                     None,
                     "A hand or object still obscures multiple board squares.",
                     scores,
+                    decision_details=decision_details,
                 )
             return ReferenceTrackerUpdate(
                 "ambiguous",
@@ -963,8 +1027,40 @@ class ReferenceMoveTracker:
                 _uci_move(component)
                 for component in matched_signature.uci.split("+")
             )
+        elif (
+            matched_signature is not None
+            and matched_signature.kind == "castling"
+        ):
+            rook_source = next(
+                (
+                    change.square
+                    for change in matched_signature.changes
+                    if change.before in ("R", "r") and change.after is None
+                ),
+                None,
+            )
+            rook_destination = next(
+                (
+                    change.square
+                    for change in matched_signature.changes
+                    if change.before is None and change.after in ("R", "r")
+                ),
+                None,
+            )
+            if rook_source is not None and rook_destination is not None:
+                release_moves = (
+                    move,
+                    (rook_source, rook_destination),
+                )
         footprint_failed = (
             not illegal_relocation
+            and not (
+                matched_signature is not None
+                and matched_signature.kind == "castling"
+                and decision_details is not None
+                and decision_details.get("verification")
+                == "geometry-only-castling"
+            )
             and any(
                 not _has_released_piece_footprint(
                     self._reference,
@@ -986,23 +1082,32 @@ class ReferenceMoveTracker:
         if (
             footprint_failed
             and matched_signature is not None
-            and matched_signature.kind == "ordinary"
+            and matched_signature.kind in ("ordinary", "castling")
             and matched_signature not in compound_signatures
             and settled_occupied_squares is not None
         ):
             occupied = frozenset(settled_occupied_squares)
             expected_occupied = frozenset(
-                _apply_relocation(position, move)
+                _apply_signature_changes(position, matched_signature)
+                if matched_signature.kind == "castling"
+                else _apply_relocation(position, move)
             )
             occupancy_footprint_override = (
                 move[0] not in occupied
                 and move[1] in occupied
+                and all(
+                    (change.square in occupied) == (change.after is not None)
+                    for change in matched_signature.changes
+                )
                 and not occupied - expected_occupied
-                and _has_released_piece_footprint(
-                    self._reference,
-                    normalized,
-                    move,
-                    allow_large_destination_ratio=True,
+                and (
+                    matched_signature.kind == "castling"
+                    or _has_released_piece_footprint(
+                        self._reference,
+                        normalized,
+                        move,
+                        allow_large_destination_ratio=True,
+                    )
                 )
             )
         if footprint_failed and not occupancy_footprint_override:
@@ -1012,6 +1117,7 @@ class ReferenceMoveTracker:
                 None,
                 "A hand or object still covers the moved piece.",
                 scores,
+                decision_details=decision_details,
             )
         if occupancy_footprint_override:
             self._occupancy_head_used = True
@@ -1031,6 +1137,7 @@ class ReferenceMoveTracker:
                 f"Candidate {square_name(move[0])}-{square_name(move[1])} "
                 f"({self._candidate_count}/{self._candidate_observations}).",
                 scores,
+                decision_details=decision_details,
             )
 
         if illegal_relocation:
@@ -1092,6 +1199,8 @@ class ReferenceMoveTracker:
         camera_grid: FloatArray,
         ui_quarter_turns: int,
         occupied_squares: Collection[Square] | None,
+        *,
+        required_colour_squares: Collection[Square] = (),
     ) -> dict[Square, PieceColorClassification]:
         if self._piece_colour_model is None:
             self._piece_colour_model = BoardRecognitionModel()
@@ -1101,6 +1210,7 @@ class ReferenceMoveTracker:
             camera_grid,
             ui_quarter_turns,
             occupied_squares,
+            required_colour_squares=required_colour_squares,
         )
 
     def _record_colour_verification(

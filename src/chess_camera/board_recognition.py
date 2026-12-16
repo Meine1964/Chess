@@ -265,6 +265,8 @@ def classify_piece_colours(
     camera_grid: FloatArray,
     white_quarter_turns: int,
     occupied_squares: Collection[Square] | None,
+    *,
+    required_colour_squares: Collection[Square] = (),
 ) -> dict[Square, PieceColorClassification]:
     if occupied_squares is None:
         return {
@@ -282,11 +284,12 @@ def classify_piece_colours(
     probabilities = model.predict(canonical).white
     threshold = model.colour_confidence_threshold
     occupied = frozenset(occupied_squares)
+    required = frozenset(required_colour_squares)
     result: dict[Square, PieceColorClassification] = {}
     for row in range(8):
         for column in range(8):
             square = (row, column)
-            if square not in occupied:
+            if square not in occupied and square not in required:
                 result[square] = PieceColorClassification("empty", 0.0, 1.0)
                 continue
             probability = float(probabilities[row, column])

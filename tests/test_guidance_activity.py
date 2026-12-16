@@ -558,6 +558,8 @@ def _offline_marking_window() -> SimpleNamespace:
         _offline_blackout_settling_detector=MagicMock(),
         _alignment_monitor=MagicMock(),
         _reference_move_tracker=MagicMock(),
+        _board_quarter_turns=0,
+        _persist_move_reference=MagicMock(),
         _projector_status=MagicMock(),
         _occupancy_status=MagicMock(),
     )
@@ -603,6 +605,8 @@ def test_offline_move_marking_shows_half_second_with_one_second_fallback(
     assert window._offline_move_marking_active is False
     assert window._offline_move_marking_blackout_pending is False
     assert window._reference_move_tracker.reset_activity.call_count == 2
+    window._reference_move_tracker.set_reference.assert_not_called()
+    window._persist_move_reference.assert_not_called()
 
 
 def test_offline_blackout_ends_early_when_frames_confirm_black() -> None:
@@ -625,6 +629,12 @@ def test_offline_blackout_ends_early_when_frames_confirm_black() -> None:
 
     assert window._offline_move_marking_blackout_pending is False
     assert window._reference_move_tracker.reset_activity.call_count == 2
+    window._reference_move_tracker.set_reference.assert_called_once_with(
+        window._latest_frame,
+        window._calibration_result.mapping.camera_grid,
+        0,
+    )
+    window._persist_move_reference.assert_called_once_with()
     window._projector_status.setText.assert_called_with(
         "Projector black confirmed by the camera; watching for the next "
         "Offline move."

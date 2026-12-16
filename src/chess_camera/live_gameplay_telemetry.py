@@ -445,6 +445,16 @@ class LiveGameplayTelemetry:
         sample = self._attempt
         if sample is None:
             return
+        previous_uci = sample.decision_details.get("uci")
+        proposed_uci = (
+            None if decision_details is None else decision_details.get("uci")
+        )
+        if (
+            isinstance(previous_uci, str)
+            and isinstance(proposed_uci, str)
+            and previous_uci != proposed_uci
+        ):
+            sample = self._split_changed_candidate(sample, at)
         if sample.last_state is not None and sample.last_state_at is not None:
             elapsed = max(0.0, at - sample.last_state_at)
             sample.state_seconds[sample.last_state] = (
@@ -458,6 +468,33 @@ class LiveGameplayTelemetry:
             sample.decision_details = decision_details
         if message:
             sample.last_message = message
+
+    def _split_changed_candidate(
+        self,
+        sample: _MoveAttempt,
+        at: float,
+    ) -> _MoveAttempt:
+        current_frame = sample.last_frame
+        pending_uncertain = sample.pending_uncertain_occupancy
+        if self._frame_counted_this_tick and sample.eligible_frames > 0:
+            sample.eligible_frames -= 1
+        sample.pending_uncertain_occupancy = 0
+        self.pause(at)
+        self._finish_unresolved("candidate-changed", at)
+        replacement = _MoveAttempt(
+            sample.model_digest,
+            sample.mode,
+            sample.game_id,
+            sample.position,
+            sample.expected_uci,
+            last_frame=current_frame,
+            started=at,
+            eligible_frames=1,
+            pending_uncertain_occupancy=pending_uncertain,
+            wall_started=at,
+        )
+        self._attempt = replacement
+        return replacement
 
     def occupancy_processing(self, seconds: float) -> None:
         if self._attempt is not None:

@@ -243,8 +243,13 @@ the pause without weakening the settling guarantee.
 ### 6.2 Unchanged behavior
 
 The next-turn dot, the generation guards, the alignment-monitor pause and
-black transitions, the committed reference, and every Lichess, illegal
-correction, reconciliation, and startup blackout are unchanged.
+black transitions, and every Lichess, illegal correction, reconciliation, and
+startup blackout are unchanged. When fresh camera frames confirm that the
+accepted-move marking has returned to stable black output, use that settled
+frame as the accepted visual reference and persist it before watching for the
+next move. Logical position, turn, clocks, and the accepted move remain
+unchanged. The one-second fallback retains the already committed acceptance
+frame because it has no frame-confirmed settled replacement.
 
 ### 6.3 Acceptance criteria
 
@@ -254,14 +259,17 @@ correction, reconciliation, and startup blackout are unchanged.
 3. With motion during settling, verification resumes at the one-second
    fallback.
 4. No false move or ambiguity is reported after an Offline acceptance.
+5. A frame-confirmed black transition refreshes the accepted visual reference;
+   a timeout fallback does not replace it.
 
 ### 6.4 Implementation status
 
 Implemented in `CameraWindow` (`_project_offline_accepted_move`,
 `_finish_offline_move_marking`, `_observe_offline_move_marking_blackout`, and
 `_finish_offline_move_marking_blackout`). Focused tests cover the 0.5-second
-marking, early frame-confirmed completion, the one-second fallback, and stale
-generation handling. Hardware check (2026-11-22, together with the
+marking, early frame-confirmed completion and reference refresh, the
+non-refreshing one-second fallback, and stale generation handling. Hardware
+check (2026-11-22, together with the
 board-edge hand gate refinement): the user judged Offline move registration
 acceptably fast; the recorded move latency was 0.48 s, with a 109.5 ms mean
 tick period and a 29.2 ms mean tick. Only one latency sample was retained, so
@@ -491,6 +499,13 @@ model usage and uncertainty, decision details, and the last tracker message.
 Persistence remains observational and must not alter tracker decisions,
 projector behavior, clocks, or move acceptance.
 
+When decision details identify a proposed UCI and a later observation identifies
+a different proposed UCI before acceptance, close the previous attempt as
+`candidate-changed` immediately before accounting for the new proposal. Start a
+new attempt with the current observation so the ultimately accepted move does
+not inherit elapsed time, retries, states, or model evidence from a different
+physical relocation. Repeated observations of the same UCI remain one attempt.
+
 ### 8.3 Offline timing report
 
 **Tools > Offline move timing report...** opens an automatically refreshing
@@ -531,6 +546,8 @@ report.
    selection, clocks, projection, or normal move persistence.
 7. Promotion reports separate camera recognition latency from operator
    piece-selection latency while preserving total wall time.
+8. A changed proposed UCI produces a separate unresolved attempt and the final
+   accepted move contains only its own timing evidence.
 
 ### 8.5 Implementation status
 
@@ -544,6 +561,5 @@ protocol, timing controls, and camera-acceptance signal have been removed.
 
 Focused validation covers legacy-schema migration, detailed accepted and
 promotion timing, single-write unresolved special-move evidence, suppression
-of settling-only noise, report rendering, and existing tracker and whole-board
-behavior. All 132 tests in the directly affected tracker, telemetry, and
-whole-board vision modules pass.
+of settling-only noise, candidate-change attribution, report rendering, and
+existing tracker and whole-board behavior.

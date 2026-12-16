@@ -661,6 +661,7 @@ def test_legal_signature_tracker_accepts_ordinary_capture(
     destination: tuple[int, int],
     uci: str,
     moving_piece: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     game = LegalGame(fen)
     reference = _empty_board()
@@ -688,16 +689,38 @@ def test_legal_signature_tracker_accepts_ordinary_capture(
     )
     tracker = ReferenceMoveTracker()
     tracker.set_reference(reference, _camera_grid(), 0)
-
-    update = _accepted_update(
+    monkeypatch.setattr(
         tracker,
-        moved,
-        game.position,
-        game.legal_move_signatures,
+        "classify_piece_colors",
+        lambda *_args, **_kwargs: pytest.fail(
+            "Exact unique capture geometry must not require occupancy or colour."
+        ),
     )
 
+    update = None
+    candidate_seen = False
+    for _index in range(6):
+        update = tracker.observe(
+            moved,
+            _camera_grid(),
+            0,
+            game.position,
+            game.legal_move_signatures,
+        )
+        if update.state == "candidate":
+            candidate_seen = True
+            assert update.decision_details is not None
+            assert update.decision_details["uci"] == uci
+        if update.state == "accepted":
+            break
+
+    assert update is not None
+    assert candidate_seen
     assert update.state == "accepted"
     assert update.move == (source, destination)
+    assert update.decision_details is not None
+    assert update.decision_details["source_occupancy"] == "unavailable"
+    assert update.decision_details["destination_colour"] == "unavailable"
     signature = next(
         signature
         for signature in game.legal_move_signatures
@@ -707,12 +730,11 @@ def test_legal_signature_tracker_accepts_ordinary_capture(
 
 
 @pytest.mark.parametrize(
-    ("piece_colour", "accepted"),
-    (("white", True), ("black", False), ("uncertain", False)),
+    "piece_colour",
+    ("white", "black", "uncertain"),
 )
-def test_rook_capture_uses_board_colour_head_at_occupied_destination(
+def test_rook_capture_records_board_colour_at_occupied_destination(
     piece_colour: Literal["white", "black", "uncertain"],
-    accepted: bool,
 ) -> None:
     class Model:
         occupancy_threshold = 0.5
@@ -763,17 +785,142 @@ def test_rook_capture_uses_board_colour_head_at_occupied_destination(
         settled_occupied_squares=occupied,
     )
 
-    assert (update.state == "accepted") is accepted
+    assert update.state == "accepted"
     assert update.occupancy_head_used
     assert update.colour_model_digest == "capture-colour"
     assert update.uncertain_colour_predictions == len(occupied) - (piece_colour != "uncertain")
-    if accepted:
-        assert update.move == (source, destination)
-        assert update.decision_details is not None
-        assert (
-            update.decision_details["verification"]
-            == "stable-unique-capture"
+    assert update.move == (source, destination)
+    assert update.decision_details is not None
+    assert (
+        update.decision_details["verification"]
+        == "stable-unique-capture"
+    )
+    assert update.decision_details["destination_colour"] == piece_colour
+    assert update.decision_details["destination_colour_disagreed"] is (
+        piece_colour != "white"
+    )
+
+
+@pytest.mark.parametrize(
+    "destination_white_probability",
+    (0.9, 0.1, 0.5),
+)
+def test_unique_capture_uses_raw_destination_colour_when_occupancy_misses_it(
+    destination_white_probability: float,
+) -> None:
+    source = (7, 1)
+    destination = (4, 1)
+
+    class Model:
+        occupancy_threshold = 0.5
+        occupancy_uncertainty = 0.05
+        colour_confidence_threshold = 0.8
+        model_digest = "capture-colour"
+
+        def predict(self, _canonical: ImageArray) -> BoardProbabilities:
+            white = np.full((8, 8), 0.5, np.float32)
+            white[destination] = destination_white_probability
+            return BoardProbabilities(np.ones((8, 8), np.float32), white)
+
+    game = LegalGame("4k3/8/8/8/1p6/8/8/1R2K3 w - - 0 1")
+    reference = _empty_board()
+    for square, piece in game.position.items():
+        _draw_piece(
+            reference,
+            square,
+            (255, 255, 255) if piece.isupper() else (20, 20, 20),
         )
+    moved = reference.copy()
+    empty = _empty_board()
+    for square in (source, destination):
+        row, column = square
+        moved[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ] = empty[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ]
+    _draw_piece(moved, destination, (255, 255, 255))
+    tracker = ReferenceMoveTracker(piece_colour_model=Model())
+    tracker.set_reference(reference, _camera_grid(), 0)
+    occupied_without_destination = frozenset(game.position) - {
+        source,
+        destination,
+    }
+
+    update = _accepted_update(
+        tracker,
+        moved,
+        game.position,
+        game.legal_move_signatures,
+        settled_occupied_squares=occupied_without_destination,
+    )
+
+    assert update.state == "accepted"
+    assert update.move == (source, destination)
+    assert update.decision_details is not None
+    assert (
+        update.decision_details["verification"]
+        == "stable-unique-capture"
+    )
+
+
+def test_exact_bishop_capture_accepts_despite_opposite_destination_colour(
+) -> None:
+    source = (0, 2)
+    destination = (5, 7)
+
+    class Model:
+        occupancy_threshold = 0.5
+        occupancy_uncertainty = 0.05
+        colour_confidence_threshold = 0.8
+        model_digest = "capture-colour"
+
+        def predict(self, _canonical: ImageArray) -> BoardProbabilities:
+            white = np.full((8, 8), 0.5, np.float32)
+            white[destination] = 0.9
+            return BoardProbabilities(np.ones((8, 8), np.float32), white)
+
+    game = LegalGame(
+        "rnbqkbnr/pp2pppp/3p4/3N4/5P2/4P1PB/P1PP3P/"
+        "q1BQK1NR b Kkq - 1 7"
+    )
+    reference = _empty_board()
+    for square, piece in game.position.items():
+        _draw_piece(
+            reference,
+            square,
+            (255, 255, 255) if piece.isupper() else (20, 20, 20),
+        )
+    moved = reference.copy()
+    empty = _empty_board()
+    for square in (source, destination):
+        row, column = square
+        moved[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ] = empty[
+            row * 100 : (row + 1) * 100,
+            column * 100 : (column + 1) * 100,
+        ]
+    _draw_piece(moved, destination, (20, 20, 20))
+    tracker = ReferenceMoveTracker(piece_colour_model=Model())
+    tracker.set_reference(reference, _camera_grid(), 0)
+
+    update = _accepted_update(
+        tracker,
+        moved,
+        game.position,
+        game.legal_move_signatures,
+        settled_occupied_squares=frozenset(game.position) - {source},
+    )
+
+    assert update.state == "accepted"
+    assert update.move == (source, destination)
+    assert update.decision_details is not None
+    assert update.decision_details["destination_colour"] == "white"
+    assert update.decision_details["destination_colour_disagreed"] is True
 
 
 def test_exact_ordinary_signature_skips_piece_color_classification(
@@ -1097,7 +1244,7 @@ def test_king_first_castling_relocation_waits_when_visual_match_fails(
     assert accepted.move == (king_source, king_destination)
 
 
-def test_stable_occupancy_completes_castling_with_uncertain_rook_source(
+def test_exact_four_square_castling_skips_ai_and_shape_footprints(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     game = LegalGame("4k3/8/8/8/8/8/8/4K2R w K - 0 1")
@@ -1118,16 +1265,16 @@ def test_stable_occupancy_completes_castling_with_uncertain_rook_source(
     _draw_piece(completed, rook_destination, (225, 225, 225))
     tracker = ReferenceMoveTracker()
     tracker.set_reference(reference, _camera_grid(), 0)
-    colors = {
-        king_source: PieceColorClassification("empty", 0.01, 0.2),
-        king_destination: PieceColorClassification("white", 0.01, 0.2),
-        rook_source: PieceColorClassification("uncertain", 0.05, 0.03),
-        rook_destination: PieceColorClassification("white", 0.01, 0.2),
-    }
     monkeypatch.setattr(
         tracker,
         "classify_piece_colors",
-        lambda *_args, **_kwargs: colors,
+        lambda *_args, **_kwargs: pytest.fail(
+            "Exact four-square castling must not classify piece colours."
+        ),
+    )
+    monkeypatch.setattr(
+        "src.chess_camera.reference_move_tracker._has_released_piece_footprint",
+        lambda *_args, **_kwargs: False,
     )
 
     accepted = _accepted_update(
@@ -1142,6 +1289,20 @@ def test_stable_occupancy_completes_castling_with_uncertain_rook_source(
 
     assert accepted.state == "accepted"
     assert accepted.move == (king_source, king_destination)
+    assert not accepted.occupancy_head_used
+    assert accepted.decision_details is not None
+    assert accepted.decision_details["uci"] == "e1g1"
+    assert (
+        accepted.decision_details["verification"]
+        == "geometry-only-castling"
+    )
+    assert "footprint_verification" not in accepted.decision_details
+    assert set(accepted.decision_details["changed_scores"]) == {
+        "e1",
+        "f1",
+        "g1",
+        "h1",
+    }
 
 
 def test_complete_castling_without_rights_rejects_king_move() -> None:

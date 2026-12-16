@@ -214,6 +214,53 @@ def test_promotion_timing_separates_recognition_from_piece_selection(tmp_path):
     assert timing.promotion_selection_seconds == 7
 
 
+def test_changed_candidate_starts_new_timing_attempt(tmp_path):
+    telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
+    game = LegalGame()
+    first_frame = object()
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=first_frame, at=1,
+    )
+    telemetry.tracker_update(
+        "candidate", at=1, seconds=0.01,
+        decision_details={"uci": "c8h3", "verification": "stable-unique-capture"},
+    )
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=object(), at=2,
+    )
+    telemetry.tracker_update(
+        "candidate", at=2, seconds=0.01,
+        decision_details={"uci": "c8h3", "verification": "stable-unique-capture"},
+    )
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=object(), at=3,
+    )
+    telemetry.tracker_update(
+        "candidate", at=3, seconds=0.01,
+        decision_details={"uci": "b7b5", "verification": "geometry-only"},
+    )
+    telemetry.accept("ordinary", at=3.5, uci="b7b5", san="b5")
+
+    _game_id, rows = query_offline_timing(path=telemetry.path)
+    assert len(rows) == 2
+    unresolved, accepted = rows
+    assert unresolved.outcome == "unresolved"
+    assert unresolved.end_reason == "candidate-changed"
+    assert unresolved.eligible_frames == 2
+    assert accepted.outcome == "accepted"
+    assert accepted.uci == "b7b5"
+    assert accepted.seconds == accepted.wall_seconds == 0.5
+    assert accepted.eligible_frames == 1
+    with sqlite3.connect(telemetry.path) as connection:
+        unresolved_details = connection.execute(
+            "SELECT decision_details FROM unresolved_attempts"
+        ).fetchone()[0]
+    assert json.loads(unresolved_details)["uci"] == "c8h3"
+
+
 def test_unresolved_attempt_is_persisted_once_but_settling_noise_is_not(tmp_path):
     telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
     game = LegalGame()

@@ -189,15 +189,15 @@ squares are unchanged. The authoritative legal signature supplies the rook
 source and destination. The castling move remains unaccepted until the full
 four-square signature is observed.
 
-When the same settled frame has a stable authoritative Board Recognition
-occupancy result,
-complete castling verification shall use that result for the four signature
+When complete castling does not meet the exact four-square geometry fast path
+but the same settled frame has a stable authoritative Board Recognition
+occupancy result, verification shall use that result for the four signature
 squares: the king and rook sources must be empty, and their destinations must
 be occupied. This exact final-state occupancy takes precedence over an
-uncertain legacy piece-colour classification, but it does not relax the
-four-square visual-change thresholds, legal-signature requirement, obstruction
-checks, uniqueness requirement, or consecutive-candidate confirmation. A
-missing or contradictory stable occupancy result shall not accept castling.
+uncertain legacy piece-colour classification, but it does not relax the legal
+signature, obstruction, uniqueness, or consecutive-candidate requirements.
+Missing or contradictory stable occupancy shall not accept this weaker
+fallback; it does not affect a complete exact geometry match.
 
 If the logical position still contains a king and rook on their castling
 source squares but no legal castling signature exists for that side, an exact
@@ -434,16 +434,37 @@ apply. A capture destination may have a larger changed-footprint ratio than an
 ordinary empty destination because replacing one piece with another can change
 most of that square.
 
-Stable occupancy and colour evidence, when available, shall remain a safety
-gate. The source must be empty, the destination must be occupied, and a
-confident destination colour must match the moving side. Missing, uncertain,
-or contradictory changed-square evidence shall retain the existing
-colour-dependent path rather than use the fast path.
+For an exact unique two-square capture or promotion, stable occupancy and
+destination colour are diagnostic rather than authoritative. When stable
+occupancy is available, record whether it still labels the source occupied.
+The tracker may read the shared model's raw destination-colour probability
+even when occupancy temporarily labels that changed destination empty.
+Unavailable or contradictory occupancy and missing, uncertain, or
+opposite-colour output shall not veto otherwise exact repeated geometry.
+Released-piece-footprint, obstruction, and consecutive-candidate checks remain
+mandatory and provide the physical vacancy/placement guard. This exception
+applies only to the geometrically proven relocation. It does not permit partial
+captures, competing relocations, unexpected residuals, or colour-based
+inference on any other occupancy-empty square. Decision details shall retain
+the observed source occupancy, destination colour, and whether either
+diagnostic disagreed with the expected result.
 
 Castling, en passant, compound moves, competing physical relocations,
 captured-piece-first partial captures, weak-evidence inference, ambiguity, and
 illegal-move analysis retain their existing colour-dependent verification,
 using the Board Recognition colour head after stable occupancy is available.
+
+A complete exact castling signature may use a four-square geometry fast path
+before occupancy or colour classification. Require exactly one legal castling
+signature, normal geometric evidence on the king source/destination and rook
+source/destination, no unexpected strong residual, no large obstruction
+outside those squares, and normal consecutive candidate confirmation. Publish
+its UCI and all four scores immediately. Because complete four-square geometry
+already proves both relocations, do not apply ordinary two-square piece-shape
+ratios or require stable occupancy. If the geometry is weak, retain the
+existing colour/occupancy fallback, including an exact four-square occupancy
+override for shape-ratio failure. King-first or rook-incomplete evidence
+remains pending and cannot use either complete-castling override.
 
 For an ordinary permitted relocation, the destination may use the same reduced
 evidence floor as the vacated source only when piece-color classification
@@ -497,12 +518,18 @@ place; logical color alone shall not suppress the ambiguity.
 Implemented. Gameplay colour-dependent verification consumes the whole-board
 colour head only after stable occupancy evidence is available. Exact ordinary
 geometry remains colour-free. Exact captures and promotions use the stable
-unique-relocation path only with matching occupancy and colour evidence;
-capture destination footprints may exceed the ordinary destination/source
-ratio. The deterministic reference-feature classifier has been removed.
-Focused coverage includes ordinary captures, capture promotions,
-captured-piece-first pending captures, and rejection of wrong or uncertain
-destination colour.
+unique-relocation path without waiting for Board Recognition. When available,
+source occupancy and raw destination colour are retained as diagnostic
+evidence but cannot veto the exact geometry. Capture destination footprints
+may exceed the ordinary destination/source ratio. The deterministic
+reference-feature classifier has been removed. Focused coverage includes
+occupancy-free ordinary captures, capture promotions, captured-piece-first
+pending captures, occupancy-missed destinations, and the legal `Bc8xh3`
+capture with an opposite-colour destination prediction. Complete castling uses
+geometry-only verification when all four squares match exactly, publishes its
+UCI and four-square scores immediately, and skips AI and piece-shape ratios.
+Exact stable four-square occupancy remains the weaker-evidence fallback, while
+incomplete castling remains pending.
 
 ## 13. Targeted Vacancy Tests
 
