@@ -158,7 +158,6 @@ class ReferenceMoveTracker:
     def suspend_for_obstruction(self) -> None:
         self._previous_motion_image = None
         self._settled_count = 0
-        self._pending_reference = None
 
     def set_reference(
         self,

@@ -441,6 +441,33 @@ def test_move_submission_worker_emits_acceptance() -> None:
     assert accepted == [("game1234", "e2e4")]
 
 
+def test_move_submission_worker_accepts_before_immediate_reply() -> None:
+    client = SubmissionClient(
+        server_moves=("e2e4", "c7c5", "g1f3"),
+    )
+    worker = LichessMoveSubmissionWorker(
+        cast(LichessReadOnlyClient, client),
+        "game1234",
+        "c7c5",
+        ("e2e4",),
+    )
+    accepted: list[tuple[str, str]] = []
+    uncertain: list[tuple[str, str, str]] = []
+    worker.accepted.connect(
+        lambda game_id, uci: accepted.append((game_id, uci))
+    )
+    worker.uncertain.connect(
+        lambda game_id, uci, message: uncertain.append(
+            (game_id, uci, message)
+        )
+    )
+
+    worker.run()
+
+    assert accepted == [("game1234", "c7c5")]
+    assert uncertain == []
+
+
 def test_successful_submission_is_rejected_after_time_forfeit() -> None:
     client = SubmissionClient(
         status="outoftime",

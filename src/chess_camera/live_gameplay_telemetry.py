@@ -336,8 +336,18 @@ class LiveGameplayTelemetry:
             None, sample.last_message,
         )
 
-    def discard(self, *, reason: str = "abandoned", at: float | None = None) -> None:
-        self._finish_unresolved(reason, monotonic() if at is None else at)
+    def discard(
+        self,
+        *,
+        reason: str = "abandoned",
+        at: float | None = None,
+        message: str | None = None,
+    ) -> None:
+        self._finish_unresolved(
+            reason,
+            monotonic() if at is None else at,
+            message=message,
+        )
 
     def reset_offline_game(self) -> None:
         self.discard(reason="game-reset")
@@ -578,17 +588,25 @@ class LiveGameplayTelemetry:
             ),
         )
 
-    def _finish_unresolved(self, reason: str, at: float) -> None:
+    def _finish_unresolved(
+        self,
+        reason: str,
+        at: float,
+        *,
+        message: str | None = None,
+    ) -> None:
         sample = self._attempt
         self._attempt = None
-        if sample is None or sample.mode != "offline":
+        if sample is None:
             return
         relevant = {
             "ambiguous", "candidate", "pending-capture", "pending-castling",
-            "pending-en-passant", "waiting-for-clear",
+            "pending-en-passant", "waiting-for-clear", "accepted",
         }
         if not relevant.intersection(sample.state_counts):
             return
+        if message is not None:
+            sample.last_message = message
         if sample.started is not None:
             sample.seconds += max(0.0, at - sample.started)
         if sample.last_state is not None and sample.last_state_at is not None:

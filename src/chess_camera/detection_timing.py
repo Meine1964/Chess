@@ -71,6 +71,9 @@ class DetectionTimingMonitor:
         self._latencies.append(latency)
         return latency
 
+    def reset_pending_motion(self) -> None:
+        self._last_motion_at = None
+
     def snapshot(self) -> dict[str, object]:
         return {
             "tick": self._tick.snapshot(),

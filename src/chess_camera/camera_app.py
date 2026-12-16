@@ -1805,6 +1805,8 @@ class CameraWindow(QMainWindow):
         self._pending_lichess_compound_candidate: (
             CompoundMoveCandidate | None
         ) = None
+        self._pending_lichess_telemetry_move_kind: str | None = None
+        self._pending_lichess_telemetry_accepted_at: float | None = None
         self._lichess_disconnect_requested = False
         self._lichess_resync_game_id: str | None = None
         self._lichess_resync_last_frame: ImageArray | None = None
@@ -2715,7 +2717,11 @@ class CameraWindow(QMainWindow):
         live = (
             same_game_connected
             and game is not None
-            and selected_game_id == game.game_id
+            and CameraWindow._lichess_game_is_selected(
+                self,
+                game.game_id,
+                selected_game_id=selected_game_id,
+            )
             and not _can_start_new_lichess_game(game.state)
         )
         showing_timeout = (
@@ -2744,6 +2750,23 @@ class CameraWindow(QMainWindow):
                 self._lichess_browser_attempted_games.add(game.game_id)
                 self._open_selected_lichess_browser()
 
+    def _lichess_game_is_selected(
+        self,
+        game_id: str,
+        *,
+        selected_game_id: object | None = None,
+    ) -> bool:
+        selected = (
+                self._lichess_game_selector.currentData()
+                if selected_game_id is None
+                else selected_game_id
+        )
+        return selected == game_id or (
+                selected is None
+                and self._lichess_game_id == game_id
+                and self._preferred_lichess_game_id == game_id
+        )
+
     def _open_selected_lichess_browser(self) -> None:
         game = self._latest_lichess_game
         if (
@@ -2751,7 +2774,10 @@ class CameraWindow(QMainWindow):
             or self._lichess_disconnect_requested
             or game is None
             or game.game_id != self._lichess_game_id
-            or self._lichess_game_selector.currentData() != game.game_id
+            or not CameraWindow._lichess_game_is_selected(
+                self,
+                game.game_id,
+            )
             or _can_start_new_lichess_game(game.state)
         ):
             self._lichess_browser_status.setText(
@@ -2767,7 +2793,10 @@ class CameraWindow(QMainWindow):
                     hwnd is not None
                     and self._lichess_game_id == game.game_id
                     and self._lichess_player_color in ("white", "black")
-                    and self._lichess_game_selector.currentData() == game.game_id
+                    and CameraWindow._lichess_game_is_selected(
+                        self,
+                        game.game_id,
+                    )
                     and not self._lichess_disconnect_requested
                 ):
                     if self._browser_clock_reader is not None:
@@ -7193,9 +7222,8 @@ class CameraWindow(QMainWindow):
             )
         if telemetry is not None and accepted_at is not None:
             if submitted:
-                telemetry.accept(
-                    move_kind, at=accepted_at, uci=result.uci, san=result.san,
-                )
+                self._pending_lichess_telemetry_move_kind = move_kind
+                self._pending_lichess_telemetry_accepted_at = accepted_at
             else:
                 telemetry.discard()
 
@@ -7307,6 +7335,12 @@ class CameraWindow(QMainWindow):
         except ValueError as error:
             self._piece_synchronizer.restore(previous_position)
             self._reference_move_tracker.reset_activity()
+            telemetry = getattr(self, "_live_gameplay_telemetry", None)
+            if telemetry is not None:
+                telemetry.discard(
+                    reason="lichess-local-commit-failed",
+                    message=str(error),
+                )
             synchronization = controller.require_reconciliation(
                 f"Lichess accepted {uci}, but the local commit failed: "
                 f"{error}"
@@ -7320,6 +7354,28 @@ class CameraWindow(QMainWindow):
                 game_id,
                 uci,
                 controller.server_fen,
+            )
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        telemetry_move_kind = getattr(
+            self,
+            "_pending_lichess_telemetry_move_kind",
+            None,
+        )
+        telemetry_accepted_at = getattr(
+            self,
+            "_pending_lichess_telemetry_accepted_at",
+            None,
+        )
+        if (
+            telemetry is not None
+            and telemetry_move_kind is not None
+            and telemetry_accepted_at is not None
+        ):
+            telemetry.accept(
+                telemetry_move_kind,
+                at=telemetry_accepted_at,
+                uci=legal_move.uci,
+                san=legal_move.san,
             )
         self._board_widget.set_pieces(position_update.position)
         self._board_widget.set_occupied_squares(position_update.position)
@@ -7430,6 +7486,12 @@ class CameraWindow(QMainWindow):
             details={"uci": uci, "game_id": game_id},
             include_images=True,
         )
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.discard(
+                reason="lichess-submission-rejected",
+                message=reason,
+            )
         self._clear_pending_lichess_local_move()
         self._project_illegal_move_correction(move)
 
@@ -7463,6 +7525,12 @@ class CameraWindow(QMainWindow):
             details={"uci": uci, "game_id": game_id},
             include_images=True,
         )
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.discard(
+                reason="lichess-submission-uncertain",
+                message=reason,
+            )
         self._clear_pending_lichess_local_move()
         self._project_illegal_move_correction(move)
 
@@ -7471,6 +7539,8 @@ class CameraWindow(QMainWindow):
         self._pending_lichess_local_uci = None
         self._pending_lichess_local_result = None
         self._pending_lichess_compound_candidate = None
+        self._pending_lichess_telemetry_move_kind = None
+        self._pending_lichess_telemetry_accepted_at = None
 
     def _reset_pieces_to_start(self) -> None:
         if self._latest_frame is None or self._calibration_result is None:
@@ -8525,6 +8595,11 @@ class CameraWindow(QMainWindow):
 
     def _start_automatic_lichess_reconciliation(self) -> None:
         if self._lichess_resync_game_id is not None:
+            return
+        if (
+            self._pending_lichess_local_move is not None
+            or self._lichess_submission_thread is not None
+        ):
             return
         game = self._lichess_resync_target()
         if game is None:
@@ -10175,6 +10250,7 @@ class CameraWindow(QMainWindow):
             if event.game_id == self._pending_created_lichess_game_id:
                 self._pending_created_lichess_game_id = None
             if event.game_id != self._lichess_game_id:
+                self._detection_timing.reset_pending_motion()
                 self._lichess_game_controller = None
                 self._latest_lichess_game = None
                 self._last_projected_lichess_uci = None
@@ -10755,15 +10831,18 @@ class CameraWindow(QMainWindow):
             return
         if (
             self._pending_lichess_local_uci is not None
-            and state.moves
-            == (
-                *controller.server_moves,
-                self._pending_lichess_local_uci,
+            and state.moves in (
+                controller.server_moves,
+                (*controller.server_moves, self._pending_lichess_local_uci),
             )
         ):
             self._lichess_sync_status.setText(
-                "Lichess received the submitted move; awaiting the "
-                "submission response."
+                (
+                    "Awaiting the Lichess submission response."
+                    if state.moves == controller.server_moves
+                    else "Lichess received the submitted move; awaiting the "
+                    "submission response."
+                )
             )
             return
         update = controller.accept_server_history(state.moves)

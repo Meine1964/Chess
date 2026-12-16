@@ -62,3 +62,12 @@ def test_ticks_without_detector_work_only_update_tick_statistics() -> None:
         "mean_ms": None,
         "max_ms": None,
     }
+
+
+def test_reset_pending_motion_prevents_cross_game_latency() -> None:
+    monitor = DetectionTimingMonitor()
+
+    assert _tick(monitor, 1.0, tracker_state="activity") is None
+    monitor.reset_pending_motion()
+    assert _tick(monitor, 50.0, tracker_state="accepted") is None
+    assert monitor.snapshot()["recent_move_latency_seconds"] == []

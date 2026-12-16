@@ -293,6 +293,13 @@ reference clears it, and calibration, model, game-position, or explicit
 tracking resets still discard it. Obstruction suspension alone shall never
 count as the second candidate observation.
 
+After candidate 2/2 has staged an accepted image for an in-flight Lichess
+submission, obstruction suspension shall also preserve that staged image until
+the authoritative submission outcome commits or rejects it. Camera inference
+remains paused during submission. A transient obstruction result during the
+network round trip shall not make an accepted server move fail its local
+two-phase commit.
+
 ### 7.5 `settling`
 
 The board appears clear. The tracker waits for the configured settling

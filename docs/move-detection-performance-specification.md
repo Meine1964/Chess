@@ -519,6 +519,14 @@ viewer for the current Offline game, or the latest recorded Offline game when
 no current game has data. No benchmark, fixed sequence, expected move, start
 button, countdown, or separate gameplay mode is required.
 
+For Offline play, camera acceptance is authoritative and closes the attempt as
+accepted. For Lichess play, camera acceptance starts the submission phase but
+does not yet create an accepted telemetry row. The attempt closes as accepted
+only after authoritative Lichess confirmation, while explicit rejection or an
+uncertain submission outcome closes it as unresolved. Network confirmation
+latency shall not be added to active recognition time, and rejected retries
+shall never appear as accepted moves.
+
 The report combines accepted moves and unresolved attempts in recording order.
 Accepted rows show UCI/SAN, move kind, active time, recognition wall time,
 promotion-selection time, total wall time, eligible frames, verification
@@ -554,6 +562,8 @@ report.
    piece-selection latency while preserving total wall time.
 8. A changed proposed UCI produces a separate unresolved attempt and the final
    accepted move contains only its own timing evidence.
+9. A local Lichess move is persisted as accepted only after authoritative
+   confirmation; rejected and uncertain submissions remain unresolved.
 
 ### 8.5 Implementation status
 
@@ -562,15 +572,19 @@ persisted automatically, and **Tools > View gameplay diagnostics...** displays
 the recorded information by game with accepted latency statistics. The viewer
 does not enable, disable, or otherwise control collection. Promotion rows
 retain total wall time while reporting camera recognition wall time and
-operator piece-selection time separately. Existing databases migrate
-additively. The former guided fixed-sequence benchmark, its menu action,
+operator piece-selection time separately. Local Lichess attempts now remain
+pending until authoritative confirmation; rejected, uncertain, and
+local-commit-failed submissions persist as unresolved rather than accepted.
+Existing databases migrate additively. The former guided fixed-sequence
+benchmark, its menu action,
 lifecycle tags, fixed protocol, timing controls, and camera-acceptance signal
 have been removed.
 
 Focused validation covers legacy-schema migration, detailed accepted and
 promotion timing, single-write unresolved special-move evidence, suppression
-of settling-only noise, candidate-change attribution, report rendering, and
-existing tracker and whole-board behavior.
+of settling-only noise, candidate-change attribution, authoritative Lichess
+acceptance, unresolved Lichess rejection, report rendering, and existing
+tracker and whole-board behavior.
 
 ## 9. Stage 6: Fresh-frame-driven recognition
 

@@ -4311,6 +4311,7 @@ def test_lichess_resync_adopts_browser_move_and_reply_without_submitting() -> No
     window._exclusive_board_diagnostic_active = False
     window._board_orientation_needs_detection = False
     window._lichess_submission_thread = None
+    window._pending_lichess_local_move = None
     window._pending_promotion_selection = None
     window._reset_to_start_requested = False
     window._piece_synchronizer = synchronizer
@@ -5260,12 +5261,16 @@ def test_compound_submission_confirmation_commits_both_plies() -> None:
         candidate.reply_signature.source,
         candidate.reply_signature.destination,
     )
+    telemetry = MagicMock()
     window = SimpleNamespace(
         _lichess_game_controller=controller,
         _pending_lichess_local_move=move,
         _pending_lichess_local_uci="e7e5",
         _pending_lichess_local_result=candidate.final_result,
         _pending_lichess_compound_candidate=candidate,
+        _pending_lichess_telemetry_move_kind="ordinary",
+        _pending_lichess_telemetry_accepted_at=12.5,
+        _live_gameplay_telemetry=telemetry,
         _piece_synchronizer=synchronizer,
         _reference_move_tracker=MagicMock(),
         _lichess_worker=None,
@@ -5296,6 +5301,12 @@ def test_compound_submission_confirmation_commits_both_plies() -> None:
         move
     )
     window._project_accepted_move.assert_called_once_with(move)
+    telemetry.accept.assert_called_once_with(
+        "ordinary",
+        at=12.5,
+        uci="e7e5",
+        san=candidate.final_result.san,
+    )
     assert window._pending_lichess_compound_candidate is None
 
 
@@ -5320,12 +5331,16 @@ def test_rejected_compound_reply_leaves_opponent_move_pending() -> None:
         candidate.reply_signature.source,
         candidate.reply_signature.destination,
     )
+    telemetry = MagicMock()
     window = SimpleNamespace(
         _lichess_game_controller=controller,
         _pending_lichess_local_move=move,
         _pending_lichess_local_uci="e7e5",
         _pending_lichess_local_result=candidate.final_result,
         _pending_lichess_compound_candidate=candidate,
+        _pending_lichess_telemetry_move_kind="ordinary",
+        _pending_lichess_telemetry_accepted_at=12.5,
+        _live_gameplay_telemetry=telemetry,
         _reference_move_tracker=MagicMock(),
         _last_rejected_move=None,
         _board_widget=MagicMock(),
@@ -5349,6 +5364,10 @@ def test_rejected_compound_reply_leaves_opponent_move_pending() -> None:
     assert controller.physical_position == LegalGame().position
     window._reference_move_tracker.reset_activity.assert_called_once_with()
     window._project_illegal_move_correction.assert_called_once_with(move)
+    telemetry.discard.assert_called_once_with(
+        reason="lichess-submission-rejected",
+        message="server rejected the move.",
+    )
     assert window._pending_lichess_compound_candidate is None
 
 

@@ -698,6 +698,26 @@ def test_obstruction_suspension_does_not_confirm_a_different_move() -> None:
     assert "c6-a5 (1/2)" in different_candidate.message
 
 
+def test_obstruction_suspension_preserves_staged_accepted_reference() -> None:
+    source = (2, 2)
+    destination = (3, 4)
+    reference = _empty_board()
+    _draw_piece(reference, source)
+    moved = _empty_board()
+    _draw_piece(moved, destination)
+    tracker = ReferenceMoveTracker(settled_observations=1)
+    tracker.set_reference(reference, _camera_grid(), 0)
+
+    candidate = tracker.observe(moved, _camera_grid(), 0, {source: "n"})
+    accepted = tracker.observe(moved, _camera_grid(), 0, {source: "n"})
+    tracker.suspend_for_obstruction()
+    tracker.commit_accepted((source, destination))
+
+    assert candidate.state == "candidate"
+    assert accepted.state == "accepted"
+    np.testing.assert_allclose(tracker.reference, moved, atol=3)
+
+
 @pytest.mark.parametrize(
     ("fen", "source", "destination", "uci", "moving_piece"),
     (

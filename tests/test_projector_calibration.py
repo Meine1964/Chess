@@ -2372,6 +2372,7 @@ def test_new_lichess_game_preserves_complete_orientation() -> None:
         _board_orientation_needs_detection=False,
         _piece_side_orientation_needs_detection=False,
         _reconciliation_requested=True,
+        _detection_timing=MagicMock(),
         _black_projector=MagicMock(),
         _clear_lichess_game_information=MagicMock(),
         _start_new_lichess_game_button=MagicMock(),
@@ -2392,6 +2393,7 @@ def test_new_lichess_game_preserves_complete_orientation() -> None:
     window._clear_lichess_game_information.assert_called_once_with(
         "Loading Lichess game information."
     )
+    window._detection_timing.reset_pending_motion.assert_called_once_with()
 
 
 def test_lichess_attachment_accepts_matching_current_server_position() -> None:
@@ -2509,6 +2511,77 @@ def test_polling_rebaseline_restarts_physical_reconciliation() -> None:
 
     assert controller.state == "reconciliation-required"
     start_reconciliation.assert_called_once_with()
+
+
+@pytest.mark.parametrize("server_has_move", [False, True])
+def test_polling_preserves_in_flight_local_submission(
+    server_has_move: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.camera_app import CameraWindow
+    from src.chess_camera.legal_game import LegalGame
+    from src.chess_camera.lichess_client import LichessGameState
+    from src.chess_camera.lichess_game_controller import LichessGameController
+
+    initial = LegalGame()
+    moved = LegalGame().apply_move((6, 4), (4, 4))
+    controller = LichessGameController(
+        "jgWZLWs6",
+        initial.fen,
+        "white",
+        "Stockfish level 1",
+    )
+    controller.accept_server_history(())
+    start_reconciliation = MagicMock()
+    window = SimpleNamespace(
+        _lichess_game_controller=controller,
+        _pending_lichess_local_uci="e2e4",
+        _lichess_sync_status=MagicMock(),
+        _record_runtime_diagnostic=MagicMock(),
+        _start_automatic_lichess_reconciliation=start_reconciliation,
+        _last_projected_lichess_uci=None,
+    )
+    state = LichessGameState(
+        ("e2e4",) if server_has_move else (),
+        moved.fen if server_has_move else initial.fen,
+        "black" if server_has_move else "white",
+        0,
+        0,
+        0,
+        0,
+        "started",
+        None,
+        "*",
+    )
+
+    CameraWindow._update_lichess_synchronization_state(window, state)
+
+    assert controller.state == "synchronized"
+    start_reconciliation.assert_not_called()
+    assert (
+        "submission response"
+        in window._lichess_sync_status.setText.call_args.args[0]
+    )
+
+
+def test_in_flight_submission_blocks_automatic_reconciliation() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.chess_camera.camera_app import CameraWindow
+
+    window = SimpleNamespace(
+        _lichess_resync_game_id=None,
+        _pending_lichess_local_move=((6, 4), (4, 4)),
+        _lichess_submission_thread=object(),
+        _lichess_resync_target=MagicMock(),
+    )
+
+    CameraWindow._start_automatic_lichess_reconciliation(window)
+
+    window._lichess_resync_target.assert_not_called()
 
 
 def test_missing_remembered_projector_does_not_select_replacement() -> None:

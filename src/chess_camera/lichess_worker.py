@@ -28,6 +28,44 @@ from .lichess_client import (
 _POLLING_INTERVAL_SECONDS = 5
 
 
+def _history_confirms_submitted_move(
+    snapshot: LichessPollingSnapshot,
+    confirmed_moves: tuple[str, ...],
+    confirmed_fen: str | None,
+    uci: str,
+) -> bool:
+    server_moves = snapshot.game.state.moves
+    if confirmed_moves:
+        prefix_length = len(confirmed_moves)
+        return (
+            server_moves[:prefix_length] == confirmed_moves
+            and len(server_moves) > prefix_length
+            and server_moves[prefix_length] == uci
+        )
+    try:
+        board = chess.Board(snapshot.game.initial_fen)
+    except ValueError:
+        return False
+    normalized_confirmed_fen: str | None = None
+    if confirmed_fen is not None:
+        try:
+            normalized_confirmed_fen = chess.Board(confirmed_fen).fen()
+        except ValueError:
+            return False
+    for index in range(len(server_moves) + 1):
+        if (
+            normalized_confirmed_fen is None
+            or board.fen() == normalized_confirmed_fen
+        ):
+            return index < len(server_moves) and server_moves[index] == uci
+        if index < len(server_moves):
+            try:
+                board.push_uci(server_moves[index])
+            except ValueError:
+                return False
+    return False
+
+
 def _elapsed_clock_state(
     state: LichessGameState,
     elapsed_ms: int,
@@ -238,13 +276,6 @@ class LichessMoveSubmissionWorker(QObject):
                         "does not contain the move yet.",
                     )
                     return
-                self.uncertain.emit(
-                    self._game_id,
-                    self._uci,
-                    "The active Lichess position changed unexpectedly while "
-                    "resolving the submission outcome.",
-                )
-                return
         try:
             snapshot = self._client.get_game_snapshot(self._game_id)
         except (LichessError, OSError) as refresh_error:
@@ -258,9 +289,13 @@ class LichessMoveSubmissionWorker(QObject):
         server_moves = snapshot.game.state.moves
         authoritative_fen = chess.Board(snapshot.game.state.fen).fen()
         move_confirmed = (
-            authoritative_fen == expected_fen
-            if expected_fen is not None
-            else server_moves == (*self._confirmed_moves, self._uci)
+            expected_fen is not None
+            and authoritative_fen == expected_fen
+        ) or _history_confirms_submitted_move(
+            snapshot,
+            self._confirmed_moves,
+            self._confirmed_fen,
+            self._uci,
         )
         history_unchanged = (
             authoritative_fen == confirmed_fen

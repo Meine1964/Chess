@@ -488,6 +488,15 @@ browser. It shall display all ongoing games in an explicit selector and pause
 game snapshots, board updates, and physical synchronization until the user
 selects one.
 
+A game explicitly created by this application is already selected
+authoritatively by its remembered game ID. Its account `gameStart` and full
+snapshot may arrive before the ongoing-games response has inserted that ID
+into the selector. During that interval, a selector placeholder shall not
+block layout activation, browser placement, or physical synchronization for
+the connected remembered game. This exception does not select an unrelated
+game and does not weaken explicit selection when multiple unremembered games
+exist.
+
 The selector shall identify each game by opponent, player color, turn state,
 and game ID. Changing the selection shall discard the prior game's
 synchronization controller before the selected game's snapshot is applied.
@@ -1487,6 +1496,19 @@ The application shall use a two-phase commit:
 The application shall pause further camera move inference while submission is
 pending. It shall never retry a move automatically.
 
+An in-flight local submission is authoritative pending work. Polling may
+continue to report the last confirmed server history, that history plus the
+submitted move, or that history plus the submitted move and already-arrived
+authoritative replies while the submission worker resolves the outcome.
+None of these prefix-preserving shapes shall trigger reconciliation or
+supersede the pending move.
+Automatic physical reconciliation shall not start while a local submission is
+in flight. The tracker shall preserve the staged accepted image across
+transient obstruction suspension during this interval so authoritative
+acceptance can complete the local reference commit. An unrelated history
+change, explicit rejection, uncertain worker outcome, terminal authoritative
+history, or successful confirmation retains the normal handling below.
+
 After every POST response, including an apparently successful response, the
 submission worker shall fetch the authenticated ongoing-game position:
 
@@ -1496,9 +1518,22 @@ submission worker shall fetch the authenticated ongoing-game position:
   active result without committing either state.
 - If the game is absent, fetch the terminal export and use its official FEN,
   history, status, and result to confirm or reject the move.
-- If either refresh fails or the position has another shape, enter
-  reconciliation and preserve both the previous reference and the pending
-  physical discrepancy.
+- If the ongoing FEN is later than the expected post-move FEN, fetch complete
+  authoritative history. When the previously confirmed history remains a
+  prefix and the submitted UCI is exactly its next move, treat the submission
+  as accepted even when one or more authoritative replies already follow it.
+  Commit the submitted move once; normal polling shall then queue the
+  additional replies for physical execution and projector guidance.
+- If either refresh fails or complete history does not preserve the confirmed
+  prefix followed by the submitted move, enter reconciliation and preserve
+  both the previous reference and the pending physical discrepancy.
+
+Gameplay telemetry shall not persist a local Lichess move as accepted merely
+because camera recognition completed or submission started. The recognized
+attempt remains pending through the network two-phase commit. Authoritative
+acceptance persists the accepted row using the recognition-completion
+timestamp; rejection or an uncertain outcome ends the attempt as unresolved
+and shall not create an accepted row.
 
 Polling fallback remains capable of submitting moves. Polling affects only how
 authoritative game updates are received; it does not make a valid Board API
@@ -1618,6 +1653,12 @@ or disconnecting restores the previous window placement. Preview
 and frozen-image transitions replace and restore the physical board without
 changing tracking. Browser placement, profile login and continuation after
 application exit require manual verification with the player's browser.
+
+For a game created by this application, `active selected` includes the startup
+interval in which the connected game ID and remembered selection agree but the
+selector still shows its placeholder. The application shall enter the
+half-screen layout and attempt browser placement as soon as the active full
+snapshot is available.
 
 **Implementation status:** Implemented. Focused tests cover framed placement
 from normal and maximized windows, layout, preview, game switching, and browser
@@ -1897,12 +1938,31 @@ promotion slices are implemented:
   candidates, interprets only the clear settled final frame, blocks acceptance
   until both move footprints are released, submits only a unique reply, and
   atomically commits both plies after authoritative Lichess confirmation.
+- A newly created remembered game activates half-screen layout and browser
+  placement even when its full snapshot precedes selector population.
+- Polling preserves an in-flight local submission while authoritative history
+  is unchanged or preserves the confirmed prefix followed by that submitted
+  move and any already-arrived replies; automatic reconciliation cannot
+  supersede the submission.
+- Submission confirmation fetches complete authoritative history when the
+  ongoing position has advanced beyond the expected post-move FEN. A proven
+  submitted-move prefix commits normally so polling can queue immediate
+  replies without reconciliation or loss of projector guidance.
+- Local Lichess telemetry remains pending through submission, persists only
+  authoritative acceptance as accepted, and closes rejection, uncertainty, or
+  local commit failure as unresolved.
+- Starting a new Lichess game clears pending motion-latency attribution so the
+  first accepted move cannot inherit a pre-game motion timestamp.
 
-The current validated automated suite contains 455 passing tests. Live
+The complete quality gate contains 819 passing tests. Live
 ordinary-move, polling, reconciliation, and guidance acceptance has been
 exercised on the target camera/projector setup. Lichess capture, castling, en
 passant, and auto-queen behavior is automated-test validated and awaits live
 acceptance.
+The live game `O2uHsMVZ` confirmed that `Qxg5+` could be accepted by Lichess
+and followed by `Kh2` before submission confirmation; this previously caused
+false reconciliation and suppressed guidance. The history-prefix recovery is
+automated-test validated against that sequence and awaits a live retest.
 The dedicated player, clock, status, and result display is automated-test
 validated and awaits live acceptance. Draw-offer, draw-response, and
 resignation and abort controls are automated-test validated and await live

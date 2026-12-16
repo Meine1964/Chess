@@ -64,7 +64,7 @@ def test_live_timing_excludes_blocked_intervals_and_idle_windows(tmp_path, monke
     assert summary.reviewed_moves is summary.missed_moves is summary.wrong_acceptances is None
 
 
-def test_live_lichess_uses_local_acceptance_and_persists_head_usage(tmp_path, monkeypatch):
+def test_live_lichess_waits_for_authority_and_persists_head_usage(tmp_path, monkeypatch):
     telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
     window = SimpleNamespace(
         _live_gameplay_telemetry=telemetry,
@@ -91,6 +91,17 @@ def test_live_lichess_uses_local_acceptance_and_persists_head_usage(tmp_path, mo
     )
 
     window._begin_lichess_local_move_submission.assert_called_once_with(move, result.uci, result)
+    assert query_live_gameplay(
+        "model", path=telemetry.path, mode="lichess", game_id="game",
+    ).ai.accepted_moves == 0
+    assert window._pending_lichess_telemetry_move_kind == "ordinary"
+    assert window._pending_lichess_telemetry_accepted_at == 10.25
+    telemetry.accept(
+        window._pending_lichess_telemetry_move_kind,
+        at=window._pending_lichess_telemetry_accepted_at,
+        uci=result.uci,
+        san=result.san,
+    )
     summary = query_live_gameplay(
         "model", path=telemetry.path, mode="lichess", game_id="game", move_kind="ordinary",
     )
@@ -102,6 +113,53 @@ def test_live_lichess_uses_local_acceptance_and_persists_head_usage(tmp_path, mo
     assert summary.skipped.accepted_moves == 0
     assert query_live_gameplay("other-model", path=telemetry.path).ai.accepted_moves == 0
     assert query_live_gameplay("model", path=telemetry.path, mode="offline").ai.accepted_moves == 0
+
+
+def test_rejected_lichess_submission_is_unresolved_not_accepted(tmp_path):
+    telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
+    position = standard_position()
+    frame = object()
+    telemetry.begin_tick()
+    telemetry.frame(
+        model_digest="model",
+        mode="lichess",
+        game="game",
+        position=position,
+        frame=frame,
+        at=10,
+    )
+    telemetry.tracker_update(
+        "accepted",
+        at=10.25,
+        seconds=0,
+        decision_details={"uci": "e2e4"},
+        message="Move e2-e4 accepted.",
+    )
+
+    telemetry.discard(
+        reason="lichess-submission-rejected",
+        at=10.5,
+        message="The game has ended.",
+    )
+
+    assert query_live_gameplay(
+        "model",
+        path=telemetry.path,
+        mode="lichess",
+        game_id="game",
+    ).skipped.accepted_moves == 0
+    with sqlite3.connect(telemetry.path) as connection:
+        unresolved = connection.execute(
+            """
+            SELECT end_reason, last_message
+            FROM unresolved_attempts
+            WHERE mode = 'lichess' AND game_id = 'game'
+            """
+        ).fetchone()
+    assert unresolved == (
+        "lichess-submission-rejected",
+        "The game has ended.",
+    )
 
 
 def test_only_independently_reviewed_moves_enter_error_denominator(tmp_path):

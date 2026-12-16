@@ -65,7 +65,7 @@ def test_lichess_layout_switches_panes_and_restores_window(
     grid.addWidget(interaction, 1, 0)
     lichess.hide()
     selector = QComboBox()
-    selector.addItem("Game", "game1")
+    selector.addItem("Waiting for ongoing games...", None)
     preview_action = QAction()
     preview_action.setCheckable(True)
     screen = application.primaryScreen()
@@ -84,6 +84,7 @@ def test_lichess_layout_switches_panes_and_restores_window(
         _open_selected_lichess_browser=MagicMock(),
         _lichess_disconnect_requested=False,
         _lichess_game_id="game1",
+        _preferred_lichess_game_id="game1",
         _lichess_game_selector=selector,
         _latest_lichess_game=SimpleNamespace(
             game_id="game1",
