@@ -180,6 +180,18 @@ def test_lichess_layout_switches_panes_and_restores_window(
     assert window.restoreGeometry.call_count == 2
 
 
+def test_square_at_position_supports_left_aligned_board() -> None:
+    position = QPointF(25, 125)
+
+    assert square_at_position(position, 400, 200) is None
+    assert square_at_position(
+        position,
+        400,
+        200,
+        left_aligned=True,
+    ) == (5, 1)
+
+
 def test_lichess_browser_failure_is_visible_and_retryable(
     application: QApplication, monkeypatch: pytest.MonkeyPatch
 ) -> None:

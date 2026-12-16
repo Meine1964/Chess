@@ -9,6 +9,7 @@ from src.chess_camera.camera_app import (
     _can_start_new_lichess_game,
     _current_lichess_game_text,
     _displayed_lichess_clock_state,
+    _format_san_move_history,
     _format_lichess_clock,
     _format_projected_lichess_clock,
     _illegal_correction_message,
@@ -26,7 +27,7 @@ from src.chess_camera.camera_app import (
     _inferred_offline_game_for_source,
 )
 from src.chess_camera.chess_position import standard_position
-from src.chess_camera.legal_game import LegalGame
+from src.chess_camera.legal_game import LegalGame, SanMove
 from src.chess_camera.lichess_client import (
     LichessGameFull,
     LichessGameState,
@@ -45,6 +46,90 @@ from src.chess_camera.reference_move_tracker import (
 
 def test_turn_indicator_is_hidden_in_diagnostic_mode() -> None:
     assert _turn_indicator_state("diagnostic", LegalGame()) is None
+
+
+def test_san_move_history_pairs_white_and_black_moves() -> None:
+    history = (
+        SanMove(1, "white", "e4"),
+        SanMove(1, "black", "e5"),
+        SanMove(2, "white", "Nf3"),
+    )
+
+    assert _format_san_move_history(history) == (
+        "1. e4 e5\n"
+        "2. Nf3"
+    )
+    assert _format_san_move_history(
+        history,
+        continuous=True,
+    ) == "1. e4 e5 2. Nf3"
+    assert _format_san_move_history(
+        (SanMove(12, "black", "Kf3"),)
+    ) == "12... Kf3"
+
+
+def test_move_history_refresh_uses_active_lichess_history() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    history = MagicMock()
+    history.toPlainText.return_value = ""
+    scrollbar = history.verticalScrollBar.return_value
+    window = SimpleNamespace(
+        _move_history=history,
+        _latest_lichess_game=SimpleNamespace(
+            game_id="game1",
+            initial_fen="startpos",
+            state=SimpleNamespace(moves=("e2e4", "e7e5")),
+        ),
+        _lichess_game_id="game1",
+        _game_mode="offline-game",
+        _legal_game=LegalGame(),
+    )
+
+    CameraWindow._refresh_move_history(window)
+
+    history.setPlainText.assert_called_once_with("1. e4 e5")
+    scrollbar.setValue.assert_called_once_with(scrollbar.maximum.return_value)
+
+
+def test_move_history_layout_toggle_is_persisted() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    settings = MagicMock()
+    window = SimpleNamespace(
+        _settings=settings,
+        _move_history=MagicMock(),
+        _move_history_continuous=MagicMock(),
+        _latest_lichess_game=None,
+        _game_mode="offline-game",
+        _legal_game=LegalGame(),
+    )
+    window._move_history.toPlainText.return_value = "No moves recorded."
+
+    CameraWindow._move_history_layout_changed(window, True)
+
+    settings.setValue.assert_called_once_with(
+        "ui/move_history_continuous",
+        True,
+    )
+    settings.sync.assert_called_once_with()
+
+
+def test_physical_board_width_tracks_available_height() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    board = MagicMock()
+    board.minimumWidth.return_value = 240
+    board.height.return_value = 360
+    board.width.return_value = 900
+    window = SimpleNamespace(_board_widget=board)
+
+    CameraWindow._fit_physical_board_width(window)
+
+    board.setFixedWidth.assert_called_once_with(360)
 
 
 def test_lichess_token_status_reports_environment_without_revealing_value(

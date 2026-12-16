@@ -618,6 +618,22 @@ Each piece shall:
 - Scale smoothly with widget resizing.
 - Use transparent SVG background.
 
+In the main physical-position pane, the square chessboard shall be anchored
+flush to the left edge instead of centered in the available horizontal space.
+The board widget shall remain square so that no unused dark rectangle separates
+the rendered board from the notation immediately to its right. The remaining
+space shall contain a read-only, vertically scrollable move history. The
+history shall use Lichess-style standard algebraic notation (SAN), including
+move-number punctuation such as `1. e4 e5 2. d4 Nf6`, and scroll to the newest
+move after an update.
+
+A visible toggle shall switch between one numbered full move per line and one
+continuous sequence of moves. The selected presentation shall persist across
+application restarts. Offline mode shall use the authoritative `LegalGame`
+history; an attached Lichess game shall use its authoritative server move
+history. Reset and undo shall remove the corresponding displayed moves, and an
+empty or diagnostic position shall show that no moves have been recorded.
+
 ### 5.3 Cache
 
 Rendered images may be cached by:
@@ -1115,6 +1131,8 @@ The piece-synchronization workflow is accepted when:
 9. Operation requires no internet connection.
 10. Asset provenance, checksums, attribution, and GPLv2-or-later licensing are
    recorded.
+11. The main board is left-aligned and its right-hand move history follows
+    accepted Offline or authoritative Lichess moves in SAN.
 
 ## 19. Implementation Milestones
 

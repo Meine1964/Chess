@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -97,6 +98,7 @@ from .legal_game import (
     LegalGame,
     LegalMoveResult,
     PromotionPiece,
+    SanMove,
 )
 from .lichess_browser import LichessBrowserError, open_lichess_game
 from .lichess_browser_clocks import BrowserClockReader, BrowserClocks
@@ -348,6 +350,7 @@ _OFFLINE_CLOCK_BLACK_TIME_SETTING = "game/offline_clock_black_time_ms"
 _OFFLINE_CLOCK_HAS_STARTED_SETTING = "game/offline_clock_has_started"
 _BOARD_ORIENTATION_SETTING = "board/automatic_clockwise_quarter_turns"
 _BOARD_FLIPPED_SETTING = "ui/board_flipped"
+_MOVE_HISTORY_CONTINUOUS_SETTING = "ui/move_history_continuous"
 _INTERACTION_FONT_POINT_SIZE = 12
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _INTEGRATED_CAMERA_TERMS = (
@@ -761,6 +764,36 @@ def _lichess_game_state_message(state: LichessGameState) -> str:
         f"Black {_format_lichess_clock(state.black_time_ms)}; "
         f"status {state.status}; result {state.result}."
     )
+
+
+def _format_san_move_history(
+    history: Sequence[SanMove],
+    *,
+    continuous: bool = False,
+) -> str:
+    rows: list[tuple[int, str, str]] = []
+    for move in history:
+        if (
+            move.turn == "black"
+            and rows
+            and rows[-1][0] == move.move_number
+            and rows[-1][2] == ""
+        ):
+            number, white, _black = rows[-1]
+            rows[-1] = number, white, move.san
+        elif move.turn == "white":
+            rows.append((move.move_number, move.san, ""))
+        else:
+            rows.append((move.move_number, "", move.san))
+    formatted_rows: list[str] = []
+    for number, white, black in rows:
+        if not white:
+            formatted_rows.append(f"{number}... {black}")
+        elif black:
+            formatted_rows.append(f"{number}. {white} {black}")
+        else:
+            formatted_rows.append(f"{number}. {white}")
+    return (" " if continuous else "\n").join(formatted_rows)
 
 
 def _lichess_turn_indicator_state(
@@ -1817,6 +1850,29 @@ class CameraWindow(QMainWindow):
         self._preview.setStyleSheet("background: #202020;")
         self._board_widget = ChessboardWidget()
         self._board_widget.setMinimumSize(240, 240)
+        self._board_widget.set_left_aligned(True)
+        self._move_history = QPlainTextEdit()
+        self._move_history.setReadOnly(True)
+        self._move_history.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.NoWrap
+        )
+        self._move_history.setMinimumWidth(280)
+        self._move_history.setPlainText("No moves recorded.")
+        self._move_history_continuous = QCheckBox(
+            "All moves on one line"
+        )
+        self._move_history_continuous.setChecked(
+            _stored_boolean(
+                self._settings.value(
+                    _MOVE_HISTORY_CONTINUOUS_SETTING,
+                    False,
+                ),
+                False,
+            )
+        )
+        self._move_history_continuous.toggled.connect(
+            self._move_history_layout_changed
+        )
         self._lichess_board_widget = ChessboardWidget()
         self._lichess_board_widget.setMinimumSize(280, 280)
         self._board_widget.copy_fen_requested.connect(
@@ -2326,8 +2382,19 @@ class CameraWindow(QMainWindow):
         camera_panel.setLayout(camera_panel_layout)
 
         physical_panel = QGroupBox("Physical position")
-        physical_panel_layout = QVBoxLayout()
+        physical_panel_layout = QHBoxLayout()
         physical_panel_layout.addWidget(self._board_widget)
+        move_history_panel = QWidget()
+        move_history_layout = QVBoxLayout()
+        move_history_layout.setContentsMargins(0, 0, 0, 0)
+        move_history_header = QHBoxLayout()
+        move_history_header.addWidget(QLabel("Moves"))
+        move_history_header.addStretch(1)
+        move_history_header.addWidget(self._move_history_continuous)
+        move_history_layout.addLayout(move_history_header)
+        move_history_layout.addWidget(self._move_history)
+        move_history_panel.setLayout(move_history_layout)
+        physical_panel_layout.addWidget(move_history_panel, 1)
         physical_panel.setLayout(physical_panel_layout)
 
         self._lichess_black_player = QLabel("Black: --")
@@ -2471,6 +2538,7 @@ class CameraWindow(QMainWindow):
         self._lichess_clock_timer.start()
         self._refresh_offline_clock_display()
         QTimer.singleShot(0, self._open_startup_projector)
+        QTimer.singleShot(0, self._fit_physical_board_width)
         if selected_index is None:
             self._wait_for_external_camera()
         else:
@@ -10566,6 +10634,7 @@ class CameraWindow(QMainWindow):
         game: LichessGameFull,
     ) -> None:
         self._latest_lichess_game = game
+        CameraWindow._refresh_move_history(self)
         if (
             self._lichess_game_id != game.game_id
             or self._lichess_player_color is None
@@ -11092,6 +11161,7 @@ class CameraWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
 
     def _update_turn_indicator(self) -> None:
+        CameraWindow._refresh_move_history(self)
         lichess_controller = getattr(
             self,
             "_lichess_game_controller",
@@ -11136,6 +11206,61 @@ class CameraWindow(QMainWindow):
         self._turn_indicator.show()
         self._turn_text.setText(description)
         self._update_projected_turn_indicator()
+
+    def _refresh_move_history(self) -> None:
+        history_widget = getattr(self, "_move_history", None)
+        if history_widget is None:
+            return
+        lichess_game = getattr(self, "_latest_lichess_game", None)
+        if (
+            lichess_game is not None
+            and lichess_game.game_id == getattr(self, "_lichess_game_id", None)
+        ):
+            try:
+                history = LegalGame.san_history_from_history(
+                    lichess_game.initial_fen,
+                    lichess_game.state.moves,
+                )
+            except ValueError as error:
+                text = f"Move history unavailable: {error}"
+            else:
+                text = _format_san_move_history(
+                    history,
+                    continuous=CameraWindow._move_history_is_continuous(self),
+                )
+        elif getattr(self, "_game_mode", "diagnostic") == "offline-game":
+            text = _format_san_move_history(
+                self._legal_game.san_history,
+                continuous=CameraWindow._move_history_is_continuous(self),
+            )
+        else:
+            text = ""
+        display = text or "No moves recorded."
+        if history_widget.toPlainText() == display:
+            return
+        history_widget.setPlainText(display)
+        scrollbar = history_widget.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def _move_history_is_continuous(self) -> bool:
+        toggle = getattr(self, "_move_history_continuous", None)
+        return toggle is not None and toggle.isChecked()
+
+    def _move_history_layout_changed(self, continuous: bool) -> None:
+        self._settings.setValue(
+            _MOVE_HISTORY_CONTINUOUS_SETTING,
+            continuous,
+        )
+        self._settings.sync()
+        CameraWindow._refresh_move_history(self)
+
+    def _fit_physical_board_width(self) -> None:
+        board = getattr(self, "_board_widget", None)
+        if board is None:
+            return
+        square_size = max(board.minimumWidth(), board.height())
+        if board.width() != square_size:
+            board.setFixedWidth(square_size)
 
     def _update_projected_turn_indicator(self) -> None:
         lichess_controller = getattr(
@@ -12093,6 +12218,7 @@ class CameraWindow(QMainWindow):
     def resizeEvent(self, event: QResizeEvent) -> None:
         self._update_preview()
         super().resizeEvent(event)
+        QTimer.singleShot(0, self._fit_physical_board_width)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_Q):

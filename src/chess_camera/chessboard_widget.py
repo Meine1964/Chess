@@ -45,11 +45,13 @@ def square_at_position(
     position: QPointF,
     width: int,
     height: int,
+    *,
+    left_aligned: bool = False,
 ) -> tuple[int, int] | None:
     board_size = min(width, height)
     if board_size <= 0:
         return None
-    left = (width - board_size) / 2
+    left = 0.0 if left_aligned else (width - board_size) / 2
     top = (height - board_size) / 2
     local_x = position.x() - left
     local_y = position.y() - top
@@ -81,6 +83,7 @@ class ChessboardWidget(QWidget):
         self._pieces: Position = {}
         self._piece_renderers: dict[PieceCode, QSvgRenderer] = {}
         self._piece_pixmaps: dict[tuple[PieceCode, int, float], QPixmap] = {}
+        self._left_aligned = False
         self.setMinimumSize(320, 320)
         self.setSizePolicy(
             QSizePolicy.Policy.Expanding,
@@ -122,6 +125,12 @@ class ChessboardWidget(QWidget):
     @property
     def flipped(self) -> bool:
         return self._flipped
+
+    def set_left_aligned(self, enabled: bool) -> None:
+        if enabled == self._left_aligned:
+            return
+        self._left_aligned = enabled
+        self.update()
 
     def _request_flip(self) -> None:
         self.flip_requested.emit(self._flip_action.isChecked())
@@ -291,7 +300,7 @@ class ChessboardWidget(QWidget):
         board_size = min(pixmap.width(), pixmap.height())
         return pixmap.copy(
             QRect(
-                (pixmap.width() - board_size) // 2,
+                0 if self._left_aligned else (pixmap.width() - board_size) // 2,
                 (pixmap.height() - board_size) // 2,
                 board_size,
                 board_size,
@@ -326,6 +335,7 @@ class ChessboardWidget(QWidget):
                 event.position(),
                 self.width(),
                 self.height(),
+                left_aligned=self._left_aligned,
             )
             if square is not None:
                 signal = (
@@ -344,7 +354,7 @@ class ChessboardWidget(QWidget):
         painter.fillRect(self.rect(), QColor("#262421"))
 
         board_size = min(self.width(), self.height())
-        left = (self.width() - board_size) / 2
+        left = 0.0 if self._left_aligned else (self.width() - board_size) / 2
         top = (self.height() - board_size) / 2
         square_size = board_size / 8
         for view_row in range(8):

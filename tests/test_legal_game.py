@@ -192,6 +192,38 @@ def test_apply_and_rollback_legal_move() -> None:
     assert rolled_back.position == standard_position()
 
 
+def test_san_history_tracks_applied_and_rolled_back_moves() -> None:
+    game = LegalGame()
+    game.apply_move((6, 4), (4, 4))
+    game.apply_move((1, 4), (3, 4))
+    game.apply_move((7, 6), (5, 5))
+
+    assert tuple(
+        (move.move_number, move.turn, move.san)
+        for move in game.san_history
+    ) == (
+        (1, "white", "e4"),
+        (1, "black", "e5"),
+        (2, "white", "Nf3"),
+    )
+
+    game.rollback()
+
+    assert tuple(move.san for move in game.san_history) == ("e4", "e5")
+
+
+def test_san_history_from_uci_supports_black_to_move() -> None:
+    history = LegalGame.san_history_from_history(
+        "8/8/8/8/8/8/4k3/7K b - - 0 12",
+        ("e2f3",),
+    )
+
+    assert tuple(
+        (move.move_number, move.turn, move.san)
+        for move in history
+    ) == ((12, "black", "Kf3"),)
+
+
 def test_illegal_move_preserves_position() -> None:
     game = LegalGame()
     starting_fen = game.fen

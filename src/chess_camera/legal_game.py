@@ -41,6 +41,13 @@ class LegalMoveResult:
 
 
 @dataclass(frozen=True)
+class SanMove:
+    move_number: int
+    turn: Literal["white", "black"]
+    san: str
+
+
+@dataclass(frozen=True)
 class PhysicalSquareChange:
     square: Square
     before: PieceCode | None
@@ -79,6 +86,42 @@ class LegalGame:
         for chess_square, piece in self._board.piece_map().items():
             position[_ui_square(chess_square)] = _piece_code(piece.symbol())
         return position
+
+    @property
+    def san_history(self) -> tuple[SanMove, ...]:
+        board = self._board.root()
+        history: list[SanMove] = []
+        for move in self._board.move_stack:
+            history.append(
+                SanMove(
+                    board.fullmove_number,
+                    "white" if board.turn == chess.WHITE else "black",
+                    board.san(move),
+                )
+            )
+            board.push(move)
+        return tuple(history)
+
+    @staticmethod
+    def san_history_from_history(
+        initial_fen: str,
+        moves: tuple[str, ...],
+    ) -> tuple[SanMove, ...]:
+        board = chess.Board(
+            chess.STARTING_FEN if initial_fen == "startpos" else initial_fen
+        )
+        history: list[SanMove] = []
+        for uci in moves:
+            move = board.parse_uci(uci)
+            history.append(
+                SanMove(
+                    board.fullmove_number,
+                    "white" if board.turn == chess.WHITE else "black",
+                    board.san(move),
+                )
+            )
+            board.push(move)
+        return tuple(history)
 
     @property
     def legal_uci_moves(self) -> tuple[str, ...]:
