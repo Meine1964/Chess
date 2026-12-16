@@ -10,7 +10,7 @@ from typing import Literal, cast
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QByteArray, QSettings, QThread, QTimer, Qt
+from PySide6.QtCore import QByteArray, QSettings, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -1442,6 +1442,7 @@ class LichessAiGameDialog(QDialog):
 
 
 class CameraWindow(QMainWindow):
+
     def __init__(self, camera_selector: str | None) -> None:
         super().__init__()
         self._detector = BoardDetector()
@@ -3875,6 +3876,11 @@ class CameraWindow(QMainWindow):
                     and self._camera_geometry_ready
                     else None
                 ),
+                active_mapping=(
+                    None
+                    if self._calibration_result is None
+                    else self._calibration_result.mapping
+                ),
             )
         except (RuntimeError, ValueError) as error:
             self._projector_window.show_black()
@@ -5310,8 +5316,17 @@ class CameraWindow(QMainWindow):
         telemetry = getattr(self, "_live_gameplay_telemetry", None)
         if telemetry is None:
             return None
+        tracker = getattr(self, "_reference_move_tracker", None)
+        tracker_seconds = float(getattr(tracker, "last_observation_seconds", 0.0))
         if update.state in ("activity", "waiting-for-clear"):
-            telemetry.block_frame(at)
+            telemetry = CameraWindow._live_gameplay_frame(self, at)
+            if telemetry is not None:
+                telemetry.tracker_update(
+                    update.state, at=at, seconds=tracker_seconds,
+                    decision_details=update.decision_details,
+                    message=update.message,
+                )
+                telemetry.block_frame(at)
             return None
         if update.state in (
             "uninitialized", "illegal-removal", "illegal-relocation",
@@ -5320,12 +5335,18 @@ class CameraWindow(QMainWindow):
             telemetry.discard()
             return None
         telemetry = CameraWindow._live_gameplay_frame(self, at)
-        if telemetry is not None and update.state != "settling":
-            telemetry.verification(
-                occupancy_used=update.occupancy_head_used,
-                colour_digest=update.colour_model_digest,
-                uncertain_colour=update.uncertain_colour_predictions,
+        if telemetry is not None:
+            telemetry.tracker_update(
+                update.state, at=at, seconds=tracker_seconds,
+                decision_details=update.decision_details,
+                message=update.message,
             )
+            if update.state != "settling":
+                telemetry.verification(
+                    occupancy_used=update.occupancy_head_used,
+                    colour_digest=update.colour_model_digest,
+                    uncertain_colour=update.uncertain_colour_predictions,
+                )
         return telemetry
 
     def _update_occupancy(self) -> None:
@@ -5455,6 +5476,7 @@ class CameraWindow(QMainWindow):
             monotonic()
             if getattr(self, "_live_gameplay_telemetry", None) is not None else None
         )
+        occupancy_started = perf_counter()
         try:
             update = self._occupancy_detector.observe(
                 self._latest_frame,
@@ -5466,6 +5488,7 @@ class CameraWindow(QMainWindow):
                 f"Occupancy unavailable: {error}"
             )
             return
+        occupancy_seconds = perf_counter() - occupancy_started
         if (
             observed_at is not None
             and resync_game is None
@@ -5480,6 +5503,7 @@ class CameraWindow(QMainWindow):
         ):
             telemetry = CameraWindow._live_gameplay_frame(self, observed_at)
         if telemetry is not None:
+            telemetry.occupancy_processing(occupancy_seconds)
             telemetry.occupancy_prediction(self._occupancy_detector.latest_uncertain_predictions)
         if update.result is None:
             self._occupancy_status.setText(
@@ -5899,6 +5923,17 @@ class CameraWindow(QMainWindow):
                 tracker_update=update,
                 include_images=True,
             )
+            self._reference_move_tracker.set_reference(
+                self._latest_frame,
+                self._calibration_result.mapping.camera_grid,
+                self._board_quarter_turns,
+            )
+            self._persist_move_reference()
+            if telemetry is not None:
+                telemetry.discard(
+                    reason="illegal-correction-restored",
+                    at=monotonic(),
+                )
             if (
                 lichess_controller is not None
                 and lichess_controller.state == "correction"
@@ -5991,7 +6026,10 @@ class CameraWindow(QMainWindow):
                     )
                     return
                 if telemetry is not None:
-                    telemetry.accept(lichess_signature.kind, at=monotonic())
+                    telemetry.accept(
+                        lichess_signature.kind, at=monotonic(),
+                        uci=opponent_result.uci, san=opponent_result.san,
+                    )
                 self._board_widget.set_pieces(position_update.position)
                 self._board_widget.set_occupied_squares(
                     position_update.position
@@ -6139,8 +6177,6 @@ class CameraWindow(QMainWindow):
                 and local_signature.kind
                 in ("promotion", "capture-promotion")
             ):
-                if telemetry is not None:
-                    telemetry.pause(monotonic())
                 self._start_promotion_selection(update.move)
                 return
             try:
@@ -6211,8 +6247,6 @@ class CameraWindow(QMainWindow):
                     self._legal_game = offline_move_game
                     if telemetry is not None:
                         telemetry.adopt_offline_game(offline_move_game)
-                if telemetry is not None:
-                    telemetry.pause(monotonic())
                 self._start_promotion_selection(update.move)
                 return
             try:
@@ -6269,7 +6303,11 @@ class CameraWindow(QMainWindow):
             self._offline_turn_inference_pending = False
             self._pending_offline_games = None
         if telemetry is not None:
-            telemetry.accept(move_kind, at=monotonic())
+            telemetry.accept(
+                move_kind, at=monotonic(),
+                uci=None if legal_move is None else legal_move.uci,
+                san=None if legal_move is None else legal_move.san,
+            )
         self._board_widget.set_pieces(position_update.position)
         self._board_widget.set_occupied_squares(position_update.position)
         self._board_widget.set_illegal_source(None)
@@ -6374,6 +6412,9 @@ class CameraWindow(QMainWindow):
             self._latest_frame.copy(),
             quiet_probe_available=True,
         )
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.start_promotion_selection(monotonic())
         self._show_promotion_choices()
 
     def _update_promotion_selection(self) -> None:
@@ -6950,7 +6991,12 @@ class CameraWindow(QMainWindow):
         self._pending_promotion_selection = None
         telemetry = getattr(self, "_live_gameplay_telemetry", None)
         if telemetry is not None:
-            telemetry.accept("capture-promotion" if "x" in legal_move.san else "promotion", at=monotonic())
+            move_kind = "capture-promotion" if "x" in legal_move.san else "promotion"
+            telemetry.accept(
+                move_kind, at=monotonic(), uci=legal_move.uci, san=legal_move.san,
+            )
+        else:
+            move_kind = "capture-promotion" if "x" in legal_move.san else "promotion"
         CameraWindow._finish_offline_move(self, move, previous_position, legal_move)
 
     def _finish_offline_move(
@@ -7021,7 +7067,9 @@ class CameraWindow(QMainWindow):
             )
         if telemetry is not None and accepted_at is not None:
             if submitted:
-                telemetry.accept(move_kind, at=accepted_at)
+                telemetry.accept(
+                    move_kind, at=accepted_at, uci=result.uci, san=result.san,
+                )
             else:
                 telemetry.discard()
 
@@ -12074,6 +12122,9 @@ class CameraWindow(QMainWindow):
             self._settings.sync()
         if not self._lichess_layout_active:
             _save_window_placement(self, self._settings)
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.discard(reason="application-close")
         reader = getattr(self, "_browser_clock_reader", None)
         if reader is not None:
             reader.stop()

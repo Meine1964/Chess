@@ -990,6 +990,43 @@ def test_offline_selected_promotion_commits_selected_piece() -> None:
     window._offline_clock_move_accepted.assert_called_once_with()
 
 
+def test_promotion_selection_marks_camera_recognition_boundary(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    telemetry = MagicMock()
+    window = SimpleNamespace(
+        _latest_frame=np.zeros((100, 100, 3), dtype=np.uint8),
+        _calibration_result=SimpleNamespace(
+            mapping=SimpleNamespace(camera_grid=object())
+        ),
+        _board_quarter_turns=0,
+        _pending_promotion_selection=None,
+        _live_gameplay_telemetry=telemetry,
+        _show_promotion_choices=MagicMock(),
+        _fail_promotion_selection=MagicMock(),
+    )
+    monkeypatch.setattr(
+        "src.chess_camera.camera_app.promotion_choice_polygons",
+        lambda *_args: (),
+    )
+    monkeypatch.setattr(
+        "src.chess_camera.camera_app.validate_promotion_polygons",
+        lambda *_args: None,
+    )
+
+    CameraWindow._start_promotion_selection(
+        window,
+        ((1, 0), (0, 0)),
+    )
+
+    telemetry.start_promotion_selection.assert_called_once()
+    window._show_promotion_choices.assert_called_once_with()
+    assert window._pending_promotion_selection is not None
+
+
 def test_offline_mode_mismatch_is_preserved_for_explicit_recovery() -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -4942,6 +4979,57 @@ def test_compound_correction_restoration_commits_new_reference() -> None:
     tracker.commit_compound_correction_reference.assert_called_once_with()
     window._persist_move_reference.assert_called_once_with()
     board_widget.set_reconciliation_squares.assert_called_once_with(())
+    assert window._last_rejected_move is None
+
+
+def test_illegal_correction_restoration_refreshes_visual_reference() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    frame = object()
+    grid = object()
+    game = LegalGame()
+    tracker = MagicMock()
+    tracker.observe.return_value = ReferenceTrackerUpdate(
+        "ambiguous",
+        None,
+        "Only a harmless placement residual remains.",
+        np.zeros((8, 8), dtype=np.float32),
+    )
+    tracker.rejected_move_is_restored.return_value = True
+    window = SimpleNamespace(
+        _latest_frame=frame,
+        _calibration_result=SimpleNamespace(
+            mapping=SimpleNamespace(camera_grid=grid)
+        ),
+        _pending_lichess_local_move=None,
+        _lichess_game_controller=None,
+        _piece_synchronizer=SimpleNamespace(position=game.position),
+        _legal_game=game,
+        _game_mode="offline-game",
+        _promotion_mode="auto-queen",
+        _reference_move_tracker=tracker,
+        _board_quarter_turns=0,
+        _occupancy_status=MagicMock(),
+        _last_runtime_tracker_state="ambiguous",
+        _record_runtime_diagnostic=MagicMock(),
+        _restore_pending_lichess_guidance_after_no_change=MagicMock(),
+        _last_rejected_move=((3, 2), (4, 3)),
+        _illegal_correction_last_projected_move=((3, 2), (4, 3)),
+        _illegal_correction_generation=4,
+        _board_widget=MagicMock(),
+        _piece_status=MagicMock(),
+        _lichess_sync_status=MagicMock(),
+        _persist_move_reference=MagicMock(),
+        _resume_board_edge_activity_indicator=MagicMock(),
+    )
+
+    CameraWindow._update_reference_move_tracking(window)
+
+    tracker.set_reference.assert_called_once_with(frame, grid, 0)
+    window._persist_move_reference.assert_called_once_with()
     assert window._last_rejected_move is None
 
 

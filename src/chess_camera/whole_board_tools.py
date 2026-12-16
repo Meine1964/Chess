@@ -7,9 +7,11 @@ import sys
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from math import ceil
 from pathlib import Path
 from random import randint
 from sqlite3 import Error as DatasetError
+from statistics import median
 from time import monotonic, time_ns
 from typing import TYPE_CHECKING, Any, Callable, Literal
 from uuid import uuid4
@@ -66,7 +68,13 @@ from .board_model_library import (
 from .chess_position import PieceCode, Position, Square, square_name, standard_position
 from .chessboard_widget import ChessboardWidget, square_at_position
 from .guidance_activity import BoardEdgeActivityDetector
-from .live_gameplay_telemetry import LiveGameplayTiming, query_live_gameplay
+from .legal_game import LegalGame
+from .live_gameplay_telemetry import (
+    LiveGameplayTelemetry,
+    LiveGameplayTiming,
+    query_offline_timing,
+    query_live_gameplay,
+)
 from .obstruction_ai import ObstructionAiModel, ObstructionResult, load_evaluated_obstruction_model
 from .obstruction_comparison import (
     ComparisonClip,
@@ -121,8 +129,6 @@ _BOARD_EVALUATION_MODELS.update({
     f"{design}-60e": f"{_BOARD_EVALUATION_MODELS[design]} (up to {EXTENDED_MAX_EPOCHS} epochs)"
     for design in EXTENDED_DESIGNS
 })
-
-
 def board_recipe_label(candidate: str) -> str:
     design, arm = candidate.rsplit("-", 1)
     return f"{_BOARD_EVALUATION_MODELS[design]} - {arm} jitter"
@@ -384,6 +390,7 @@ class ImageExplorer(QDialog):
         )
         self._training_mask: tuple[bool, ...] = ()
         self._verified_labels: dict[int, PieceCode | None] = {}
+        self._move_source: Square | None = None
         self._predictions: dict[str, tuple[int, ...]] = {}
         self._review_model: BoardPredictor | None = None
         self._obstruction_predictions: dict[str, ObstructionResult] = {}
@@ -397,8 +404,10 @@ class ImageExplorer(QDialog):
         self._board = ChessboardWidget()
         self._board.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._board.customContextMenuRequested.connect(self._show_square_menu)
+        self._board.square_clicked.connect(self._board_square_clicked)
         self._board.setToolTip(
-            "Right-click a square to confirm or change its label, or edit training inclusion."
+            "Left-click a piece and legal destination to move it. Right-click a square "
+            "to confirm or change its label, or edit training inclusion."
         )
         self._image = _CapturePhoto()
         self._image.setMinimumWidth(self._board.minimumWidth())
@@ -411,6 +420,8 @@ class ImageExplorer(QDialog):
         self._scan_status.setWordWrap(True)
         self._disagreement_status = QLabel()
         self._disagreement_status.setWordWrap(True)
+        self._move_status = QLabel()
+        self._move_status.setWordWrap(True)
         self._details = QLabel()
         self._details.setTextFormat(Qt.TextFormat.PlainText)
         self._details.setWordWrap(True)
@@ -419,6 +430,7 @@ class ImageExplorer(QDialog):
         )
         self._fen = QLineEdit()
         self._fen.textEdited.connect(self._preview_position)
+        self._fen.textEdited.connect(self._clear_move_selection)
         self._fen.textEdited.connect(self._update_edit_state)
         self._fen.editingFinished.connect(self._save_labels)
         self._obstruction_choice = QComboBox()
@@ -527,6 +539,7 @@ class ImageExplorer(QDialog):
         layout.addLayout(filters)
         layout.addWidget(self._scan_status)
         layout.addWidget(self._disagreement_status)
+        layout.addWidget(self._move_status)
         if task == "obstruction":
             self._board.hide()
         layout.addLayout(panels, 1)
@@ -884,6 +897,8 @@ class ImageExplorer(QDialog):
         self._property_error = ""
         self._training_mask = ()
         self._verified_labels = {}
+        self._clear_move_selection()
+        self._move_status.clear()
         self._board.set_reconciliation_squares(())
         self._disagreement_status.clear()
         self._update_unlabelled_navigation()
@@ -997,6 +1012,137 @@ class ImageExplorer(QDialog):
             ).triggered.connect(lambda: self._set_square_inclusion(index, not included))
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(self._board.mapToGlobal(point))
+
+    def _clear_move_selection(self, _value: str | None = None) -> None:
+        self._move_source = None
+        self._board.set_selected_square(None)
+
+    @staticmethod
+    def _assumed_castling_rights(position: Position) -> str:
+        rights = ""
+        if position.get((7, 4)) == "K":
+            if position.get((7, 7)) == "R":
+                rights += "K"
+            if position.get((7, 0)) == "R":
+                rights += "Q"
+        if position.get((0, 4)) == "k":
+            if position.get((0, 7)) == "r":
+                rights += "k"
+            if position.get((0, 0)) == "r":
+                rights += "q"
+        return rights or "-"
+
+    @staticmethod
+    def _assumed_en_passant_targets(position: Position, source: Square) -> tuple[str, ...]:
+        piece = position.get(source)
+        if piece not in ("P", "p"):
+            return ()
+        row, column = source
+        pawn_row = 3 if piece == "P" else 4
+        opponent = "p" if piece == "P" else "P"
+        target_row = 2 if piece == "P" else 5
+        if row != pawn_row:
+            return ()
+        return tuple(
+            square_name((target_row, adjacent_column))
+            for adjacent_column in (column - 1, column + 1)
+            if (
+                0 <= adjacent_column < 8
+                and position.get((row, adjacent_column)) == opponent
+                and (target_row, adjacent_column) not in position
+            )
+        )
+
+    @classmethod
+    def _legal_games_for_source(
+        cls, position: Position, source: Square,
+    ) -> tuple[LegalGame, ...]:
+        piece = position.get(source)
+        if piece is None:
+            return ()
+        turn = "w" if piece.isupper() else "b"
+        placement = fen_piece_placement(position)
+        rights = cls._assumed_castling_rights(position)
+        targets = ("-", *cls._assumed_en_passant_targets(position, source))
+        games = tuple(
+            LegalGame(f"{placement} {turn} {rights} {target} 0 1")
+            for target in targets
+        )
+        return tuple(game for game in games if game.legal_destinations(source))
+
+    def _board_square_clicked(self, row: int, column: int) -> None:
+        if not self._captures or self._captures[self._index].task != "board":
+            return
+        square = (row, column)
+        try:
+            position = parse_fen_piece_placement(self._fen.text().strip())
+            source = self._move_source
+            if source is not None:
+                games = self._legal_games_for_source(position, source)
+                if not games:
+                    self._clear_move_selection()
+                    self._move_status.setText("The selected piece no longer has a legal move.")
+                    return
+                if square == source:
+                    self._clear_move_selection()
+                    self._move_status.setText("Piece deselected.")
+                    return
+                game = next(
+                    (
+                        candidate for candidate in games
+                        if square in candidate.legal_destinations(source)
+                    ),
+                    None,
+                )
+                if game is not None:
+                    result = game.apply_move(source, square)
+                    fen = fen_piece_placement(result.position)
+                    self._fen.setText(fen)
+                    for changed in position.keys() | result.position.keys():
+                        if position.get(changed) != result.position.get(changed):
+                            self._verified_labels[changed[0] * 8 + changed[1]] = (
+                                result.position.get(changed)
+                            )
+                    self._preview_position(fen)
+                    self._save_labels()
+                    self._clear_move_selection()
+                    self._move_status.setText(
+                        f"Moved {square_name(source)}-{square_name(square)}."
+                    )
+                    return
+                piece = position.get(square)
+                source_piece = position.get(source)
+                if (
+                    piece is not None
+                    and source_piece is not None
+                    and piece.isupper() == source_piece.isupper()
+                    and self._legal_games_for_source(position, square)
+                ):
+                    self._move_source = square
+                    self._board.set_selected_square(square)
+                    self._move_status.setText(
+                        f"Selected {square_name(square)}; click a legal destination."
+                    )
+                    return
+                self._move_status.setText(
+                    f"{square_name(source)}-{square_name(square)} is not legal. "
+                    "Choose another destination."
+                )
+                return
+            if not self._legal_games_for_source(position, square):
+                self._move_status.setText(
+                    f"No legal move starts from {square_name(square)}."
+                )
+                return
+        except ValueError as error:
+            self._clear_move_selection()
+            self._move_status.setText(f"Legal move unavailable: {error}")
+            return
+        self._move_source = square
+        self._board.set_selected_square(square)
+        self._move_status.setText(
+            f"Selected {square_name(square)}; click a legal destination."
+        )
 
     def _set_square_piece(self, square: Square, piece: PieceCode | None) -> None:
         try:
@@ -2248,6 +2394,113 @@ class _LibraryTable(QTableWidget):
         self.horizontalHeader().sectionResized.connect(lambda *_: self._resize_rows_timer.start(0))
 
 
+def _display_move(uci: str) -> str:
+    promotion = f"={uci[4].upper()}" if len(uci) == 5 else ""
+    return f"{uci[:2]}-{uci[2:4]}{promotion}"
+
+
+class _OfflineMoveTimingDialog(QDialog):
+    def __init__(self, tools: WholeBoardVisionTools) -> None:
+        super().__init__(tools.window)
+        self.setWindowTitle("Offline move timing report")
+        self.resize(1100, 600)
+        telemetry = getattr(tools.window, "_live_gameplay_telemetry", None)
+        if telemetry is None:
+            telemetry = tools.window._live_gameplay_telemetry = LiveGameplayTelemetry()
+        self._telemetry = telemetry
+        self._last_result: object = None
+        self._summary = QLabel()
+        self._summary.setWordWrap(True)
+        self._table = QTableWidget(0, 12)
+        self._table.setHorizontalHeaderLabels((
+            "#", "Result", "Move", "Active", "Recognition", "Selection",
+            "Total", "Frames", "Retries", "Path", "Tracker states", "Details",
+        ))
+        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._table.setWordWrap(True)
+        self._table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Timing is collected automatically during normal Offline play. "
+            "Unresolved rows are attempts that ended without an accepted move."
+        ))
+        layout.addWidget(self._summary)
+        layout.addWidget(self._table, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        self._timer = QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self._refresh)
+        self._timer.start()
+        self._refresh()
+
+    def _refresh(self) -> None:
+        game_id = self._telemetry.offline_game_id
+        selected_id, rows = query_offline_timing(
+            path=self._telemetry.path, game_id=game_id,
+        )
+        active = self._telemetry.active_offline_timing()
+        if not rows and active is None and game_id is not None:
+            selected_id, rows = query_offline_timing(path=self._telemetry.path)
+        displayed_rows = rows + (() if active is None else (active,))
+        result = (selected_id, displayed_rows)
+        if result == self._last_result:
+            return
+        self._last_result = result
+        accepted = [row for row in displayed_rows if row.outcome == "accepted"]
+        unresolved = sum(row.outcome == "unresolved" for row in displayed_rows)
+        durations = sorted(row.seconds for row in accepted)
+        median_text = "--" if not durations else f"{median(durations):.3f} s"
+        p95_text = (
+            "--" if not durations
+            else f"{durations[ceil(0.95 * len(durations)) - 1]:.3f} s"
+        )
+        session = "--" if selected_id is None else selected_id[:12]
+        self._summary.setText(
+            f"Session {session} | Accepted: {len(accepted)} | "
+            f"Median active: {median_text} | p95 active: {p95_text} | "
+            f"Unresolved: {unresolved} | Active unresolved: "
+            f"{'yes' if active is not None else 'no'}"
+        )
+        self._table.setRowCount(len(displayed_rows))
+        for index, row in enumerate(displayed_rows):
+            states = ", ".join(
+                f"{state} {count}" for state, count in sorted(row.state_counts.items())
+            ) or "--"
+            move = (
+                "--" if row.uci is None
+                else f"{row.san or row.move_kind} ({_display_move(row.uci)})"
+            )
+            details = row.last_message or row.end_reason or row.move_kind
+            values = (
+                str(index + 1), row.outcome.capitalize(), move,
+                f"{row.seconds:.3f} s",
+                (
+                    "--"
+                    if row.recognition_wall_seconds is None
+                    else f"{row.recognition_wall_seconds:.3f} s"
+                ),
+                (
+                    "--"
+                    if row.promotion_selection_seconds is None
+                    else f"{row.promotion_selection_seconds:.3f} s"
+                ),
+                "--" if row.wall_seconds is None else f"{row.wall_seconds:.3f} s",
+                str(row.eligible_frames), str(row.verification_retries),
+                "AI" if row.occupancy_used or row.colour_used else "Geometry",
+                states, details,
+            )
+            for column, value in enumerate(values):
+                self._table.setItem(index, column, _library_item(value))
+        self._table.resizeRowsToContents()
+
+
 class _BoardLibraryDialog(QDialog):
     _TIMING_COLUMN = 6
     _TIMING_DEFINITION = "Benchmark time per board, not move acceptance. 95% took no longer than p95."
@@ -3241,6 +3494,13 @@ class WholeBoardVisionTools:
         finally:
             dialog.deleteLater()
 
+    def show_offline_move_timing(self) -> None:
+        dialog = _OfflineMoveTimingDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def show_obstruction_evaluation(self) -> None:
         dialog = _ObstructionLibraryDialog(self)
         try:
@@ -3524,6 +3784,9 @@ def install_vision_tools(window: "CameraWindow") -> WholeBoardVisionTools:
     models = menu.addMenu("Train and evaluate models")
     models.addAction("Board Recognition evaluation...").triggered.connect(tools.show_board_evaluation)
     models.addAction("Obstruction AI evaluation...").triggered.connect(tools.show_obstruction_evaluation)
+    menu.addAction("Offline move timing report...").triggered.connect(
+        tools.show_offline_move_timing
+    )
     menu.addSeparator()
     menu.addAction("Select board and piece set...").triggered.connect(
         tools.select_equipment

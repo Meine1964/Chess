@@ -1046,6 +1046,7 @@ def test_main_commands_are_available_from_menus(
         "Review obstruction comparison...",
         None,
         "Train and evaluate models",
+        "Offline move timing report...",
         None,
         "Select board and piece set...",
         "Collect gameplay occupation images",

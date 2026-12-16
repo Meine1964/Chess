@@ -515,6 +515,23 @@ maximized state when reopened.
 The board and captured image get equal-width panes, including when maximized.
 The photo retains its aspect ratio and scales to fit its pane.
 
+On the board Explorer, a left click on a piece with at least one legal move
+selects it and a second left click executes a legal destination. Because stored
+captures contain piece placement rather than complete game state, the selected
+piece's colour is treated as the side to move. A king and same-colour rook on
+their original squares are assumed to retain the corresponding castling right;
+normal path, check, and attacked-square restrictions still apply. An opposing
+pawn adjacent to a selected pawn on its fifth rank may be treated as having
+just advanced two squares, allowing either otherwise-legal en passant capture
+that the placement supports. Legality otherwise includes king safety, captures,
+and check restrictions. Promotion defaults to a queen. Clicking the selected
+source again cancels the selection; an illegal destination leaves the source
+selected and the position unchanged. A successful move updates the FEN piece
+placement, marks every changed label as manually verified, and uses the same
+automatic save path as right-click square edits. Navigating to another capture
+or editing the FEN clears any pending source selection. Right-click label and
+training-inclusion editing remains available.
+
 The board Explorer offers **All images**, **Unverified AI disagreements**,
 and **All AI disagreements**. Selecting a disagreement filter checks saved
 images using the newest evaluated Board Recognition library run, without a live

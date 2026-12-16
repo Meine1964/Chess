@@ -1,3 +1,5 @@
+import json
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,7 +10,11 @@ from src.chess_camera.board_recognition import BoardProbabilities, BoardRecognit
 from src.chess_camera.camera_app import CameraWindow
 from src.chess_camera.chess_position import standard_position
 from src.chess_camera.legal_game import LegalGame
-from src.chess_camera.live_gameplay_telemetry import LiveGameplayTelemetry, query_live_gameplay
+from src.chess_camera.live_gameplay_telemetry import (
+    LiveGameplayTelemetry,
+    query_live_gameplay,
+    query_offline_timing,
+)
 from src.chess_camera.reference_move_tracker import ReferenceMoveTracker, ReferenceTrackerUpdate
 
 
@@ -113,6 +119,143 @@ def test_only_independently_reviewed_moves_enter_error_denominator(tmp_path):
     summary = query_live_gameplay("model", path=telemetry.path)
     assert (summary.reviewed_moves, summary.missed_moves, summary.wrong_acceptances) == (3, 1, 1)
     assert summary.ai.accepted_moves == summary.skipped.accepted_moves == 0
+
+
+def test_existing_telemetry_schema_migrates_without_losing_rows(tmp_path):
+    path = tmp_path / "measurements.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.execute("""
+            CREATE TABLE accepted_moves (
+                model_digest TEXT, mode TEXT, game_id TEXT, move_kind TEXT,
+                recorded_at TEXT, seconds REAL, eligible_frames INTEGER,
+                occupancy_used INTEGER, colour_used INTEGER, uncertain_occupancy INTEGER,
+                uncertain_colour INTEGER, verification_retries INTEGER
+            )
+        """)
+        connection.execute(
+            "INSERT INTO accepted_moves VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("old", "offline", "game", "ordinary", "2026-01-01", 1.0, 3, 0, 0, 0, 0, 0),
+        )
+    telemetry = LiveGameplayTelemetry(path)
+    telemetry.frame(
+        model_digest="new", mode="offline", game=LegalGame(),
+        position=standard_position(), frame=object(), at=1,
+    )
+    telemetry.accept("ordinary", at=2, uci="e2e4", san="e4")
+
+    with sqlite3.connect(path) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            "SELECT model_digest, uci, san, state_counts, "
+            "recognition_wall_seconds, promotion_selection_seconds "
+            "FROM accepted_moves ORDER BY rowid"
+        ).fetchall()
+    assert tuple(rows[0]) == ("old", None, None, "{}", None, None)
+    assert tuple(rows[1]) == ("new", "e2e4", "e4", "{}", 1.0, None)
+
+
+def test_profile_records_wall_active_state_and_move_identity(tmp_path):
+    telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
+    game = LegalGame()
+    first_frame = object()
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=first_frame, at=1,
+    )
+    telemetry.tracker_update("activity", at=1, seconds=0.01)
+    telemetry.block_frame(1)
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=object(), at=2,
+    )
+    telemetry.tracker_update(
+        "candidate", at=2, seconds=0.02,
+        decision_details={"verification": "geometry-only", "uci": "e2e4"},
+    )
+    telemetry.verification()
+    telemetry.occupancy_processing(0.03)
+    telemetry.accept("ordinary", at=2.5, uci="e2e4", san="e4")
+
+    game_id, rows = query_offline_timing(path=telemetry.path)
+    assert game_id == telemetry.offline_game_id
+    assert len(rows) == 1
+    timing = rows[0]
+    assert (timing.uci, timing.san) == ("e2e4", "e4")
+    assert timing.seconds == 0.5
+    assert timing.wall_seconds == 1.5
+    assert timing.recognition_wall_seconds == 1.5
+    assert timing.promotion_selection_seconds is None
+    assert timing.eligible_frames == 1
+    assert timing.state_counts == {"activity": 1, "candidate": 1}
+    with sqlite3.connect(telemetry.path) as connection:
+        details = connection.execute(
+            "SELECT decision_details FROM accepted_moves"
+        ).fetchone()[0]
+    assert json.loads(details) == {"uci": "e2e4", "verification": "geometry-only"}
+
+
+def test_promotion_timing_separates_recognition_from_piece_selection(tmp_path):
+    telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
+    game = LegalGame("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=object(), at=1,
+    )
+    telemetry.tracker_update("candidate", at=1, seconds=0.01)
+    telemetry.start_promotion_selection(3)
+    telemetry.accept("promotion", at=10, uci="a7a8q", san="a8=Q")
+
+    _game_id, rows = query_offline_timing(path=telemetry.path)
+    assert len(rows) == 1
+    timing = rows[0]
+    assert timing.seconds == 2
+    assert timing.wall_seconds == 9
+    assert timing.recognition_wall_seconds == 2
+    assert timing.promotion_selection_seconds == 7
+
+
+def test_unresolved_attempt_is_persisted_once_but_settling_noise_is_not(tmp_path):
+    telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
+    game = LegalGame()
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=object(), at=1,
+    )
+    telemetry.tracker_update(
+        "pending-castling", at=1, seconds=0.02,
+        message="Waiting for castling evidence.",
+    )
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=object(), at=2,
+    )
+    telemetry.tracker_update("ambiguous", at=2, seconds=0.03)
+    active = telemetry.active_offline_timing(at=3)
+    assert active is not None
+    assert active.outcome == "active"
+    assert active.seconds == active.wall_seconds == 2
+    assert active.last_message == "Waiting for castling evidence."
+    telemetry.discard(reason="returned-to-watching", at=5)
+    telemetry.discard(reason="duplicate", at=6)
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=object(), at=7,
+    )
+    telemetry.tracker_update("settling", at=7, seconds=0.01)
+    telemetry.discard(reason="returned-to-watching", at=8)
+
+    game_id, rows = query_offline_timing(path=telemetry.path)
+    assert game_id == telemetry.offline_game_id
+    assert len(rows) == 1
+    timing = rows[0]
+    assert timing.outcome == "unresolved"
+    assert timing.end_reason == "returned-to-watching"
+    assert timing.last_message == "Waiting for castling evidence."
+    assert timing.seconds == timing.wall_seconds == 4
+    assert timing.recognition_wall_seconds == 4
+    assert timing.promotion_selection_seconds is None
+    assert timing.eligible_frames == 2
+    assert timing.state_counts == {"pending-castling": 1, "ambiguous": 1}
 
 
 def test_tracker_uses_same_predictor_as_occupancy_after_selection(monkeypatch):

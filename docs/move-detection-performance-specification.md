@@ -449,3 +449,101 @@ all crop-based inference paths have been removed.
 The Offline correction-blackout path is covered by automated regressions for
 a complete starting setup and a partial setup.
 Physical camera/projector verification remains pending.
+
+## 8. Stage 5: Passive per-move profiling
+
+### 8.1 Persistent per-move profile
+
+Every accepted camera-recognized Offline or Lichess move shall retain the
+existing active eligible-recognition time and additionally record:
+
+- UCI and SAN identity;
+- total wall time from the first observed tracker activity through local
+  acceptance;
+- recognition wall time from the first observed tracker activity until the
+  camera has recognized a promotion relocation and opens piece selection;
+- promotion-selection time from that recognition boundary through final local
+  acceptance;
+- eligible fresh-frame count and verification retries;
+- tracker-state observation counts and elapsed time by state;
+- cumulative reference-tracker and Board Recognition processing time;
+- occupancy and colour-head usage and uncertainty counts;
+- the final recognition decision details.
+
+The SQLite schema shall migrate existing databases in place. Historical rows
+remain queryable with unavailable new fields left null or empty. Writes shall
+name columns explicitly so future additive migrations cannot misalign values.
+Telemetry failures remain observational: report them through the existing
+logger and never reject or delay a move.
+
+### 8.2 Unresolved Offline attempts
+
+Passive profiling shall also retain an Offline recognition attempt when
+tracker evidence entered an unresolved recognition state and was then
+abandoned, replaced, reset, or returned to watching without acceptance.
+Relevant states include ambiguous, candidate, pending capture, pending
+castling, pending en passant, and waiting for clear. Activity, settling, and
+ordinary unchanged-board observations alone shall not create unresolved rows.
+
+An unresolved row shall include the game session, end reason, active and wall
+time, eligible frames, tracker-state counts and durations, processing totals,
+model usage and uncertainty, decision details, and the last tracker message.
+Persistence remains observational and must not alter tracker decisions,
+projector behavior, clocks, or move acceptance.
+
+### 8.3 Offline timing report
+
+**Tools > Offline move timing report...** opens an automatically refreshing
+report for the current Offline game, or the latest recorded Offline game when
+no current game has data. No benchmark, fixed sequence, expected move, start
+button, countdown, or separate gameplay mode is required.
+
+The report combines accepted moves and unresolved attempts in recording order.
+Accepted rows show UCI/SAN, move kind, active time, recognition wall time,
+promotion-selection time, total wall time, eligible frames, verification
+retries, geometry/AI path, and tracker-state counts. For non-promotion and
+historical rows, recognition wall time defaults to the available total wall
+time and promotion-selection time is unavailable. Unresolved rows show their
+end reason and last tracker message with the same available timing and state
+evidence. A summary reports accepted count, median and p95 active latency, and
+unresolved count. The current in-memory unresolved attempt shall be shown while
+it is still active, but is not part of persisted totals until it ends.
+Application shutdown ends and persists such an active attempt.
+
+Passive observation can measure accepted-move latency and expose unresolved
+recognition work. It cannot independently identify a physically executed move
+that produced no relevant tracker evidence, nor prove that an accepted move
+was physically correct. Miss and wrong-acceptance rates therefore require a
+separate declared or reviewed source of truth and are not claimed by this
+report.
+
+### 8.4 Acceptance criteria
+
+1. An existing telemetry database migrates without losing historical rows.
+2. Newly accepted moves retain UCI/SAN and the available stage breakdown.
+3. Tracker activity, blocked intervals, and eligible recognition contribute to
+   wall and active time according to their distinct definitions.
+4. An unresolved special-move or ambiguous attempt is persisted once when it
+   ends without acceptance; ordinary watching and activity noise are not.
+5. The report combines current-game accepted and unresolved rows without
+   requiring operator declarations or changing normal Offline gameplay.
+6. Profiling does not change move-recognition decisions, gameplay model
+   selection, clocks, projection, or normal move persistence.
+7. Promotion reports separate camera recognition latency from operator
+   piece-selection latency while preserving total wall time.
+
+### 8.5 Implementation status
+
+Implemented. Detailed accepted moves and unresolved Offline attempts are
+persisted automatically, and **Tools > Offline move timing report...** combines
+them by game with accepted latency statistics. Promotion rows retain total
+wall time while reporting camera recognition wall time and operator
+piece-selection time separately. Existing databases migrate additively. The
+former guided fixed-sequence benchmark, its menu action, lifecycle tags, fixed
+protocol, timing controls, and camera-acceptance signal have been removed.
+
+Focused validation covers legacy-schema migration, detailed accepted and
+promotion timing, single-write unresolved special-move evidence, suppression
+of settling-only noise, report rendering, and existing tracker and whole-board
+behavior. All 132 tests in the directly affected tracker, telemetry, and
+whole-board vision modules pass.

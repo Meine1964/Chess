@@ -1205,6 +1205,7 @@ def test_adaptive_calibration_uses_live_verified_grid_for_failure_reason() -> No
     from src.chess_camera.camera_app import CameraWindow
 
     grid = _detection().grid_points
+    mapping = SimpleNamespace(camera_grid=grid)
     geometry = SimpleNamespace(width=lambda: 1280, height=lambda: 720)
     window = SimpleNamespace(
         _latest_frame=np.zeros((120, 120, 3), dtype=np.uint8),
@@ -1216,9 +1217,7 @@ def test_adaptive_calibration_uses_live_verified_grid_for_failure_reason() -> No
         _screens=[SimpleNamespace(geometry=lambda: geometry)],
         _record_runtime_diagnostic=MagicMock(),
         _calibrator=MagicMock(),
-        _calibration_result=SimpleNamespace(
-            mapping=SimpleNamespace(camera_grid=grid)
-        ),
+        _calibration_result=SimpleNamespace(mapping=mapping),
         _camera_geometry_ready=True,
     )
 
@@ -1233,6 +1232,53 @@ def test_adaptive_calibration_uses_live_verified_grid_for_failure_reason() -> No
         720,
         completion_stage="pattern-only",
         verified_camera_grid=grid,
+        active_mapping=mapping,
+    )
+
+
+def test_adaptive_discovery_falls_back_to_mapping_remapped_for_moved_board() -> None:
+    from unittest.mock import MagicMock
+
+    original = _detection()
+    moved = _detection(left=20, top=20, right=100, bottom=100)
+    homography = np.asarray(
+        [[1.0, 0.0, 100.0], [0.0, 1.0, 100.0], [0.0, 0.0, 1.0]],
+        dtype=np.float32,
+    )
+    seed = MappingResult(
+        camera_grid=original.grid_points,
+        projector_grid=original.grid_points + 100,
+        camera_to_projector_homography=homography,
+        coverage_ratio=1.0,
+        decoded_ratio=1.0,
+        inlier_ratio=1.0,
+        rms_error=0.5,
+        maximum_error=1.0,
+    )
+    controller = ProjectorCalibrationController(MagicMock(), MagicMock())
+    controller._adaptive_cropped_mode = True
+    controller._active_mapping_seed = seed
+    controller._detection = moved
+    controller._projector_size = (1280, 720)
+    controller._step_index = 1
+    controller._progress_total = 2
+    scheduled: list[Callable[[], None]] = []
+    controller._schedule = lambda _delay, callback: scheduled.append(callback)
+
+    used = controller._use_active_mapping_seed(
+        CodedMarkerSupportError("Only one marker was visible.")
+    )
+
+    assert used is True
+    assert controller._adaptive_rough_mapping is not None
+    np.testing.assert_allclose(
+        controller._adaptive_rough_mapping.camera_grid,
+        moved.grid_points,
+    )
+    assert controller._step_index == 2
+    assert len(scheduled) == 1
+    assert controller.diagnostic_details["coded_discovery_fallback"] == (
+        "Only one marker was visible."
     )
 
 

@@ -24,6 +24,19 @@ populated complementary-coded calibration methods unchanged.
    validation in Full calibration. If a new automatic attempt is needed,
    alternate between two marker placements so that a marker split by a
    light/dark square boundary is not always projected in the same place.
+   When a previously active mapping for the same selected camera and
+   projector is available, a coded-discovery fit failure may instead remap
+   that mapping from its saved camera grid to the freshly detected board grid
+   and use it only as the rough discovery seed. This fallback is specifically
+   for board movement: it shall require a fresh projector-black board
+   detection, validate that the remapped projector grid remains on the
+   selected projector, and record the rejected coded-discovery reason.
+   Gray-code and Full calibration shall continue with their normal dense
+   measurement and validation stages; the seed never substitutes for those
+   stages. Pattern-only calibration may complete from the remapped active
+   mapping and shall return to the normal alignment monitor for subsequent
+   live verification. Without an active mapping, or when remapping is invalid,
+   retain the coded-discovery failure.
 6. Transform the board into projector coordinates and create a convex mask
    expanded by half the median projected square size.
 7. Project every normal and inverse Gray-code image only inside that expanded
@@ -42,7 +55,8 @@ populated complementary-coded calibration methods unchanged.
 - Marker detection and rough-homography fitting shall occur while the
   projector is black. A failed rough fit shall report the underlying
   calibration error and end the attempt rather than repeatedly flashing the
-  discovery pattern.
+  discovery pattern, except when the active-mapping board-movement fallback
+  above supplies the rough seed within the same attempt.
 - Projector-black reference capture may continue to average the existing
   number of frames because it does not disturb nearby players.
 - Cropped Gray-code capture shall be transition-synchronized rather than use a
@@ -614,6 +628,12 @@ failures (stale coded frames in the first Gray-code capture) awaits a
 hardware retest.
 
 Automated tests cover magnified marker decoding and staggered retries.
+The moved-board active-mapping fallback is implemented and automated-test
+validated: coded discovery is attempted normally, an unreliable fit can remap
+the active mapping to a fresh black-frame board grid, and the resulting seed
+continues through the selected calibration stage. Full calibration still
+performs dense Gray-code measurement and validation. Hardware confirmation
+with a deliberately moved populated board remains pending.
 Replaying the captured marker frames that previously failed reaches Gray
 code and passes dot validation with simulated later frames. Live hardware
 confirmation remains separate from that replay.

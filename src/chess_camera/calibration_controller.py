@@ -189,6 +189,8 @@ class ProjectorCalibrationController(QObject):
         self._adaptive_attempt = 0
         self._adaptive_attempt_failures: list[str] = []
         self._verified_camera_grid: FloatArray | None = None
+        self._active_mapping_seed: MappingResult | None = None
+        self._adaptive_discovery_fallback: str | None = None
         self._failure_kind = FAILURE_UNRELIABLE
         self._adaptive_black_color: ImageArray | None = None
         self._adaptive_empty_squares: NDArray[np.bool_] | None = None
@@ -330,6 +332,10 @@ class ProjectorCalibrationController(QObject):
             details["previous_attempt_failures"] = list(
                 self._adaptive_attempt_failures
             )
+        if self._adaptive_discovery_fallback is not None:
+            details["coded_discovery_fallback"] = (
+                self._adaptive_discovery_fallback
+            )
         return details
 
     def start(self, projector_width: int, projector_height: int) -> None:
@@ -459,6 +465,7 @@ class ProjectorCalibrationController(QObject):
             "pattern-only", "gray-code", "full"
         ] = "full",
         verified_camera_grid: FloatArray | None = None,
+        active_mapping: MappingResult | None = None,
     ) -> None:
         if self._active:
             raise RuntimeError("Projector calibration is already active.")
@@ -471,6 +478,15 @@ class ProjectorCalibrationController(QObject):
             raise ValueError(
                 "Verified camera grid must be a finite 9x9x2 array."
             )
+        if active_mapping is not None and (
+            active_mapping.camera_grid.shape != (9, 9, 2)
+            or active_mapping.projector_grid.shape != (9, 9, 2)
+            or not np.all(np.isfinite(active_mapping.camera_grid))
+            or not np.all(np.isfinite(active_mapping.projector_grid))
+        ):
+            raise ValueError(
+                "Active mapping grids must be finite 9x9x2 arrays."
+            )
 
         self._adaptive_completion_stage = completion_stage
         self._adaptive_attempt = 1
@@ -480,6 +496,7 @@ class ProjectorCalibrationController(QObject):
             if verified_camera_grid is None
             else verified_camera_grid.astype(np.float32, copy=True)
         )
+        self._active_mapping_seed = active_mapping
         self._start_adaptive_attempt(projector_width, projector_height)
 
     def _start_adaptive_attempt(
@@ -506,6 +523,7 @@ class ProjectorCalibrationController(QObject):
         self._adaptive_phase = "discovery"
         self._adaptive_rough_mapping = None
         self._adaptive_discovery_candidate = None
+        self._adaptive_discovery_fallback = None
         self._adaptive_projector_mask = None
         self._adaptive_previous_gray = None
         self._adaptive_candidate_gray = None
@@ -1194,6 +1212,8 @@ class ProjectorCalibrationController(QObject):
             self._captures["coded"] = candidate
             if isinstance(error, BoardLatticeHiddenError):
                 self._lattice_hidden = error
+            if self._use_active_mapping_seed(error):
+                return
             self._fail(
                 f"Coded discovery failed: {error}",
                 _failure_kind_for(error),
@@ -1210,6 +1230,34 @@ class ProjectorCalibrationController(QObject):
             self._progress_total,
         )
         self._schedule(0, self._advance_capture)
+
+    def _use_active_mapping_seed(self, discovery_error: Exception) -> bool:
+        seed = self._active_mapping_seed
+        detection = self._detection
+        if seed is None or detection is None:
+            return False
+        try:
+            mapping = remap_projector_mapping(
+                seed,
+                detection.grid_points,
+                self._projector_size,
+            )
+        except (CalibrationError, ValueError, cv2.error):
+            return False
+        self._adaptive_rough_mapping = mapping
+        self._adaptive_discovery_fallback = str(discovery_error)
+        self._lattice_hidden = None
+        self._step_index += 1
+        self.progress_changed.emit(
+            self._capture_progress_base + self._step_index,
+            self._progress_total,
+        )
+        self.status_changed.emit(
+            "Coded discovery was unreliable; continuing from the active "
+            "mapping remapped to the moved board."
+        )
+        self._schedule(0, self._advance_capture)
+        return True
 
     def _build_capture_steps(
         self,

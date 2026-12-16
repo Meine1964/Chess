@@ -418,6 +418,7 @@ class ReferenceMoveTracker:
         illegal_removed_piece: Square | None = None
         illegal_relocation = False
         matched_signature: LegalMoveSignature | None = None
+        piece_colors: dict[Square, PieceColorClassification] | None = None
         compound_ambiguous = False
         destination_inferred = False
         decision_details: dict[str, object] | None = None
@@ -485,20 +486,71 @@ class ReferenceMoveTracker:
                 "candidates",
                 (),
             )
-            if len(geometric_candidates) == 1:
-                geometric_signature = geometric_candidates[0].signature
-                if (
-                    geometric_signature.kind == "ordinary"
-                    and len(geometric_signature.changes) == 2
-                    and geometric_signature not in compound_signatures
-                ):
+            fast_candidates = tuple(
+                evidence.signature
+                for evidence in geometric_candidates
+                if evidence.signature.kind
+                in ("ordinary", "capture", "promotion", "capture-promotion")
+                and len(evidence.signature.changes) == 2
+                and evidence.signature not in compound_signatures
+            )
+            relocations = {
+                (signature.source, signature.destination)
+                for signature in fast_candidates
+            }
+            if (
+                fast_candidates
+                and len(fast_candidates) == len(geometric_candidates)
+                and len(relocations) == 1
+            ):
+                geometric_signature = fast_candidates[0]
+                verification = "geometry-only"
+                if geometric_signature.kind != "ordinary":
+                    occupied = settled_occupied_squares
+                    moving_piece = position.get(geometric_signature.source)
+                    evidence_matches = False
+                    if occupied is not None and moving_piece is not None:
+                        piece_colors = self.classify_piece_colors(
+                            frame,
+                            camera_grid,
+                            ui_quarter_turns,
+                            occupied,
+                        )
+                        self._record_colour_verification(piece_colors, occupied)
+                        source_colour = piece_colors.get(
+                            geometric_signature.source
+                        )
+                        destination_colour = piece_colors.get(
+                            geometric_signature.destination
+                        )
+                        expected_colour = (
+                            "white" if moving_piece.isupper() else "black"
+                        )
+                        evidence_matches = (
+                            geometric_signature.source not in occupied
+                            and geometric_signature.destination in occupied
+                            and source_colour is not None
+                            and source_colour.label == "empty"
+                            and destination_colour is not None
+                            and destination_colour.label == expected_colour
+                        )
+                    if evidence_matches:
+                        verification = (
+                            "stable-unique-capture"
+                            if geometric_signature.kind
+                            in ("capture", "capture-promotion")
+                            else "stable-unique-promotion"
+                        )
+                    else:
+                        geometric_signature = None
+                if geometric_signature is not None:
                     matched_signature = geometric_signature
                     move = (
                         geometric_signature.source,
                         geometric_signature.destination,
                     )
                     decision_details = {
-                        "verification": "geometry-only",
+                        "verification": verification,
                         "uci": geometric_signature.uci,
                         "source_score": float(
                             scores[geometric_signature.source]
@@ -508,13 +560,17 @@ class ReferenceMoveTracker:
                         ),
                     }
         if complete_candidate_signatures and move is None:
-            piece_colors = self.classify_piece_colors(
-                frame,
-                camera_grid,
-                ui_quarter_turns,
-                settled_occupied_squares,
-            )
-            self._record_colour_verification(piece_colors, settled_occupied_squares)
+            if piece_colors is None:
+                piece_colors = self.classify_piece_colors(
+                    frame,
+                    camera_grid,
+                    ui_quarter_turns,
+                    settled_occupied_squares,
+                )
+                self._record_colour_verification(
+                    piece_colors,
+                    settled_occupied_squares,
+                )
             complete_signatures = prefilter_complete_signatures(
                 scores,
                 complete_candidate_signatures,
@@ -914,7 +970,14 @@ class ReferenceMoveTracker:
                     self._reference,
                     normalized,
                     release_move,
-                    limit_destination_ratio=not destination_inferred,
+                    limit_destination_ratio=(
+                        not destination_inferred
+                        and not (
+                            matched_signature is not None
+                            and matched_signature.kind
+                            in ("capture", "capture-promotion")
+                        )
+                    ),
                 )
                 for release_move in release_moves
             )

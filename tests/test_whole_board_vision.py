@@ -31,6 +31,7 @@ from src.chess_camera.board_recognition import (
 from src.chess_camera import camera_app
 from src.chess_camera.chessboard_widget import LICHESS_DARK, LICHESS_LIGHT, rotate_square
 from src.chess_camera.legal_game import LegalGame
+from src.chess_camera.live_gameplay_telemetry import LiveGameplayTelemetry
 from src.chess_camera.obstruction_ai import (
     ObstructionAiModel,
     prepare_obstruction_input,
@@ -85,6 +86,33 @@ def camera_frame_and_grid():
     grid[:, :, 0] = np.linspace(160, 480, 9)[None, :]
     grid[:, :, 1] = np.linspace(160, 480, 9)[:, None]
     return frame, grid
+
+
+def test_offline_move_timing_report_shows_automatically_logged_move(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = QWidget()
+    telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
+    game = LegalGame()
+    telemetry.frame(
+        model_digest="model", mode="offline", game=game,
+        position=game.position, frame=object(), at=1,
+    )
+    telemetry.accept("ordinary", at=1.5, uci="e2e4", san="e4")
+    window._live_gameplay_telemetry = telemetry
+
+    dialog = whole_board_tools._OfflineMoveTimingDialog(
+        SimpleNamespace(window=window),
+    )
+
+    assert "Accepted: 1" in dialog._summary.text()
+    assert dialog._table.rowCount() == 1
+    assert dialog._table.item(0, 2).text() == "e4 (e2-e4)"
+    assert dialog._table.item(0, 4).text() == "0.500 s"
+    assert dialog._table.item(0, 5).text() == "--"
+    assert dialog._table.item(0, 6).text() == "0.500 s"
+    dialog.close()
+    window.close()
+    app.processEvents()
 
 
 def checkerboard_frame_and_grid():
@@ -1374,6 +1402,136 @@ def test_explorer_square_menu_autosaves_piece_and_training_mask(
     assert confirmed.fen_piece_placement == before.fen_piece_placement
     assert confirmed.training_mask == before.training_mask
     assert confirmed.verified_squares == before.verified_squares | {2}
+
+
+def test_explorer_board_clicks_execute_legal_moves_for_either_colour(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    capture_id = dataset.save_board_capture(
+        np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8),
+        LegalGame().position, requested_position=None,
+        verification_status="unverified", training_mask=[True] * 64,
+        capture_type="generated", frame_timestamp="2026-12-10T12:00:00+00:00",
+        session_id="run", board_id=1, piece_set_id=1,
+    )
+    explorer = ImageExplorer(dataset, parent, capture_id=capture_id)
+
+    explorer._board_square_clicked(6, 4)
+    assert explorer._board.selected_square == (6, 4)
+    explorer._board_square_clicked(4, 4)
+    explorer._board_square_clicked(1, 4)
+    explorer._board_square_clicked(3, 4)
+
+    [saved] = dataset.captures()
+    position = parse_fen_piece_placement(saved.fen_piece_placement or "")
+    assert (6, 4) not in position
+    assert position[(4, 4)] == "P"
+    assert (1, 4) not in position
+    assert position[(3, 4)] == "p"
+    assert {(6, 4), (4, 4), (1, 4), (3, 4)} <= {
+        divmod(index, 8) for index in saved.verified_squares
+    }
+    assert explorer._board.selected_square is None
+    assert explorer._move_status.text() == "Moved e7-e5."
+
+    explorer.close()
+    parent.close()
+    app.processEvents()
+
+
+def test_explorer_illegal_board_destination_preserves_position_and_selection(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    capture_id = dataset.save_board_capture(
+        np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8),
+        LegalGame().position, requested_position=None,
+        verification_status="verified", training_mask=[True] * 64,
+        capture_type="generated", frame_timestamp="2026-12-10T12:00:00+00:00",
+        session_id="run", board_id=1, piece_set_id=1,
+    )
+    original = dataset.captures()[0].fen_piece_placement
+    explorer = ImageExplorer(dataset, parent, capture_id=capture_id)
+
+    explorer._board_square_clicked(6, 4)
+    explorer._board_square_clicked(3, 4)
+
+    assert dataset.captures()[0].fen_piece_placement == original
+    assert explorer._board.selected_square == (6, 4)
+    assert explorer._move_status.text() == (
+        "e2-e5 is not legal. Choose another destination."
+    )
+
+    explorer.close()
+    parent.close()
+    app.processEvents()
+
+
+def test_explorer_board_clicks_assume_castling_rights(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    capture_id = dataset.save_board_capture(
+        np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8),
+        parse_fen_piece_placement("k7/8/8/8/8/8/8/4K2R"),
+        requested_position=None, verification_status="unverified",
+        training_mask=[True] * 64, capture_type="generated",
+        frame_timestamp="2026-12-10T12:00:00+00:00", session_id="run",
+        board_id=1, piece_set_id=1,
+    )
+    explorer = ImageExplorer(dataset, parent, capture_id=capture_id)
+
+    explorer._board_square_clicked(7, 4)
+    explorer._board_square_clicked(7, 6)
+
+    [saved] = dataset.captures()
+    position = parse_fen_piece_placement(saved.fen_piece_placement or "")
+    assert position == {(0, 0): "k", (7, 5): "R", (7, 6): "K"}
+    assert {(7, 4), (7, 5), (7, 6), (7, 7)} <= {
+        divmod(index, 8) for index in saved.verified_squares
+    }
+
+    explorer.close()
+    parent.close()
+    app.processEvents()
+
+
+def test_explorer_board_clicks_assume_adjacent_pawn_en_passant(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    capture_id = dataset.save_board_capture(
+        np.zeros((CANONICAL_IMAGE_SIZE, CANONICAL_IMAGE_SIZE, 3), np.uint8),
+        parse_fen_piece_placement("k7/8/8/3pP3/8/8/8/7K"),
+        requested_position=None, verification_status="unverified",
+        training_mask=[True] * 64, capture_type="generated",
+        frame_timestamp="2026-12-10T12:00:00+00:00", session_id="run",
+        board_id=1, piece_set_id=1,
+    )
+    explorer = ImageExplorer(dataset, parent, capture_id=capture_id)
+
+    explorer._board_square_clicked(3, 4)
+    explorer._board_square_clicked(2, 3)
+
+    [saved] = dataset.captures()
+    position = parse_fen_piece_placement(saved.fen_piece_placement or "")
+    assert position == {(0, 0): "k", (2, 3): "P", (7, 7): "K"}
+    assert {(3, 3), (3, 4), (2, 3)} <= {
+        divmod(index, 8) for index in saved.verified_squares
+    }
+
+    explorer.close()
+    parent.close()
+    app.processEvents()
 
 
 @pytest.mark.parametrize("previously_accepted", [False, True])

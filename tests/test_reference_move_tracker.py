@@ -769,6 +769,11 @@ def test_rook_capture_uses_board_colour_head_at_occupied_destination(
     assert update.uncertain_colour_predictions == len(occupied) - (piece_colour != "uncertain")
     if accepted:
         assert update.move == (source, destination)
+        assert update.decision_details is not None
+        assert (
+            update.decision_details["verification"]
+            == "stable-unique-capture"
+        )
 
 
 def test_exact_ordinary_signature_skips_piece_color_classification(
@@ -1835,6 +1840,11 @@ def test_capture_promotion_that_does_not_resolve_check_is_detected() -> None:
 
     assert accepted.state == "accepted"
     assert accepted.move == (source, destination)
+    assert accepted.decision_details is not None
+    assert (
+        accepted.decision_details["verification"]
+        == "stable-unique-capture"
+    )
     with pytest.raises(ValueError, match="e2-f1 is not legal for black"):
         game.apply_move(source, destination)
     tracker.reset_activity()
