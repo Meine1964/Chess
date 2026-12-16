@@ -6,6 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 
 import cv2
@@ -27,18 +28,58 @@ OBSTRUCTION_MAX_OBSERVATION_GAP_MS = 150
 
 
 class ObstructionClearGate:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        required_clear_frames: int = 3,
+        minimum_clear_ms: float = 100.0,
+        maximum_gap_ms: float = OBSTRUCTION_MAX_OBSERVATION_GAP_MS,
+    ) -> None:
+        if required_clear_frames < 1:
+            raise ValueError("Required clear frames must be positive.")
+        if minimum_clear_ms < 0:
+            raise ValueError("Minimum clear duration cannot be negative.")
+        if maximum_gap_ms <= 0:
+            raise ValueError("Maximum observation gap must be positive.")
+        self._required_clear_frames = required_clear_frames
+        self._minimum_clear_ms = minimum_clear_ms
+        self._maximum_gap_ms = maximum_gap_ms
         self.reset()
 
     def reset(self) -> None:
         self._clear_count = 0
+        self._first_clear_at: float | None = None
+        self._last_observed_at: float | None = None
 
-    def observe(self, decision: ObstructionDecision) -> bool:
+    def observe(
+        self,
+        decision: ObstructionDecision,
+        *,
+        observed_at: float | None = None,
+    ) -> bool:
+        at = monotonic() if observed_at is None else observed_at
+        if (
+            self._last_observed_at is not None
+            and (at - self._last_observed_at) * 1000 > self._maximum_gap_ms
+        ):
+            self.reset()
+        self._last_observed_at = at
         if decision == "clear":
-            self._clear_count = min(self._clear_count + 1, 3)
+            if self._first_clear_at is None:
+                self._first_clear_at = at
+            self._clear_count = min(
+                self._clear_count + 1,
+                self._required_clear_frames,
+            )
         else:
             self.reset()
-        return self._clear_count < 3
+            self._last_observed_at = at
+            return True
+        clear_ms = (at - self._first_clear_at) * 1000
+        return (
+            self._clear_count < self._required_clear_frames
+            or clear_ms < self._minimum_clear_ms
+        )
 
 
 def load_evaluated_obstruction_model(path: Path, expected_digest: str) -> "ObstructionAiModel":

@@ -39,12 +39,16 @@ polling `/api/account/playing` every five seconds.
    cached per camera grid, and cheaper tracker brightness normalization.
 3. Shorter Offline blind period: accepted-move marking for 0.5 seconds and
    frame-confirmed projector black instead of a fixed one-second wait.
-4. Background detection with frame-to-frame motion comparison, a 50 ms
-   observation period, and time-based settling and candidate stability.
-5. Reliable Lichess event streaming, with polling retained as a diagnosed
+4. Reference-first gameplay that avoids neural inference for exact geometry.
+5. Passive per-move profiling of accepted and unresolved attempts.
+6. Fresh-frame-driven background recognition with time-based state
+   transitions, bounded latest-frame backpressure, and deadline-only timers.
+7. Reliable Lichess event streaming, with polling retained as a diagnosed
    fallback.
 
-Stages 4-5 are planned and are specified in detail when they start.
+The first Stage 6 migration is implemented; its owned-worker and asynchronous
+fallback phases remain planned. Stage 7 is specified in the Lichess
+synchronization document.
 
 ## 4. Stage 1: Measurement and Optional Live Preview
 
@@ -506,10 +510,12 @@ new attempt with the current observation so the ultimately accepted move does
 not inherit elapsed time, retries, states, or model evidence from a different
 physical relocation. Repeated observations of the same UCI remain one attempt.
 
-### 8.3 Offline timing report
+### 8.3 Gameplay diagnostics viewer
 
-**Tools > Offline move timing report...** opens an automatically refreshing
-report for the current Offline game, or the latest recorded Offline game when
+Gameplay telemetry is collected and persisted automatically during normal
+play. Collection does not depend on opening a window or selecting a menu item.
+**Tools > View gameplay diagnostics...** only opens an automatically refreshing
+viewer for the current Offline game, or the latest recorded Offline game when
 no current game has data. No benchmark, fixed sequence, expected move, start
 button, countdown, or separate gameplay mode is required.
 
@@ -552,14 +558,234 @@ report.
 ### 8.5 Implementation status
 
 Implemented. Detailed accepted moves and unresolved Offline attempts are
-persisted automatically, and **Tools > Offline move timing report...** combines
-them by game with accepted latency statistics. Promotion rows retain total
-wall time while reporting camera recognition wall time and operator
-piece-selection time separately. Existing databases migrate additively. The
-former guided fixed-sequence benchmark, its menu action, lifecycle tags, fixed
-protocol, timing controls, and camera-acceptance signal have been removed.
+persisted automatically, and **Tools > View gameplay diagnostics...** displays
+the recorded information by game with accepted latency statistics. The viewer
+does not enable, disable, or otherwise control collection. Promotion rows
+retain total wall time while reporting camera recognition wall time and
+operator piece-selection time separately. Existing databases migrate
+additively. The former guided fixed-sequence benchmark, its menu action,
+lifecycle tags, fixed protocol, timing controls, and camera-acceptance signal
+have been removed.
 
 Focused validation covers legacy-schema migration, detailed accepted and
 promotion timing, single-write unresolved special-move evidence, suppression
 of settling-only noise, candidate-change attribution, report rendering, and
 existing tracker and whole-board behavior.
+
+## 9. Stage 6: Fresh-frame-driven recognition
+
+### 9.1 Scheduling model
+
+Gameplay recognition shall not depend on a fixed-period occupancy polling tick.
+The arrival of a fresh camera frame shall be the normal event that offers new
+visual evidence to the recognition state machine. Control events such as a
+projector-mode transition, calibration replacement, game-position change, or
+deadline expiry may invalidate or pause recognition, but shall not fabricate a
+visual observation or advance a visual confirmation count.
+
+Each delivered frame shall carry an immutable envelope containing at least:
+
+- a strictly increasing frame sequence;
+- its camera capture or delivery timestamp;
+- the active camera-grid/calibration generation;
+- the active projector-output generation and mode; and
+- the logical game/reference generation against which it may be evaluated.
+
+The same frame sequence shall never satisfy more than one required fresh-frame
+confirmation. A frame captured before the current black-projector generation,
+calibration generation, accepted reference, or logical position shall be
+ineligible for move acceptance.
+
+### 9.2 Bounded worker and backpressure
+
+Camera delivery shall remain non-blocking. OpenCV, reference comparison, Board
+Recognition, and obstruction processing shall not run synchronously inside the
+Qt camera callback or block camera acquisition.
+
+At most one gameplay-recognition job shall be in flight. While it runs, retain
+only the newest eligible pending frame and replace any older pending frame.
+After the current job completes, process that newest frame if it is still
+eligible. Do not create an unbounded frame queue and do not process a backlog
+of obsolete intermediate frames.
+
+Recognition state shall have one serialized owner. Worker results returned to
+the UI shall include their frame and state generations. The UI shall discard,
+rather than apply, a result whose calibration, projector, reference, game, or
+recognition generation is no longer current.
+
+### 9.3 Obstruction-first priority
+
+Every eligible fresh gameplay frame shall enter the obstruction lane before
+Board Recognition, move-candidate analysis, starting-position probes, or
+deferred board refreshes. An `obstructed` or `unknown` decision blocks
+immediately. Missing, failed, stale, or ineligible obstruction inference shall
+also leave the gate blocked; it shall never authorize downstream recognition.
+
+While the obstruction gate is blocked, the frame pipeline shall run only
+Obstruction AI and essential camera, calibration, projector, cancellation, and
+status checks. It shall not run occupancy or colour inference, reference
+geometry, legal-signature matching, or periodic board probes. The obstruction
+lane shall use the same bounded rule: at most one inference is in flight and
+only the newest eligible pending frame is retained.
+
+The gate shall reopen only after both:
+
+- at least three distinct eligible frames are classified `clear`; and
+- a configured minimum clear duration has elapsed from the first qualifying
+  clear frame.
+
+The first migration shall benchmark clear durations of 80, 100, and 120 ms;
+none is a permanent release value until reviewed hardware sequences select it.
+An `obstructed` or `unknown` result, inference failure, projector or calibration
+invalidation, model change, or inter-observation gap beyond the configured
+maximum resets the clear sequence. Frames deliberately coalesced before
+obstruction inference provide no clear evidence; if the resulting interval
+between evaluated frames remains within the maximum gap, the sequence need not
+reset solely because unused camera frames had intervening sequence numbers.
+
+The clear frame that opens the gate shall be handed immediately to the tracker
+as the initial `settling` frame and baseline for the next similarity check. It
+shall not wait for another scheduler event. That frame may provide independent
+obstruction and settling evidence, but it shall not count twice within either
+temporal confirmation sequence; at least one later distinct frame is required
+to demonstrate tracker stability.
+
+Obstruction clearing and tracker settling answer separate questions. The first
+proves that the board view has remained unobstructed; the second proves that
+the resulting board position and image have become stationary. A more accurate
+Obstruction AI shall not by itself remove tracker settling.
+
+### 9.4 Time-based state transitions
+
+`activity`, `waiting-for-clear`, `settling`, and `candidate` remain explicit
+states, but their stability requirements shall be expressed as elapsed
+durations plus minimum counts of distinct fresh frames, not a number of timer
+ticks. Configuration shall state both requirements. Meeting a duration with
+one repeated frame is insufficient.
+
+A clean implementation shall initially benchmark multiple duration profiles
+against the existing 100 ms scheduler, including profiles intended for cameras
+delivering frames every 30-50 ms. Select the profile from passive gameplay
+telemetry and independently reviewed physical attempts; do not lower a
+duration merely because a synthetic test runs faster.
+
+Necessary physical waiting remains authoritative:
+
+- motion and obstruction must clear;
+- projector black must be observed in frames captured after that transition;
+- a candidate must remain stable in distinct frames;
+- ambiguous evidence must remain unresolved rather than time out into
+  acceptance; and
+- accepted-reference replacement must use the exact accepted fresh frame.
+
+### 9.5 Asynchronous fallback inference
+
+Exact geometry shall remain the immediate path. When the state machine requests
+occupancy, colour, or obstruction fallback, that inference may run
+asynchronously without stopping the acquisition of newer camera frames.
+
+Each fallback request shall be tied to the candidate, frame, reference, and
+logical-position generations that created it. Apply the result only when those
+generations are still current and the candidate still requires that evidence.
+Renewed motion, a changed candidate, acceptance, rejection, reset, calibration
+change, projector transition, or newer authoritative fallback result shall
+invalidate the old result.
+
+Periodic starting-position probes and deferred post-accept board refreshes
+shall not suspend an otherwise eligible reference-geometry observation.
+They may share a bounded inference worker or wait for capacity, but their
+stale results shall be discarded and they shall never overwrite a newer move
+state.
+
+### 9.6 Deadline-only timers
+
+Timers remain appropriate only when elapsed wall time is itself part of the
+contract, including:
+
+- accepted-move marking duration;
+- projector-black fallback deadlines;
+- illegal-correction and promotion deadlines;
+- calibration and network timeouts;
+- chess-clock display updates; and
+- delayed operator assistance for persistent uncertainty.
+
+A timer callback shall validate its generation before changing state. It may
+expire a deadline, request work, or report a timeout; it shall not count as a
+camera observation.
+
+### 9.7 Telemetry
+
+Passive telemetry shall additionally record enough evidence to compare the
+new scheduler with the existing baseline:
+
+- frame sequence and frame age when processing starts;
+- capture-to-processing and capture-to-decision latency;
+- processing duration by geometry, obstruction, and AI stage;
+- obstruction decisions, distinct clear-frame count, clear duration, reset
+  reason, and hand-withdrawal-to-reopen latency;
+- frames coalesced by latest-frame backpressure;
+- stale worker and AI results discarded by reason;
+- distinct fresh-frame counts and elapsed duration in each tracker state; and
+- deadline expiries that delayed or terminated an attempt.
+
+Scheduler telemetry remains observational and shall not delay or alter move
+acceptance.
+
+### 9.8 Acceptance criteria
+
+1. A camera frame callback never performs gameplay recognition synchronously.
+2. At most one recognition job and one newest pending frame exist.
+3. Repeated delivery or reuse of one frame cannot satisfy two fresh-frame
+   confirmations.
+4. State transitions use elapsed duration and distinct-frame evidence rather
+   than timer-tick counts.
+5. Projector, calibration, reference, and logical-position generations reject
+   stale frames and worker results.
+6. Obstructed, unknown, failed, stale, and ineligible obstruction results
+   prevent all downstream recognition work.
+7. While blocked, only obstruction inference and essential safety/control work
+   run; the qualifying gate-opening frame enters tracker settling immediately.
+8. Reopening requires the configured elapsed clear duration and at least three
+   distinct eligible clear frames.
+9. Periodic occupancy work does not block an eligible exact-geometry move.
+10. Stale asynchronous AI output cannot change the active candidate or accepted
+   position.
+11. Existing ambiguity, obstruction, legality, correction, and reference
+   integrity tests continue to pass.
+12. Hardware profiling demonstrates lower median or tail recognition latency
+   without a worse independently reviewed miss or wrong-acceptance rate.
+13. Application shutdown cancels or drains owned workers without applying
+    delayed results.
+
+### 9.9 Implementation status
+
+Partially implemented. Every decoded camera frame now receives a monotonically
+increasing sequence and offers recognition work to a bounded dispatcher. The
+dispatcher retains only the newest pending sequence, schedules at most one
+drain at a time, and gameplay recognition is no longer connected to the 100 ms
+occupancy timer. The timer remains for unrelated layout refresh. Automatic
+starting-position probes use monotonic elapsed time rather than frame or tick
+counts.
+
+The selected Obstruction AI now blocks immediately on a non-clear result and
+reopens only after at least three evaluated clear frames spanning 100 ms, with
+a 150 ms maximum evaluated-frame gap. Comparison replay uses recorded frame
+timestamps for the same temporal decision. A transient block after candidate
+1/2 suspends motion and settling evidence without erasing that provisional
+move; only a later distinct clear frame that independently derives the same
+move supplies candidate 2/2. This prevents intermittent obstruction results
+from indefinitely restarting a valid move while preserving the consecutive
+confirmation requirement.
+
+Hardware validation on 2026-12-16 produced fresh-frame-game medians of 0.438
+and 0.422 seconds. The second game accepted all 18 recorded moves within one
+second of active recognition. Repeating the same physical sequence that had
+previously stalled a legal `Nc6-e5` at candidate 1/2 accepted `Ne5` after
+obstruction suspension was changed to preserve the provisional candidate.
+Focused tests separately verify that a different move after suspension cannot
+inherit candidate 2/2.
+
+Recognition still executes in the Qt owning thread. The owned recognition
+worker, asynchronous fallback AI, generation-based stale-result rejection, and
+hardware selection among the 80/100/120 ms obstruction profiles remain to be
+implemented before Stage 6 is complete.

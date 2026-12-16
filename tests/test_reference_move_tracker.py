@@ -636,6 +636,68 @@ def test_accepts_non_legal_single_piece_relocation() -> None:
     np.testing.assert_allclose(tracker.reference, moved, atol=3)
 
 
+def test_obstruction_suspension_preserves_first_candidate_observation() -> None:
+    source = (2, 2)
+    destination = (3, 4)
+    reference = _empty_board()
+    _draw_piece(reference, source)
+    moved = _empty_board()
+    _draw_piece(moved, destination)
+    tracker = ReferenceMoveTracker(settled_observations=1)
+    tracker.set_reference(reference, _camera_grid(), 0)
+
+    candidate = tracker.observe(
+        moved,
+        _camera_grid(),
+        0,
+        {source: "n"},
+    )
+    tracker.suspend_for_obstruction()
+    accepted = tracker.observe(
+        moved,
+        _camera_grid(),
+        0,
+        {source: "n"},
+    )
+
+    assert candidate.state == "candidate"
+    assert accepted.state == "accepted"
+    assert accepted.move == (source, destination)
+
+
+def test_obstruction_suspension_does_not_confirm_a_different_move() -> None:
+    source = (2, 2)
+    first_destination = (3, 4)
+    second_destination = (3, 0)
+    reference = _empty_board()
+    _draw_piece(reference, source)
+    first_move = _empty_board()
+    _draw_piece(first_move, first_destination)
+    second_move = _empty_board()
+    _draw_piece(second_move, second_destination)
+    tracker = ReferenceMoveTracker(settled_observations=1)
+    tracker.set_reference(reference, _camera_grid(), 0)
+
+    first_candidate = tracker.observe(
+        first_move,
+        _camera_grid(),
+        0,
+        {source: "n"},
+    )
+    tracker.suspend_for_obstruction()
+    different_candidate = tracker.observe(
+        second_move,
+        _camera_grid(),
+        0,
+        {source: "n"},
+    )
+
+    assert first_candidate.state == "candidate"
+    assert different_candidate.state == "candidate"
+    assert different_candidate.move is None
+    assert "c6-a5 (1/2)" in different_candidate.message
+
+
 @pytest.mark.parametrize(
     ("fen", "source", "destination", "uci", "moving_piece"),
     (

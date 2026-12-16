@@ -872,33 +872,54 @@ When AI is selected, it is the sole obstruction gate in Offline, Lichess and
 Board setup, including starting-position and promotion checks. Use only
 fresh eligible calibrated images with resolved board orientation; piece-side
 inference can still follow the gate. `obstructed` and
-`unknown` block immediately. Reopen after three consecutive `clear`
-observations, resetting the streak on a gap over 150 ms, on ineligible
-observations, on an inference error, or when changing models. The projected
-hand reflects positive obstruction evidence, not uncertainty. Existing
-projection and legal-move verification still apply. The separate edge motion
-signals used for projection gestures are not a second gameplay gate.
-The evaluation table and live test never change the selected gate.
+`unknown` block immediately. Reopen only after at least three distinct
+consecutive `clear` observations spanning the configured minimum clear
+duration. The first fresh-frame migration shall compare 80, 100, and 120 ms
+profiles; hardware sequence review selects the release value. Reset the streak
+on a gap over the configured maximum (initially 150 ms), on an ineligible
+observation, on an inference error, on any non-clear result, or when changing
+models. Coalesced camera frames are not observations and add no clear evidence;
+intervening sequence numbers alone do not reset the streak while evaluated
+frames remain inside the maximum gap. The projected hand reflects positive
+obstruction evidence, not uncertainty. Existing projection and legal-move
+verification still apply. The separate edge motion signals used for projection
+gestures are not a second gameplay gate. The evaluation table and live test
+never change the selected gate.
+
+Every eligible gameplay frame shall pass the selected obstruction gate before
+reference geometry, Board Recognition, or legal-signature matching. While the
+gate is blocked, run no other recognition model or candidate analysis; retain
+only the newest pending obstruction frame. When the gate opens, hand its
+qualifying clear frame directly to tracker settling as the initial comparison
+baseline. A later distinct frame remains necessary to prove tracker stability.
+Obstruction clearing proves visibility; tracker settling independently proves
+that the resulting image is stationary.
 
 Legacy baseline reset, edge-triggered reach capture, and recording an
 edge-versus-AI comparison use the legacy gate and are unavailable while the
 AI gate is selected. An in-progress comparison must finish before switching.
 Acceptance: selecting an AI never consults the legacy gate to accept a move;
-three fresh clear observations reopen it; uncertainty, stale observations,
-an invalid artifact and inference failure cannot authorize recognition.
+the configured elapsed clear duration and at least three distinct fresh clear
+observations reopen it; uncertainty, stale observations, an invalid artifact
+and inference failure cannot authorize recognition.
 
-Sample obstruction independently of the move tracker on the camera update
-tick, before gameplay consumes the result. Only fresh calibrated frames in
-normal black-output mode can update the detector. Non-observation periods
-provide no clear evidence. A game reset, undo, or change of turn does not
-reset the optical baseline. Gameplay edge detection treats compact stationary
-edge changes alike on every edge, independent of game state; larger or moving
-crossings still block. A sustained block reports the detector's
-component bounds and pixel counts in runtime diagnostics. Only positive
-obstruction evidence drives the projected hand. A large stationary change
-that still crosses the board edge can keep the gate blocked against its
-baseline; a live instance was observed after the board was reset physically,
-but the exact visual cause was not captured.
+The current implementation samples obstruction independently of the move
+tracker from a bounded fresh-frame dispatcher before gameplay consumes the
+result. It retains only the newest pending camera-frame sequence and uses a
+100 ms minimum clear duration with a 150 ms maximum evaluated-frame gap. This
+first migration still executes in the Qt owning thread. The next migration
+replaces that execution context with the specified obstruction-first worker:
+one inference in flight and only the newest eligible pending frame.
+Only fresh calibrated frames in normal black-output mode can update the
+detector. Non-observation periods provide no clear evidence. A game reset,
+undo, or change of turn does not reset the optical baseline. Gameplay edge
+detection treats compact stationary edge changes alike on every edge,
+independent of game state; larger or moving crossings still block. A sustained
+block reports the detector's component bounds and pixel counts in runtime
+diagnostics. Only positive obstruction evidence drives the projected hand. A
+large stationary change that still crosses the board edge can keep the gate
+blocked against its baseline; a live instance was observed after the board was
+reset physically, but the exact visual cause was not captured.
 
 **Tools > Collect gameplay occupation images** and **Tools > Collect gameplay
 obstruction images** persist independently and default to on. The occupation
@@ -950,9 +971,13 @@ Review complete sequences, including ordinary play, unobstructed scenes
 where the current gate gets stuck, and actual hand crossings. Reserve whole
 sessions for held-out testing; never treat either detector as ground truth.
 Compare premature clears, false-block time, and hand-withdrawal-to-reopen
-latency. Do not infer reopening times across dropped frames or observation
-gaps. Trial an AI-controlled gate only after this comparison, as a separate
-opt-in change; the edge gate must not remain a second veto in that trial.
+latency for each candidate clear-duration profile. Do not infer reopening times
+across missing evaluated frames or excessive observation gaps. Per-image zero
+errors alone cannot select or remove the temporal gate; the evidence must
+include complete reviewed entry, obstruction, withdrawal, and post-withdrawal
+sequences from independent sessions. Trial an AI-controlled gate only after
+this comparison, as a separate opt-in change; the edge gate must not remain a
+second veto in that trial.
 
 #### Reviewing and scoring a comparison
 
@@ -968,12 +993,13 @@ opt-in change; the edge gate must not remain a second veto in that trial.
   as one clip for one candidate. Do not edit the manifest, images, training
   dataset, or installed model. Report malformed files, missing images, digest
   mismatches and write errors. A failed save must not overwrite the old review.
-- Compare the recorded edge decisions with a replayed AI gate. Start blocked,
-  block immediately on `obstructed` or `unknown`, and reopen on the third
-  consecutive `clear`. Reset that count across a dropped observation (a gap in
-  the numeric image names) or a timestamp gap over 150 ms, a conservative
-  cutoff for the nominal 100 ms observation tick. Unreviewed and uncertain
-  labels are not evidence, but do not change the replay of the AI's decisions.
+- Compare the recorded edge decisions with replayed AI-gate profiles. Start
+  blocked, block immediately on `obstructed` or `unknown`, and reopen only when
+  both the third distinct consecutive `clear` and the profile's minimum clear
+  duration have been reached. Evaluate at least 80, 100, and 120 ms initially.
+  Reset across a missing evaluated observation or a timestamp gap over the
+  profile's maximum gap, initially 150 ms. Unreviewed and uncertain labels are
+  not evidence, but do not change the replay of the AI's decisions.
 - Report review coverage; premature clear frames per reviewed obstructed
   frame; and estimated false-block time per assessed clear time. Count a time
   interval only between contiguous frames both reviewed clear, using the

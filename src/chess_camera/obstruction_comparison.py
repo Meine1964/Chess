@@ -188,7 +188,12 @@ def score_comparison(clip: ComparisonClip, labels: Sequence[ReviewLabel | None])
         contiguous = index > 0 and frame.follows(frames[index - 1])
         if not contiguous:
             gate.reset()
-        ai_blocking.append(gate.observe(frame.ai_decision))
+        ai_blocking.append(
+            gate.observe(
+                frame.ai_decision,
+                observed_at=frame.offset_ms / 1000,
+            )
+        )
         if contiguous and labels[index - 1] == labels[index] == "clear":
             assessed_clear_ms += frame.offset_ms - frames[index - 1].offset_ms
     processing = sorted(frame.processing_ms for frame in frames)

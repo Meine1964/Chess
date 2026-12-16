@@ -9,6 +9,7 @@ from src.chess_camera.camera_app import (
     _can_start_new_lichess_game,
     _current_lichess_game_text,
     _displayed_lichess_clock_state,
+    _FreshFrameDispatcher,
     _format_san_move_history,
     _format_lichess_clock,
     _format_projected_lichess_clock,
@@ -46,6 +47,59 @@ from src.chess_camera.reference_move_tracker import (
 
 def test_turn_indicator_is_hidden_in_diagnostic_mode() -> None:
     assert _turn_indicator_state("diagnostic", LegalGame()) is None
+
+
+def test_fresh_frame_dispatcher_coalesces_to_newest_pending_frame() -> None:
+    scheduled = []
+    processed = []
+    dispatcher = _FreshFrameDispatcher(
+        processed.append,
+        scheduled.append,
+    )
+
+    dispatcher.offer(1)
+    dispatcher.offer(2)
+    dispatcher.offer(3)
+
+    assert len(scheduled) == 1
+    scheduled.pop()()
+    assert processed == [3]
+
+
+def test_fresh_frame_dispatcher_retains_offer_during_processing() -> None:
+    scheduled = []
+    processed = []
+    dispatcher: _FreshFrameDispatcher
+
+    def process(sequence: int) -> None:
+        processed.append(sequence)
+        dispatcher.offer(sequence + 1)
+        dispatcher.offer(sequence + 2)
+
+    dispatcher = _FreshFrameDispatcher(process, scheduled.append)
+    dispatcher.offer(4)
+
+    scheduled.pop()()
+    assert processed == [4]
+    assert len(scheduled) == 1
+    dispatcher.stop()
+    scheduled.pop()()
+    assert processed == [4]
+
+
+def test_obstruction_gate_requires_frames_and_clear_duration() -> None:
+    from src.chess_camera.obstruction_ai import ObstructionClearGate
+
+    gate = ObstructionClearGate()
+
+    assert gate.observe("clear", observed_at=1.00)
+    assert gate.observe("clear", observed_at=1.04)
+    assert gate.observe("clear", observed_at=1.08)
+    assert not gate.observe("clear", observed_at=1.10)
+    assert gate.observe("unknown", observed_at=1.12)
+    assert gate.observe("clear", observed_at=1.30)
+    assert gate.observe("clear", observed_at=1.34)
+    assert gate.observe("clear", observed_at=1.50)
 
 
 def test_san_move_history_pairs_white_and_black_moves() -> None:
@@ -1771,7 +1825,7 @@ def test_reference_first_gameplay_skips_full_occupancy_while_watching() -> None:
         _reference_move_tracker=tracker,
         _gameplay_occupancy_refresh_pending=False,
         _gameplay_confirmation_occupied_ui=None,
-        _automatic_start_probe_ticks_remaining=10,
+        _automatic_start_probe_ready_at=float("inf"),
         _game_mode="offline-game",
         _lichess_game_controller=None,
         _legal_game=LegalGame(),
@@ -1825,7 +1879,7 @@ def test_reference_first_gameplay_requests_occupancy_for_key_states(
         _reference_move_tracker=tracker,
         _gameplay_occupancy_refresh_pending=False,
         _gameplay_confirmation_occupied_ui=None,
-        _automatic_start_probe_ticks_remaining=10,
+        _automatic_start_probe_ready_at=float("inf"),
         _game_mode="offline-game",
         _lichess_game_controller=None,
         _legal_game=LegalGame(),
@@ -1865,7 +1919,7 @@ def test_reference_first_gameplay_retries_unchanged_ambiguity() -> None:
         _reference_move_tracker=tracker,
         _gameplay_occupancy_refresh_pending=False,
         _gameplay_confirmation_occupied_ui=None,
-        _automatic_start_probe_ticks_remaining=10,
+        _automatic_start_probe_ready_at=float("inf"),
         _game_mode="offline-game",
         _lichess_game_controller=None,
         _legal_game=LegalGame(),
@@ -1908,7 +1962,7 @@ def test_reference_first_gameplay_retains_occupancy_through_confirmation() -> No
         _reference_move_tracker=tracker,
         _gameplay_occupancy_refresh_pending=False,
         _gameplay_confirmation_occupied_ui=occupied,
-        _automatic_start_probe_ticks_remaining=10,
+        _automatic_start_probe_ready_at=float("inf"),
         _game_mode="offline-game",
         _lichess_game_controller=None,
         _legal_game=LegalGame(),
@@ -1936,10 +1990,14 @@ def test_reference_first_gameplay_retains_occupancy_through_confirmation() -> No
 @pytest.mark.parametrize("already_at_start", [False, True])
 @pytest.mark.parametrize("clock_expired", [False, True])
 def test_reference_first_gameplay_periodically_probes_automatic_start(
-    already_at_start: bool, clock_expired: bool,
+    already_at_start: bool,
+    clock_expired: bool,
+    monkeypatch,
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock
+
+    import src.chess_camera.camera_app as camera_app
 
     game = LegalGame()
     if not already_at_start:
@@ -1971,7 +2029,7 @@ def test_reference_first_gameplay_periodically_probes_automatic_start(
         _reference_move_tracker=tracker,
         _gameplay_occupancy_refresh_pending=False,
         _gameplay_confirmation_occupied_ui=None,
-        _automatic_start_probe_ticks_remaining=2,
+        _automatic_start_probe_ready_at=0.5,
         _game_mode="offline-game",
         _lichess_game_controller=None,
         _legal_game=game,
@@ -1986,6 +2044,8 @@ def test_reference_first_gameplay_periodically_probes_automatic_start(
         window._update_reference_move_tracking = (
             lambda: CameraWindow._update_reference_move_tracking(window)
         )
+    now = iter((0.0, 1.0))
+    monkeypatch.setattr(camera_app, "monotonic", lambda: next(now))
 
     assert CameraWindow._run_reference_first_gameplay_tick(window)
     assert not window._gameplay_occupancy_refresh_pending
@@ -1993,7 +2053,7 @@ def test_reference_first_gameplay_periodically_probes_automatic_start(
 
     assert CameraWindow._run_reference_first_gameplay_tick(window)
     assert window._gameplay_occupancy_refresh_pending
-    assert window._automatic_start_probe_ticks_remaining == 10
+    assert window._automatic_start_probe_ready_at == 2.0
     window._occupancy_detector.reset_observations.assert_called_once_with()
     if clock_expired:
         assert tracker.observation_count == 4
@@ -2054,14 +2114,17 @@ def test_stable_gameplay_occupancy_updates_reference_tracker(turns: int) -> None
         _latest_stable_occupied_ui=None,
         _gameplay_occupancy_refresh_pending=True,
         _gameplay_confirmation_occupied_ui=None,
-        _automatic_start_probe_ticks_remaining=1,
+        _automatic_start_probe_ready_at=0.0,
         _lichess_game_controller=None,
         _game_mode="offline-game",
         _reset_to_start_requested=False,
         _reconciliation_requested=False,
         _offline_restore_requested=False,
         _piece_synchronizer=SimpleNamespace(initialized=True),
-        _reference_move_tracker=SimpleNamespace(initialized=True, reset_activity=MagicMock()),
+        _reference_move_tracker=SimpleNamespace(
+            initialized=True,
+            suspend_for_obstruction=MagicMock(),
+        ),
         _ensure_offline_move_reference=MagicMock(return_value=False),
         _update_reference_move_tracking=MagicMock(),
         _complete_starting_position_reset=MagicMock(),
@@ -2078,14 +2141,14 @@ def test_stable_gameplay_occupancy_updates_reference_tracker(turns: int) -> None
     window._update_reference_move_tracking.assert_called_once_with(
         frozenset({(2, 0)})
     )
-    assert window._automatic_start_probe_ticks_remaining == 10
+    assert window._automatic_start_probe_ready_at > 0.0
 
     detector.reset_observations = MagicMock()
     window._reset_to_start_requested = False
     window._obstruction_blocks.return_value = True
     CameraWindow._update_occupancy(window)
     detector.reset_observations.assert_called_once_with()
-    window._reference_move_tracker.reset_activity.assert_called_once_with()
+    window._reference_move_tracker.suspend_for_obstruction.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

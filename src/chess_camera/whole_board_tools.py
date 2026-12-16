@@ -2402,7 +2402,7 @@ def _display_move(uci: str) -> str:
 class _OfflineMoveTimingDialog(QDialog):
     def __init__(self, tools: WholeBoardVisionTools) -> None:
         super().__init__(tools.window)
-        self.setWindowTitle("Offline move timing report")
+        self.setWindowTitle("Gameplay diagnostics")
         self.resize(1100, 600)
         telemetry = getattr(tools.window, "_live_gameplay_telemetry", None)
         if telemetry is None:
@@ -3784,7 +3784,7 @@ def install_vision_tools(window: "CameraWindow") -> WholeBoardVisionTools:
     models = menu.addMenu("Train and evaluate models")
     models.addAction("Board Recognition evaluation...").triggered.connect(tools.show_board_evaluation)
     models.addAction("Obstruction AI evaluation...").triggered.connect(tools.show_obstruction_evaluation)
-    menu.addAction("Offline move timing report...").triggered.connect(
+    menu.addAction("View gameplay diagnostics...").triggered.connect(
         tools.show_offline_move_timing
     )
     menu.addSeparator()

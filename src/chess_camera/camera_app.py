@@ -277,7 +277,7 @@ _GAMEPLAY_OCCUPANCY_CONFIRMATION_STATES = frozenset(
         "pending-en-passant",
     }
 )
-_AUTOMATIC_START_PROBE_INTERVAL_TICKS = 10
+_AUTOMATIC_START_PROBE_INTERVAL_SECONDS = 1.0
 _AUTOMATIC_START_WEAK_OCCUPANCY_RATIO = 0.75
 # After these states the tracker has no settled observation, so its next
 # observation cannot register a move.
@@ -323,6 +323,52 @@ class _PendingPromotionSelection:
 class _OfflineBoardSelection:
     fen: str
     source: Square
+
+
+class _FreshFrameDispatcher:
+    def __init__(
+        self,
+        process: Callable[[int], None],
+        schedule: Callable[[Callable[[], None]], None],
+    ) -> None:
+        self._process = process
+        self._schedule_callback = schedule
+        self._pending_sequence = 0
+        self._processed_sequence = 0
+        self._scheduled = False
+        self._running = False
+        self._stopped = False
+
+    def offer(self, sequence: int) -> None:
+        if self._stopped or sequence <= self._pending_sequence:
+            return
+        self._pending_sequence = sequence
+        self._schedule()
+
+    def stop(self) -> None:
+        self._stopped = True
+
+    def _schedule(self) -> None:
+        if self._scheduled or self._running or self._stopped:
+            return
+        self._scheduled = True
+        self._schedule_callback(self._drain)
+
+    def _drain(self) -> None:
+        self._scheduled = False
+        if self._running or self._stopped:
+            return
+        sequence = self._pending_sequence
+        if sequence <= self._processed_sequence:
+            return
+        self._running = True
+        try:
+            self._process(sequence)
+        finally:
+            self._processed_sequence = sequence
+            self._running = False
+        if self._pending_sequence > sequence:
+            self._schedule()
 
 
 _LICHESS_AI_LEVEL_SETTING = "lichess/ai_level"
@@ -1810,8 +1856,8 @@ class CameraWindow(QMainWindow):
         self._gameplay_confirmation_occupied_ui: (
             frozenset[tuple[int, int]] | None
         ) = None
-        self._automatic_start_probe_ticks_remaining = (
-            _AUTOMATIC_START_PROBE_INTERVAL_TICKS
+        self._automatic_start_probe_ready_at = (
+            monotonic() + _AUTOMATIC_START_PROBE_INTERVAL_SECONDS
         )
         self._reset_to_start_requested = False
         self._reconciliation_requested = False
@@ -1844,6 +1890,11 @@ class CameraWindow(QMainWindow):
         self._video_sink = QVideoSink(self)
         self._video_sink.videoFrameChanged.connect(self._receive_video_frame)
         self._capture_session.setVideoSink(self._video_sink)
+        self._camera_frame_sequence = 0
+        self._fresh_frame_dispatcher = _FreshFrameDispatcher(
+            self._process_fresh_camera_frame,
+            lambda callback: QTimer.singleShot(0, callback),
+        )
 
         self._preview = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         self._preview.setMinimumSize(480, 240)
@@ -1854,7 +1905,7 @@ class CameraWindow(QMainWindow):
         self._move_history = QPlainTextEdit()
         self._move_history.setReadOnly(True)
         self._move_history.setLineWrapMode(
-            QPlainTextEdit.LineWrapMode.NoWrap
+            QPlainTextEdit.LineWrapMode.WidgetWidth
         )
         self._move_history.setMinimumWidth(280)
         self._move_history.setPlainText("No moves recorded.")
@@ -2516,7 +2567,6 @@ class CameraWindow(QMainWindow):
         self._exclusive_board_diagnostic_active = False
         self._occupancy_timer = QTimer(self)
         self._occupancy_timer.setInterval(100)
-        self._occupancy_timer.timeout.connect(self._timed_occupancy_tick)
         self._occupancy_timer.timeout.connect(self._refresh_lichess_layout)
         self._occupancy_timer.start()
         self._live_preview_timer = QTimer(self)
@@ -4974,8 +5024,8 @@ class CameraWindow(QMainWindow):
         self._latest_stable_occupied_ui = None
         self._gameplay_occupancy_refresh_pending = False
         self._gameplay_confirmation_occupied_ui = None
-        self._automatic_start_probe_ticks_remaining = (
-            _AUTOMATIC_START_PROBE_INTERVAL_TICKS
+        self._automatic_start_probe_ready_at = (
+            monotonic() + _AUTOMATIC_START_PROBE_INTERVAL_SECONDS
         )
         self._board_widget.set_occupied_squares(())
         self._occupancy_status.setText(status)
@@ -5249,7 +5299,10 @@ class CameraWindow(QMainWindow):
             self._projector_status.setText(f"Physical recognition paused: {error}")
             return
         self._obstruction_detected = result.decision == "obstructed"
-        self._obstruction_blocking = gate.observe(result.decision)
+        self._obstruction_blocking = gate.observe(
+            result.decision,
+            observed_at=now,
+        )
 
     def _timed_occupancy_tick(self) -> None:
         if self._exclusive_board_diagnostic_active:
@@ -5335,17 +5388,16 @@ class CameraWindow(QMainWindow):
                 and self._gameplay_confirmation_occupied_ui is None
             )
         )
+        now = monotonic()
         if refresh_required:
-            self._automatic_start_probe_ticks_remaining = (
-                _AUTOMATIC_START_PROBE_INTERVAL_TICKS
+            self._automatic_start_probe_ready_at = (
+                now + _AUTOMATIC_START_PROBE_INTERVAL_SECONDS
             )
-        else:
-            self._automatic_start_probe_ticks_remaining -= 1
-            if self._automatic_start_probe_ticks_remaining <= 0:
-                refresh_required = True
-                self._automatic_start_probe_ticks_remaining = (
-                    _AUTOMATIC_START_PROBE_INTERVAL_TICKS
-                )
+        elif now >= self._automatic_start_probe_ready_at:
+            refresh_required = True
+            self._automatic_start_probe_ready_at = (
+                now + _AUTOMATIC_START_PROBE_INTERVAL_SECONDS
+            )
         if refresh_required:
             self._occupancy_detector.reset_observations()
             self._gameplay_occupancy_refresh_pending = True
@@ -5530,7 +5582,7 @@ class CameraWindow(QMainWindow):
         obstruction_blocks = self._obstruction_blocks()
         if obstruction_blocks:
             self._occupancy_detector.reset_observations()
-            self._reference_move_tracker.reset_activity()
+            self._reference_move_tracker.suspend_for_obstruction()
             self._gameplay_confirmation_occupied_ui = None
             self._occupancy_status.setText(
                 "Move detection waiting for a clear, settled board view."
@@ -5591,8 +5643,8 @@ class CameraWindow(QMainWindow):
         )
         if update.state == "stable":
             self._gameplay_occupancy_refresh_pending = False
-            self._automatic_start_probe_ticks_remaining = (
-                _AUTOMATIC_START_PROBE_INTERVAL_TICKS
+            self._automatic_start_probe_ready_at = (
+                monotonic() + _AUTOMATIC_START_PROBE_INTERVAL_SECONDS
             )
         if self._detect_automatic_starting_position(update):
             return
@@ -12046,12 +12098,17 @@ class CameraWindow(QMainWindow):
         self._latest_frame = camera_frame.copy()
         self._alignment_monitor.accept_frame(self._latest_frame)
         self._calibrator.accept_frame(camera_frame)
+        self._camera_frame_sequence += 1
+        self._fresh_frame_dispatcher.offer(self._camera_frame_sequence)
         if self._snapshot_visible:
             return
         if not CameraWindow._live_preview_wanted(self):
             if self._current_pixmap is not None:
                 CameraWindow._show_live_preview_off(self)
             return
+
+    def _process_fresh_camera_frame(self, _sequence: int) -> None:
+        self._timed_occupancy_tick()
 
     def _refresh_live_preview(self) -> None:
         if (
@@ -12284,6 +12341,9 @@ class CameraWindow(QMainWindow):
         if reader is not None:
             reader.stop()
             self._browser_clock_reader = None
+        dispatcher = getattr(self, "_fresh_frame_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.stop()
         close_vision_tools(self)
         self._calibrator.cancel()
         self._alignment_monitor.clear()

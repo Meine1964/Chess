@@ -221,6 +221,32 @@ game or replace the accepted reference.
 
 ## 7. Runtime State Machine
 
+### 7.0 Event delivery and transition clock
+
+The state machine shall be offered visual evidence by distinct fresh camera
+frames, not by a fixed-period polling tick. Each frame shall carry a sequence,
+capture/delivery timestamp, and the current calibration, projector, reference,
+and logical-position generations. A control event may pause, reset, or
+invalidate state, but shall not count as a camera observation.
+
+Recognition processing shall use a bounded latest-frame worker: at most one
+frame is processed and at most one newer pending frame is retained. Superseded
+pending frames are coalesced. Results whose generations are stale when they
+return shall be discarded explicitly.
+
+State stability shall combine elapsed time with a minimum number of distinct
+fresh frames. The same frame shall never count twice within one temporal
+confirmation sequence, and elapsed time alone shall never prove visual
+stability. One frame may supply independent obstruction and tracker evidence
+when the obstruction gate hands its qualifying clear frame directly into
+`settling`, but a later distinct frame is still required to establish tracker
+similarity. Timers are reserved for genuine deadlines and generation-guarded
+fallbacks; a timer callback does not advance visual confirmation.
+
+The detailed scheduling, asynchronous fallback, telemetry, and migration
+requirements are authoritative in Stage 6 of the
+[Move Detection Performance Specification](./move-detection-performance-specification.md).
+
 The tracker shall expose the following states.
 
 ### 7.1 `uninitialized`
@@ -245,10 +271,39 @@ No move inference or occupancy update is allowed in this state.
 Motion has reduced, but a large connected foreground region or widespread
 change still suggests that the board is obstructed.
 
+Every eligible fresh frame shall be evaluated by the selected obstruction gate
+before move inference. `obstructed`, `unknown`, failed, stale, or ineligible
+results keep the gate blocked. While blocked, do not run reference geometry,
+Board Recognition, legal-signature matching, or periodic board probes.
+
+AI obstruction clearing requires at least three distinct eligible `clear`
+frames spanning the configured minimum clear duration. Initially benchmark
+80, 100, and 120 ms against reviewed hardware sequences. Any non-clear result,
+inference failure, invalidating projector/calibration/model transition, or
+excessive inter-observation gap resets the clear sequence. Coalesced camera
+frames provide no evidence but do not reset an otherwise contiguous evaluated
+sequence solely because their sequence numbers were skipped.
+
+A transient obstruction result after the first candidate observation shall
+pause motion and settling evidence but shall not erase that provisional move.
+After the obstruction gate reopens, the tracker must independently derive the
+same move from a later distinct clear frame before acceptance. A different
+move replaces the provisional candidate, a board matching the accepted
+reference clears it, and calibration, model, game-position, or explicit
+tracking resets still discard it. Obstruction suspension alone shall never
+count as the second candidate observation.
+
 ### 7.5 `settling`
 
-The board appears clear. The tracker waits for a small number of mutually
-similar frames to ensure the candidate position is stationary.
+The board appears clear. The tracker waits for the configured settling
+duration and minimum number of mutually similar distinct fresh frames to
+ensure the candidate position is stationary.
+
+The frame that satisfies the obstruction-clear gate shall enter this state
+immediately as its initial comparison baseline. Obstruction clearance does not
+prove that a piece, shadow, exposure, or resulting board image is stationary,
+so tracker settling remains mandatory even for a perfectly classified clear
+frame.
 
 ### 7.6 `candidate`
 
@@ -556,8 +611,10 @@ The destination test shall confirm that:
 
 ### 13.3 Confirmation
 
-Both tests shall pass on at least two mutually similar settled frames before
-the move is accepted.
+Both tests shall pass for the configured candidate-stability duration and
+minimum number of mutually similar distinct fresh frames before the move is
+accepted. The initial migration profile shall require at least two distinct
+frames.
 
 ## 14. Move Acceptance
 
@@ -784,6 +841,12 @@ On the current 1920x1080 C930e camera:
 - UI and projector updates shall not block camera capture.
 - Runtime diagnostic compression and file output shall not block move
   acceptance.
+- Camera callbacks shall submit immutable frame envelopes without running
+  gameplay recognition synchronously.
+- Recognition shall keep at most one in-flight frame and one newest pending
+  frame; stale backlogs shall never be processed.
+- Timing requirements shall use capture timestamps and distinct fresh frames,
+  not scheduler-tick counts.
 
 Performance optimization shall not weaken reference integrity or ambiguity
 rejection.

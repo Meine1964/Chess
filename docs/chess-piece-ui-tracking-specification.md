@@ -629,10 +629,13 @@ move after an update.
 
 A visible toggle shall switch between one numbered full move per line and one
 continuous sequence of moves. The selected presentation shall persist across
-application restarts. Offline mode shall use the authoritative `LegalGame`
-history; an attached Lichess game shall use its authoritative server move
-history. Reset and undo shall remove the corresponding displayed moves, and an
-empty or diagnostic position shall show that no moves have been recorded.
+application restarts. Continuous notation shall remain one logical sequence
+but wrap visually at the width of the notation pane so the entire game can be
+read without horizontal scrolling. Offline mode shall use the authoritative
+`LegalGame` history; an attached Lichess game shall use its authoritative
+server move history. Reset and undo shall remove the corresponding displayed
+moves, and an empty or diagnostic position shall show that no moves have been
+recorded.
 
 ### 5.3 Cache
 
