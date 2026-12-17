@@ -1084,8 +1084,6 @@ def test_main_commands_are_available_from_menus(
     diagnostics_menu = window.menuBar().actions()[5].menu()
     assert diagnostics_menu is not None
     assert [action.text() for action in diagnostics_menu.actions()] == [
-        "Board setup / diagnostic",
-        "",
         "Capture raw camera frame",
         "Show physical occupancy only",
         "Reset obstruction baseline",

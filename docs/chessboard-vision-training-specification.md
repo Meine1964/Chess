@@ -872,11 +872,12 @@ When AI is selected, it is the sole obstruction gate in Offline, Lichess and
 Board setup, including starting-position and promotion checks. Use only
 fresh eligible calibrated images with resolved board orientation; piece-side
 inference can still follow the gate. `obstructed` and
-`unknown` block immediately. Reopen only after at least three distinct
+`unknown` block immediately. Reopen only after at least four distinct
 consecutive `clear` observations spanning the configured minimum clear
 duration. The first fresh-frame migration shall compare 80, 100, and 120 ms
 profiles; hardware sequence review selects the release value. Reset the streak
-on a gap over the configured maximum (initially 150 ms), on an ineligible
+on a gap over the configured maximum (500 ms for the supported low-light
+camera cadence), on an ineligible
 observation, on an inference error, on any non-clear result, or when changing
 models. Coalesced camera frames are not observations and add no clear evidence;
 intervening sequence numbers alone do not reset the streak while evaluated
@@ -899,15 +900,19 @@ Legacy baseline reset, edge-triggered reach capture, and recording an
 edge-versus-AI comparison use the legacy gate and are unavailable while the
 AI gate is selected. An in-progress comparison must finish before switching.
 Acceptance: selecting an AI never consults the legacy gate to accept a move;
-the configured elapsed clear duration and at least three distinct fresh clear
+the configured elapsed clear duration and at least four distinct fresh clear
 observations reopen it; uncertainty, stale observations, an invalid artifact
 and inference failure cannot authorize recognition.
 
 The current implementation samples obstruction independently of the move
 tracker from a bounded fresh-frame dispatcher before gameplay consumes the
 result. It retains only the newest pending camera-frame sequence and uses a
-100 ms minimum clear duration with a 150 ms maximum evaluated-frame gap. This
-first migration still executes in the Qt owning thread. The next migration
+100 ms minimum clear duration, four required clear observations, a 500 ms
+maximum evaluated-frame gap, and limits recognition starts to approximately
+15 Hz. Work taking at least 67 ms adds no further delay before the newest
+pending frame.
+This first migration
+still executes in the Qt owning thread. The next migration
 replaces that execution context with the specified obstruction-first worker:
 one inference in flight and only the newest eligible pending frame.
 Only fresh calibrated frames in normal black-output mode can update the
@@ -998,7 +1003,7 @@ second veto in that trial.
   both the third distinct consecutive `clear` and the profile's minimum clear
   duration have been reached. Evaluate at least 80, 100, and 120 ms initially.
   Reset across a missing evaluated observation or a timestamp gap over the
-  profile's maximum gap, initially 150 ms. Unreviewed and uncertain labels are
+  profile's maximum gap, currently 500 ms. Unreviewed and uncertain labels are
   not evidence, but do not change the replay of the AI's decisions.
 - Report review coverage; premature clear frames per reviewed obstructed
   frame; and estimated false-block time per assessed clear time. Count a time

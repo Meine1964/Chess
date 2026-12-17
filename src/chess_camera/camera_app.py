@@ -4,6 +4,7 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from math import ceil
 from pathlib import Path
 from time import monotonic, perf_counter
 from typing import Literal, cast
@@ -325,24 +326,47 @@ class _OfflineBoardSelection:
     source: Square
 
 
+@dataclass(frozen=True)
+class _FreshFrameTiming:
+    sequence: int
+    frame_age_seconds: float
+    start_interval_seconds: float | None
+    processing_seconds: float
+    coalesced_frames: int
+
+
 class _FreshFrameDispatcher:
     def __init__(
         self,
         process: Callable[[int], None],
-        schedule: Callable[[Callable[[], None]], None],
+        schedule: Callable[[int, Callable[[], None]], None],
+        *,
+        minimum_start_interval_milliseconds: int = 67,
+        clock: Callable[[], float] = monotonic,
+        observe: Callable[[_FreshFrameTiming], None] | None = None,
     ) -> None:
+        if minimum_start_interval_milliseconds < 0:
+            raise ValueError("Minimum start interval cannot be negative.")
         self._process = process
         self._schedule_callback = schedule
+        self._minimum_start_interval_seconds = (
+            minimum_start_interval_milliseconds / 1000
+        )
+        self._clock = clock
+        self._observe = observe
         self._pending_sequence = 0
+        self._pending_offered_at: float | None = None
         self._processed_sequence = 0
         self._scheduled = False
         self._running = False
         self._stopped = False
+        self._last_started_at: float | None = None
 
     def offer(self, sequence: int) -> None:
         if self._stopped or sequence <= self._pending_sequence:
             return
         self._pending_sequence = sequence
+        self._pending_offered_at = self._clock()
         self._schedule()
 
     def stop(self) -> None:
@@ -352,7 +376,15 @@ class _FreshFrameDispatcher:
         if self._scheduled or self._running or self._stopped:
             return
         self._scheduled = True
-        self._schedule_callback(self._drain)
+        delay_milliseconds = 0
+        if self._last_started_at is not None:
+            remaining = (
+                self._last_started_at
+                + self._minimum_start_interval_seconds
+                - self._clock()
+            )
+            delay_milliseconds = max(0, ceil(remaining * 1000))
+        self._schedule_callback(delay_milliseconds, self._drain)
 
     def _drain(self) -> None:
         self._scheduled = False
@@ -362,11 +394,35 @@ class _FreshFrameDispatcher:
         if sequence <= self._processed_sequence:
             return
         self._running = True
+        started_at = self._clock()
+        start_interval = (
+            None
+            if self._last_started_at is None
+            else max(0.0, started_at - self._last_started_at)
+        )
+        frame_age = (
+            0.0
+            if self._pending_offered_at is None
+            else max(0.0, started_at - self._pending_offered_at)
+        )
+        coalesced_frames = max(0, sequence - self._processed_sequence - 1)
+        self._last_started_at = started_at
         try:
             self._process(sequence)
         finally:
+            finished_at = self._clock()
             self._processed_sequence = sequence
             self._running = False
+            if self._observe is not None:
+                self._observe(
+                    _FreshFrameTiming(
+                        sequence,
+                        frame_age,
+                        start_interval,
+                        max(0.0, finished_at - started_at),
+                        coalesced_frames,
+                    )
+                )
         if self._pending_sequence > sequence:
             self._schedule()
 
@@ -1893,9 +1949,11 @@ class CameraWindow(QMainWindow):
         self._video_sink.videoFrameChanged.connect(self._receive_video_frame)
         self._capture_session.setVideoSink(self._video_sink)
         self._camera_frame_sequence = 0
+        self._live_gameplay_telemetry = LiveGameplayTelemetry()
         self._fresh_frame_dispatcher = _FreshFrameDispatcher(
             self._process_fresh_camera_frame,
-            lambda callback: QTimer.singleShot(0, callback),
+            lambda delay, callback: QTimer.singleShot(delay, callback),
+            observe=self._record_fresh_frame_timing,
         )
 
         self._preview = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
@@ -2618,19 +2676,6 @@ class CameraWindow(QMainWindow):
 
         self._game_menu = self.menuBar().addMenu("&Game")
         self._game_menu.addAction("Resync to Lichess", self._request_lichess_resync)
-        self._game_mode_action_group = QActionGroup(self)
-        self._game_mode_action_group.setExclusive(True)
-        self._diagnostic_mode_action = QAction(
-            "Board setup / diagnostic",
-            self,
-        )
-        self._diagnostic_mode_action.setCheckable(True)
-        self._diagnostic_mode_action.triggered.connect(
-            lambda: self._game_mode_selector.setCurrentIndex(0)
-        )
-        self._game_mode_action_group.addAction(
-            self._diagnostic_mode_action
-        )
         self._offline_mode_action = self._game_menu.addAction(
             "Offline legal game"
         )
@@ -2638,7 +2683,6 @@ class CameraWindow(QMainWindow):
         self._offline_mode_action.triggered.connect(
             lambda: self._game_mode_selector.setCurrentIndex(1)
         )
-        self._game_mode_action_group.addAction(self._offline_mode_action)
         confirm_board = self._game_menu.addAction("Confirm physical board matches")
         confirm_board.setToolTip("Use only after checking that every physical piece matches the UI.")
         confirm_board.setEnabled(False)
@@ -2684,8 +2728,6 @@ class CameraWindow(QMainWindow):
         calibration_menu.addAction(self._cancel_calibration_button)
 
         diagnostics_menu = self.menuBar().addMenu("&Diagnostics")
-        diagnostics_menu.addAction(self._diagnostic_mode_action)
-        diagnostics_menu.addSeparator()
         self._capture_raw_frame_action = diagnostics_menu.addAction(
             "Capture raw camera frame"
         )
@@ -2852,7 +2894,6 @@ class CameraWindow(QMainWindow):
 
     def _sync_game_mode_actions(self) -> None:
         diagnostic = self._game_mode_selector.currentData() == "diagnostic"
-        self._diagnostic_mode_action.setChecked(diagnostic)
         self._offline_mode_action.setChecked(not diagnostic)
         CameraWindow._refresh_board_interaction(self)
 
@@ -4285,6 +4326,8 @@ class CameraWindow(QMainWindow):
         self._alignment_monitor.set_black()
         self._restore_remembered_square()
         self._calibration_progress.setVisible(True)
+        if self._snapshot_visible:
+            CameraWindow._resume_live_camera(self)
         if self._latest_frame is None:
             return
         selected_screen = self._screens[
@@ -5317,6 +5360,7 @@ class CameraWindow(QMainWindow):
         self._obstruction_frame = frame
         self._obstruction_ai_observed_at = now
         detector = self._obstruction_ai
+        inference_started = perf_counter()
         try:
             if detector is None:
                 raise ValueError("Select an available Obstruction AI or Board-edge motion in Settings.")
@@ -5327,11 +5371,25 @@ class CameraWindow(QMainWindow):
             self._obstruction_detected = False
             self._projector_status.setText(f"Physical recognition paused: {error}")
             return
+        inference_seconds = perf_counter() - inference_started
         self._obstruction_detected = result.decision == "obstructed"
         self._obstruction_blocking = gate.observe(
             result.decision,
             observed_at=now,
         )
+        status = gate.latest
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None and status is not None:
+            telemetry.obstruction_observation(
+                decision=result.decision,
+                probability=result.probability,
+                inference_seconds=inference_seconds,
+                blocking=status.blocking,
+                clear_count=status.clear_count,
+                clear_duration_ms=status.clear_duration_ms,
+                observation_gap_ms=status.observation_gap_ms,
+                reset_reason=status.reset_reason,
+            )
 
     def _timed_occupancy_tick(self) -> None:
         if self._exclusive_board_diagnostic_active:
@@ -5346,7 +5404,14 @@ class CameraWindow(QMainWindow):
         edge_count = edge_detector.observation_count
         tracker_count = tracker.observation_count
         started_at = perf_counter()
+        obstruction_started = perf_counter()
         self._sample_obstruction()
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.processing_stage(
+                "obstruction",
+                perf_counter() - obstruction_started,
+            )
         self._update_obstruction_indicator()
         self._update_occupancy()
         finished_at = perf_counter()
@@ -6189,6 +6254,8 @@ class CameraWindow(QMainWindow):
                 self._board_widget.set_occupied_squares(
                     position_update.position
                 )
+                if telemetry is not None:
+                    telemetry.mark_ui_updated(at=monotonic())
                 self._board_widget.set_last_move(expected_move)
                 self._persist_piece_position(position_update.position)
                 self._lichess_sync_status.setText(synchronization.message)
@@ -6465,6 +6532,8 @@ class CameraWindow(QMainWindow):
             )
         self._board_widget.set_pieces(position_update.position)
         self._board_widget.set_occupied_squares(position_update.position)
+        if telemetry is not None:
+            telemetry.mark_ui_updated(at=monotonic())
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_guidance_move(None)
         self._last_rejected_move = None
@@ -7164,6 +7233,9 @@ class CameraWindow(QMainWindow):
             self._pending_offline_games = None
         self._board_widget.set_pieces(legal_move.position)
         self._board_widget.set_occupied_squares(legal_move.position)
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.mark_ui_updated(at=monotonic())
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_guidance_move(None)
         self._board_widget.set_last_move(move)
@@ -7379,6 +7451,8 @@ class CameraWindow(QMainWindow):
             )
         self._board_widget.set_pieces(position_update.position)
         self._board_widget.set_occupied_squares(position_update.position)
+        if telemetry is not None:
+            telemetry.mark_ui_updated(at=monotonic())
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_last_move(move)
         self._last_rejected_move = None
@@ -7667,6 +7741,9 @@ class CameraWindow(QMainWindow):
         self,
         move: tuple[tuple[int, int], tuple[int, int]],
     ) -> None:
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.mark_projector_requested(at=monotonic())
         if (
             self._board_orientation_needs_detection
             or self._piece_side_orientation_needs_detection
@@ -7710,6 +7787,9 @@ class CameraWindow(QMainWindow):
         self,
         move: tuple[tuple[int, int], tuple[int, int]],
     ) -> None:
+        telemetry = getattr(self, "_live_gameplay_telemetry", None)
+        if telemetry is not None:
+            telemetry.mark_projector_requested(at=monotonic())
         if (
             self._board_orientation_needs_detection
             or self._piece_side_orientation_needs_detection
@@ -12187,6 +12267,15 @@ class CameraWindow(QMainWindow):
 
     def _process_fresh_camera_frame(self, _sequence: int) -> None:
         self._timed_occupancy_tick()
+
+    def _record_fresh_frame_timing(self, timing: _FreshFrameTiming) -> None:
+        self._live_gameplay_telemetry.scheduler_observation(
+            sequence=timing.sequence,
+            frame_age_seconds=timing.frame_age_seconds,
+            start_interval_seconds=timing.start_interval_seconds,
+            processing_seconds=timing.processing_seconds,
+            coalesced_frames=timing.coalesced_frames,
+        )
 
     def _refresh_live_preview(self) -> None:
         if (

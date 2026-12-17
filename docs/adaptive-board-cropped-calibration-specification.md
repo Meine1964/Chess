@@ -406,8 +406,16 @@ Every board-cropped failure shows an instruction that matches its category
   square contrast required for board detection. The configured illumination
   is restored when startup verification completes.
 - A matching live camera grid verifies the camera only. Startup also
-  projects the existing optical recovery patterns, even when the camera
-  grid matches. Previous dot validation does not count as a live check.
+  performs a live optical check, even when the camera grid matches. Previous
+  dot validation does not count as a live check. The matching-grid fast path
+  copies the first available projector-black frame, immediately displays its
+  first verification pattern, and runs live full-board localization from the
+  copied black frame while that pattern is visible. Optical capture still
+  begins only after live localization confirms the board grid, because a
+  saved-grid optical response alone cannot distinguish projector alignment
+  from board movement. Once localized, the shifted measurement pattern and
+  inverse accept the saved mapping unchanged when the optical score is at
+  least 0.4 and the measured residual is at most 5% of a square.
   Mark projector alignment OK and resume gameplay only after optical
   verification succeeds. An aligned mapping is not rewritten; a verified
   correction replaces it through the normal recovery save path. If the

@@ -98,7 +98,20 @@ _ACCEPTED_MOVE_COLUMNS = {
     "tracker_seconds": "REAL NOT NULL DEFAULT 0",
     "occupancy_seconds": "REAL NOT NULL DEFAULT 0",
     "decision_details": "TEXT NOT NULL DEFAULT '{}'",
+    "scheduler_details": "TEXT NOT NULL DEFAULT '[]'",
+    "obstruction_details": "TEXT NOT NULL DEFAULT '[]'",
+    "stage_seconds": "TEXT NOT NULL DEFAULT '{}'",
+    "ui_update_seconds": "REAL",
+    "projector_request_seconds": "REAL",
 }
+
+_UNRESOLVED_ATTEMPT_COLUMNS = {
+    "scheduler_details": "TEXT NOT NULL DEFAULT '[]'",
+    "obstruction_details": "TEXT NOT NULL DEFAULT '[]'",
+    "stage_seconds": "TEXT NOT NULL DEFAULT '{}'",
+}
+
+_MAX_OBSERVATIONS = 128
 
 
 @contextmanager
@@ -136,7 +149,10 @@ def _ensure_schema(connection: sqlite3.Connection) -> None:
             last_message TEXT
         )
     """)
-    for table, columns in (("accepted_moves", _ACCEPTED_MOVE_COLUMNS),):
+    for table, columns in (
+        ("accepted_moves", _ACCEPTED_MOVE_COLUMNS),
+        ("unresolved_attempts", _UNRESOLVED_ATTEMPT_COLUMNS),
+    ):
         existing = {
             str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")
         }
@@ -283,6 +299,9 @@ class _MoveAttempt:
     occupancy_seconds: float = 0.0
     decision_details: dict[str, object] = field(default_factory=dict)
     last_message: str | None = None
+    scheduler_details: list[dict[str, object]] = field(default_factory=list)
+    obstruction_details: list[dict[str, object]] = field(default_factory=list)
+    stage_seconds: dict[str, float] = field(default_factory=dict)
 
 
 class LiveGameplayTelemetry:
@@ -294,6 +313,86 @@ class LiveGameplayTelemetry:
         self._eligible_at_this_tick: float | None = None
         self._frame_counted_this_tick = False
         self._write_failed = False
+        self._pending_scheduler_details: list[dict[str, object]] = []
+        self._pending_obstruction_details: list[dict[str, object]] = []
+        self._pending_acceptance: tuple[int, float, float | None] | None = None
+
+    @staticmethod
+    def _append_observation(
+        observations: list[dict[str, object]],
+        details: dict[str, object],
+    ) -> None:
+        observations.append(details)
+        if len(observations) > _MAX_OBSERVATIONS:
+            del observations[:-_MAX_OBSERVATIONS]
+
+    def scheduler_observation(
+        self,
+        *,
+        sequence: int,
+        frame_age_seconds: float,
+        start_interval_seconds: float | None,
+        processing_seconds: float,
+        coalesced_frames: int,
+    ) -> None:
+        details: dict[str, object] = {
+            "sequence": sequence,
+            "frame_age_ms": round(max(0.0, frame_age_seconds) * 1000, 3),
+            "start_interval_ms": (
+                None
+                if start_interval_seconds is None
+                else round(max(0.0, start_interval_seconds) * 1000, 3)
+            ),
+            "processing_ms": round(max(0.0, processing_seconds) * 1000, 3),
+            "coalesced_frames": max(0, coalesced_frames),
+        }
+        target = (
+            self._pending_scheduler_details
+            if self._attempt is None
+            else self._attempt.scheduler_details
+        )
+        self._append_observation(target, details)
+
+    def obstruction_observation(
+        self,
+        *,
+        decision: str,
+        probability: float,
+        inference_seconds: float,
+        blocking: bool,
+        clear_count: int,
+        clear_duration_ms: float,
+        observation_gap_ms: float | None,
+        reset_reason: str | None,
+    ) -> None:
+        details: dict[str, object] = {
+            "decision": decision,
+            "probability": round(probability, 6),
+            "inference_ms": round(max(0.0, inference_seconds) * 1000, 3),
+            "blocking": blocking,
+            "clear_count": max(0, clear_count),
+            "clear_duration_ms": round(max(0.0, clear_duration_ms), 3),
+            "observation_gap_ms": (
+                None
+                if observation_gap_ms is None
+                else round(max(0.0, observation_gap_ms), 3)
+            ),
+            "reset_reason": reset_reason,
+        }
+        target = (
+            self._pending_obstruction_details
+            if self._attempt is None
+            else self._attempt.obstruction_details
+        )
+        self._append_observation(target, details)
+
+    def processing_stage(self, stage: str, seconds: float) -> None:
+        sample = self._attempt
+        if sample is None:
+            return
+        sample.stage_seconds[stage] = (
+            sample.stage_seconds.get(stage, 0.0) + max(0.0, seconds)
+        )
 
     def begin_tick(self) -> float:
         self._eligible_at_this_tick = None
@@ -383,7 +482,11 @@ class LiveGameplayTelemetry:
                 self._finish_unresolved("observation-changed", at)
             sample = self._attempt = _MoveAttempt(
                 model_digest, mode, game_id, position, expected_uci,
+                scheduler_details=self._pending_scheduler_details,
+                obstruction_details=self._pending_obstruction_details,
             )
+            self._pending_scheduler_details = []
+            self._pending_obstruction_details = []
         if sample.wall_started is None:
             sample.wall_started = at
         if sample.started is None:
@@ -502,6 +605,9 @@ class LiveGameplayTelemetry:
             eligible_frames=1,
             pending_uncertain_occupancy=pending_uncertain,
             wall_started=at,
+            scheduler_details=sample.scheduler_details.copy(),
+            obstruction_details=sample.obstruction_details.copy(),
+            stage_seconds=sample.stage_seconds.copy(),
         )
         self._attempt = replacement
         return replacement
@@ -513,12 +619,12 @@ class LiveGameplayTelemetry:
     def accept(
         self, move_kind: str, *, at: float, uci: str | None = None,
         san: str | None = None,
-    ) -> None:
+    ) -> int | None:
         self.pause(at)
         sample = self._attempt
         self._attempt = None
         if sample is None or sample.mixed_models:
-            return
+            return None
         if sample.last_state is not None and sample.last_state_at is not None:
             sample.state_seconds[sample.last_state] = (
                 sample.state_seconds.get(sample.last_state, 0.0)
@@ -538,7 +644,7 @@ class LiveGameplayTelemetry:
             if sample.promotion_selection_started is None
             else max(0.0, at - sample.promotion_selection_started)
         )
-        self._write(
+        rowid = self._write(
             """
             INSERT INTO accepted_moves (
                 model_digest, mode, game_id, move_kind, recorded_at, seconds,
@@ -546,8 +652,9 @@ class LiveGameplayTelemetry:
                 uncertain_colour, verification_retries, uci, san, wall_seconds,
                 recognition_wall_seconds, promotion_selection_seconds,
                 state_counts, state_seconds, tracker_seconds, occupancy_seconds,
-                decision_details
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                decision_details, scheduler_details, obstruction_details,
+                stage_seconds
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sample.model_digest, sample.mode, sample.game_id, move_kind,
@@ -565,6 +672,46 @@ class LiveGameplayTelemetry:
                 ),
                 sample.tracker_seconds, sample.occupancy_seconds,
                 _json_text(sample.decision_details),
+                _json_text(sample.scheduler_details),
+                _json_text(sample.obstruction_details),
+                _json_text({
+                    key: round(value, 6)
+                    for key, value in sample.stage_seconds.items()
+                }),
+            ),
+        )
+        self._pending_acceptance = (
+            None if rowid is None else (rowid, at, None)
+        )
+        return rowid
+
+    def mark_ui_updated(self, *, at: float) -> None:
+        pending = self._pending_acceptance
+        if pending is None:
+            return
+        rowid, accepted_at, _ = pending
+        self._pending_acceptance = (
+            rowid,
+            accepted_at,
+            max(0.0, at - accepted_at),
+        )
+
+    def mark_projector_requested(self, *, at: float) -> None:
+        pending = self._pending_acceptance
+        self._pending_acceptance = None
+        if pending is None:
+            return
+        rowid, accepted_at, ui_seconds = pending
+        self._write(
+            """
+            UPDATE accepted_moves
+            SET ui_update_seconds = ?, projector_request_seconds = ?
+            WHERE rowid = ?
+            """,
+            (
+                ui_seconds,
+                max(0.0, at - accepted_at),
+                rowid,
             ),
         )
 
@@ -625,8 +772,9 @@ class LiveGameplayTelemetry:
                 wall_seconds, eligible_frames, occupancy_used, colour_used,
                 uncertain_occupancy, uncertain_colour, verification_retries,
                 state_counts, state_seconds, tracker_seconds, occupancy_seconds,
-                decision_details, last_message
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                decision_details, last_message, scheduler_details,
+                obstruction_details, stage_seconds
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sample.model_digest, sample.mode, sample.game_id,
@@ -641,18 +789,31 @@ class LiveGameplayTelemetry:
                 }),
                 sample.tracker_seconds, sample.occupancy_seconds,
                 _json_text(sample.decision_details), sample.last_message,
+                _json_text(sample.scheduler_details),
+                _json_text(sample.obstruction_details),
+                _json_text({
+                    key: round(value, 6)
+                    for key, value in sample.stage_seconds.items()
+                }),
             ),
         )
 
-    def _write(self, sql: str, parameters: tuple[object, ...]) -> None:
+    def _write(
+        self,
+        sql: str,
+        parameters: tuple[object, ...],
+    ) -> int | None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with _connect(self.path) as connection:
                 _ensure_schema(connection)
-                connection.execute(sql, parameters)
+                cursor = connection.execute(sql, parameters)
+                rowid = cursor.lastrowid
         except (OSError, sqlite3.Error) as error:
             if not self._write_failed:
                 _LOGGER.warning("Could not persist live gameplay measurements: %s", error)
             self._write_failed = True
+            return None
         else:
             self._write_failed = False
+            return rowid

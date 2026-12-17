@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
@@ -50,11 +51,11 @@ def test_turn_indicator_is_hidden_in_diagnostic_mode() -> None:
 
 
 def test_fresh_frame_dispatcher_coalesces_to_newest_pending_frame() -> None:
-    scheduled = []
+    scheduled: list[tuple[int, Callable[[], None]]] = []
     processed = []
     dispatcher = _FreshFrameDispatcher(
         processed.append,
-        scheduled.append,
+        lambda delay, callback: scheduled.append((delay, callback)),
     )
 
     dispatcher.offer(1)
@@ -62,29 +63,100 @@ def test_fresh_frame_dispatcher_coalesces_to_newest_pending_frame() -> None:
     dispatcher.offer(3)
 
     assert len(scheduled) == 1
-    scheduled.pop()()
+    delay, callback = scheduled.pop()
+    assert delay == 0
+    callback()
     assert processed == [3]
 
 
+def test_fresh_frame_dispatcher_reports_frame_cadence_and_coalescing() -> None:
+    scheduled: list[tuple[int, Callable[[], None]]] = []
+    observed = []
+    now = [1.0]
+
+    def process(sequence: int) -> None:
+        assert sequence == 3
+        now[0] = 1.03
+
+    dispatcher = _FreshFrameDispatcher(
+        process,
+        lambda delay, callback: scheduled.append((delay, callback)),
+        clock=lambda: now[0],
+        observe=observed.append,
+    )
+    dispatcher.offer(1)
+    dispatcher.offer(2)
+    dispatcher.offer(3)
+    now[0] = 1.01
+
+    _delay, callback = scheduled.pop()
+    callback()
+
+    assert len(observed) == 1
+    timing = observed[0]
+    assert timing.sequence == 3
+    assert timing.frame_age_seconds == pytest.approx(0.01)
+    assert timing.start_interval_seconds is None
+    assert timing.processing_seconds == pytest.approx(0.02)
+    assert timing.coalesced_frames == 2
+
+
 def test_fresh_frame_dispatcher_retains_offer_during_processing() -> None:
-    scheduled = []
+    scheduled: list[tuple[int, Callable[[], None]]] = []
     processed = []
     dispatcher: _FreshFrameDispatcher
+    now = [0.0]
 
     def process(sequence: int) -> None:
         processed.append(sequence)
         dispatcher.offer(sequence + 1)
         dispatcher.offer(sequence + 2)
 
-    dispatcher = _FreshFrameDispatcher(process, scheduled.append)
+    dispatcher = _FreshFrameDispatcher(
+        process,
+        lambda delay, callback: scheduled.append((delay, callback)),
+        clock=lambda: now[0],
+    )
     dispatcher.offer(4)
 
-    scheduled.pop()()
+    delay, callback = scheduled.pop()
+    assert delay == 0
+    callback()
     assert processed == [4]
     assert len(scheduled) == 1
+    delay, callback = scheduled.pop()
+    assert delay == 67
     dispatcher.stop()
-    scheduled.pop()()
+    callback()
     assert processed == [4]
+
+
+def test_fresh_frame_dispatcher_adds_no_delay_after_slow_processing() -> None:
+    scheduled: list[tuple[int, Callable[[], None]]] = []
+    processed = []
+    now = [0.0]
+    dispatcher: _FreshFrameDispatcher
+
+    def process(sequence: int) -> None:
+        processed.append(sequence)
+        if sequence == 1:
+            now[0] = 0.15
+            dispatcher.offer(2)
+
+    dispatcher = _FreshFrameDispatcher(
+        process,
+        lambda delay, callback: scheduled.append((delay, callback)),
+        clock=lambda: now[0],
+    )
+    dispatcher.offer(1)
+
+    _delay, callback = scheduled.pop()
+    callback()
+
+    delay, callback = scheduled.pop()
+    assert delay == 0
+    callback()
+    assert processed == [1, 2]
 
 
 def test_obstruction_gate_requires_frames_and_clear_duration() -> None:
@@ -93,13 +165,35 @@ def test_obstruction_gate_requires_frames_and_clear_duration() -> None:
     gate = ObstructionClearGate()
 
     assert gate.observe("clear", observed_at=1.00)
-    assert gate.observe("clear", observed_at=1.04)
-    assert gate.observe("clear", observed_at=1.08)
-    assert not gate.observe("clear", observed_at=1.10)
-    assert gate.observe("unknown", observed_at=1.12)
-    assert gate.observe("clear", observed_at=1.30)
-    assert gate.observe("clear", observed_at=1.34)
-    assert gate.observe("clear", observed_at=1.50)
+    assert gate.observe("clear", observed_at=1.22)
+    assert gate.observe("clear", observed_at=1.44)
+    assert not gate.observe("clear", observed_at=1.66)
+    assert gate.observe("unknown", observed_at=1.70)
+    assert gate.observe("clear", observed_at=2.10)
+    assert gate.observe("clear", observed_at=2.32)
+    assert gate.observe("clear", observed_at=2.54)
+    assert not gate.observe("clear", observed_at=2.76)
+    assert gate.latest is not None
+    assert gate.latest.clear_count == 4
+    assert gate.latest.clear_duration_ms == pytest.approx(660)
+    assert gate.latest.observation_gap_ms == pytest.approx(220)
+    assert gate.latest.reset_reason is None
+
+
+def test_obstruction_gate_resets_after_missing_supported_camera_periods() -> None:
+    from src.chess_camera.obstruction_ai import ObstructionClearGate
+
+    gate = ObstructionClearGate()
+
+    assert gate.observe("clear", observed_at=1.00)
+    assert gate.observe("clear", observed_at=1.22)
+    assert gate.observe("clear", observed_at=1.73)
+    assert gate.latest is not None
+    assert gate.latest.reset_reason == "observation-gap"
+    assert gate.latest.clear_count == 1
+    assert gate.observe("clear", observed_at=1.95)
+    assert gate.observe("clear", observed_at=2.17)
+    assert not gate.observe("clear", observed_at=2.39)
 
 
 def test_san_move_history_pairs_white_and_black_moves() -> None:
@@ -2651,15 +2745,17 @@ def test_selected_obstruction_ai_controls_gate_without_edge_veto(monkeypatch, mo
 
     assert observe("clear")
     assert observe("clear")
+    assert observe("clear")
     assert not observe("clear")
-    assert detector.observe.call_count == 3
+    assert detector.observe.call_count == 4
     assert observe("obstructed")
     assert window._obstruction_detected
     assert observe("unknown")
     assert not window._obstruction_detected
     assert observe("clear")
     assert observe("clear")
-    assert observe("clear", delay=0.2)
+    assert observe("clear", delay=0.6)
+    assert observe("clear")
     assert observe("clear")
     assert not observe("clear")
     detector.observe.side_effect = ValueError("model failed")

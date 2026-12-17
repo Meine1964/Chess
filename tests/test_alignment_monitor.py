@@ -1,6 +1,7 @@
 import json
 import os
 from dataclasses import replace
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -378,8 +379,17 @@ def _drive_recovery(
     occupied: frozenset[tuple[int, int]] = frozenset(),
     dark_stages: frozenset[str] = frozenset(),
 ) -> None:
-    for _step in range(20):
+    for _step in range(30):
         if monitor._recovery is None:
+            if monitor.startup_verification_pending and monitor.output_mode == "black":
+                _check_at(
+                    monitor,
+                    clock,
+                    clock.now + 0.6,
+                    detection,
+                    _scene(board_grid, occupied=occupied),
+                )
+                continue
             return
         projected, details = events["requested"][-1]
         lit = camera_shift is not None and details["stage"] not in dark_stages
@@ -430,6 +440,27 @@ def _requested_patterns(events: dict[str, list[object]]) -> list[str]:
     return [details["pattern"] for _pattern, details in events["requested"]]
 
 
+def test_alignment_monitor_uses_slow_idle_and_responsive_active_cadences() -> None:
+    monitor = AlignmentMonitor(
+        BoardDetector(),
+        interval_milliseconds=200,
+        idle_interval_milliseconds=30_000,
+    )
+
+    monitor.configure(_result(), (200, 200))
+    assert monitor._timer.interval() == 30_000
+
+    monitor.set_selected_square(0, 0)
+    assert monitor._timer.interval() == 200
+
+    monitor.set_black()
+    assert monitor._timer.interval() == 30_000
+
+    monitor.configure(_result(), (200, 200), startup_verification=True)
+    assert monitor._timer.interval() == 200
+    monitor.clear()
+
+
 _FRINGES = [f"fringe-{axis}-{step}" for axis in (0, 1) for step in range(4)]
 _STARTING_POSITION = frozenset(
     (row, column) for row in (0, 1, 6, 7) for column in range(8)
@@ -445,7 +476,7 @@ def test_startup_checks_projector_even_when_camera_grid_matches(
     monitor, events, clock = _recovering_monitor(live, saved_result=original)
 
     assert monitor.startup_verification_pending
-    assert _requested_patterns(events) == ["pattern"]
+    assert _requested_patterns(events) == ["measure-pattern"]
     assert not events["checked"]
     _drive_recovery(monitor, events, clock, live, live.grid_points, projector_shift)
 
@@ -460,7 +491,7 @@ def test_startup_checks_projector_even_when_camera_grid_matches(
     assert details["displacement_pixels"] == 0.0
     if projector_shift == 0.0:
         assert _requested_patterns(events) == [
-            "pattern", "inverse", "measure-pattern", "measure-inverse",
+            "measure-pattern", "measure-inverse",
         ]
         assert result is original
         assert details["mapping_changed"] is False
@@ -475,6 +506,72 @@ def test_startup_checks_projector_even_when_camera_grid_matches(
             _detection(offset_x=-projector_shift).grid_points,
             atol=0.3,
         )
+
+
+def test_matching_startup_projects_before_live_board_detection() -> None:
+    clock = _Clock()
+    monitor = AlignmentMonitor(BoardDetector(), clock=clock)
+    requested = []
+    monitor.recovery_projection_requested.connect(
+        lambda pattern, _message, details: requested.append((pattern, details))
+    )
+    monitor.configure(_result(), (200, 200), startup_verification=True)
+    monitor.accept_frame(_scene(_detection().grid_points))
+    started = []
+    monitor._thread_pool = SimpleNamespace(start=started.append)
+
+    monitor._start_check()
+
+    assert requested[0][1]["pattern"] == "startup-preview"
+    assert requested[0][1]["announce"] is True
+    assert len(started) == 1
+    assert monitor.output_mode == "black"
+
+
+def test_unstable_startup_preview_returns_to_black_before_retry() -> None:
+    clock = _Clock()
+    monitor = AlignmentMonitor(BoardDetector(), clock=clock)
+    requested = []
+    monitor.recovery_projection_requested.connect(
+        lambda _pattern, _message, details: requested.append(details)
+    )
+    monitor.configure(_result(), (200, 200), startup_verification=True)
+    monitor._request_startup_preview()
+    monitor._tracker._state = "candidate_accumulating"
+
+    monitor._check_completed(
+        monitor._generation,
+        _detection(offset_x=4),
+        _scene(_detection(offset_x=4).grid_points),
+    )
+
+    assert [details["pattern"] for details in requested] == [
+        "startup-preview",
+        "black",
+    ]
+    assert monitor._startup_detection_ready_at == pytest.approx(0.5)
+
+
+def test_recovery_pattern_captures_skip_repeated_board_detection() -> None:
+    live = _detection()
+    monitor, events, clock = _recovering_monitor(live)
+    pattern, _details = events["requested"][-1]
+    monitor.accept_frame(_scene(live.grid_points, pattern))
+    clock.now = 0.1
+    monitor.recovery_projection_shown()
+    clock.now = 0.7
+    monitor._thread_pool = SimpleNamespace(
+        start=lambda _task: pytest.fail(
+            "Recovery captures must not start board detection."
+        )
+    )
+
+    monitor._start_check()
+
+    assert _requested_patterns(events) == [
+        "measure-pattern",
+        "measure-inverse",
+    ]
 
 
 @pytest.mark.parametrize(

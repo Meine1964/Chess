@@ -555,8 +555,8 @@ def test_obstruction_score_separates_premature_clears_and_censored_withdrawals(t
     assert score.edge.reopen_delays_ms == ()
     assert score.edge.withdrawals_without_reopen == 2
     assert score.ai.premature_clear_frames == 0
-    assert score.ai.false_block_ms == 200
-    assert score.ai.reopen_delays_ms == (200,)
+    assert score.ai.false_block_ms == 300
+    assert score.ai.reopen_delays_ms == (300,)
     assert score.ai.withdrawals_without_reopen == 1
     assert score.ai_processing_p95_ms == 30
 

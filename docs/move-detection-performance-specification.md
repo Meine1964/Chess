@@ -105,7 +105,9 @@ choice persists and defaults to off.
   any frozen image and immediately returns to the physical position unless a
   focus preview is active. **Resume live camera** dismisses the frozen image
   and immediately shows the live preview or physical position according to
-  the setting and focus state.
+  the setting and focus state. Successful calibration also dismisses any
+  frozen pre-calibration image so Offline and Lichess modes return to the
+  physical position automatically when live preview is off.
 
 ### 4.3 Acceptance criteria
 
@@ -644,7 +646,7 @@ only the newest eligible pending frame is retained.
 
 The gate shall reopen only after both:
 
-- at least three distinct eligible frames are classified `clear`; and
+- at least four distinct eligible frames are classified `clear`; and
 - a configured minimum clear duration has elapsed from the first qualifying
   clear frame.
 
@@ -652,10 +654,14 @@ The first migration shall benchmark clear durations of 80, 100, and 120 ms;
 none is a permanent release value until reviewed hardware sequences select it.
 An `obstructed` or `unknown` result, inference failure, projector or calibration
 invalidation, model change, or inter-observation gap beyond the configured
-maximum resets the clear sequence. Frames deliberately coalesced before
-obstruction inference provide no clear evidence; if the resulting interval
-between evaluated frames remains within the maximum gap, the sequence need not
-reset solely because unused camera frames had intervening sequence numbers.
+maximum resets the clear sequence. The release maximum is 500 ms. This covers
+the observed 212 ms mean and 308 ms maximum evaluated-frame periods of the
+supported C930e setup while still rejecting a missing observation interval
+longer than two normal low-light camera periods. Frames deliberately coalesced
+before obstruction inference provide no clear evidence; if the resulting
+interval between evaluated frames remains within the maximum gap, the sequence
+need not reset solely because unused camera frames had intervening sequence
+numbers.
 
 The clear frame that opens the gate shall be handed immediately to the tracker
 as the initial `settling` frame and baseline for the next similarity check. It
@@ -745,10 +751,30 @@ new scheduler with the existing baseline:
 Scheduler telemetry remains observational and shall not delay or alter move
 acceptance.
 
+For each persisted accepted or unresolved attempt, telemetry shall retain a
+bounded sequence of the most recent scheduler and obstruction observations.
+Each scheduler observation records the processed frame sequence, processing
+start interval, frame age at processing start, processing duration, and the
+number of older frames coalesced since the preceding drain. Each Obstruction
+AI observation records the decision, probability, inference duration,
+evaluated-frame gap, clear-frame count, clear duration, blocking result, and
+any gate-reset reason. The bounded history must include observations made
+before the first eligible tracker frame so obstruction reopening at the start
+of a move remains measurable.
+
+Accepted-move telemetry shall also record acceptance-to-UI-update and
+acceptance-to-projector-request durations. These timestamps measure when the
+logical board widgets have been updated and when accepted-move projection is
+requested; they do not claim that a physical projector has presented the
+frame.
+
 ### 9.8 Acceptance criteria
 
 1. A camera frame callback never performs gameplay recognition synchronously.
-2. At most one recognition job and one newest pending frame exist.
+2. At most one recognition job and one newest pending frame exist. Recognition
+   starts are limited to approximately 15 Hz; when a job itself takes at least
+   67 ms, the
+   newest pending frame starts without any additional delay.
 3. Repeated delivery or reuse of one frame cannot satisfy two fresh-frame
    confirmations.
 4. State transitions use elapsed duration and distinct-frame evidence rather
@@ -759,7 +785,7 @@ acceptance.
    prevent all downstream recognition work.
 7. While blocked, only obstruction inference and essential safety/control work
    run; the qualifying gate-opening frame enters tracker settling immediately.
-8. Reopening requires the configured elapsed clear duration and at least three
+8. Reopening requires the configured elapsed clear duration and at least four
    distinct eligible clear frames.
 9. Periodic occupancy work does not block an eligible exact-geometry move.
 10. Stale asynchronous AI output cannot change the active candidate or accepted
@@ -776,14 +802,30 @@ acceptance.
 Partially implemented. Every decoded camera frame now receives a monotonically
 increasing sequence and offers recognition work to a bounded dispatcher. The
 dispatcher retains only the newest pending sequence, schedules at most one
-drain at a time, and gameplay recognition is no longer connected to the 100 ms
-occupancy timer. The timer remains for unrelated layout refresh. Automatic
+drain at a time, and limits drain starts to approximately 15 Hz. A drain
+taking at least 67 ms starts the newest pending frame immediately on
+completion; a faster drain waits only for the remainder of the 67 ms start
+interval. Gameplay
+recognition is no longer connected to the occupancy timer; the timer remains
+for unrelated layout refresh. Automatic
 starting-position probes use monotonic elapsed time rather than frame or tick
 counts.
 
+The live-gameplay database persists bounded scheduler and Obstruction AI
+observations with each attempt, including pre-eligibility observations held
+while the gate is closed. Accepted rows also persist the measured UI-update
+and projector-request offsets. Existing databases migrate by adding nullable
+or JSON-defaulted columns without rewriting prior rows. Telemetry failures
+remain non-fatal and cannot change recognition or acceptance.
+
+The alignment monitor uses its responsive 200 ms cadence during startup,
+automatic recovery, and active projected-square verification. With verified
+geometry and black projector output, full-board localization runs on a
+30-second idle cadence so it cannot continuously contend with move recognition.
+
 The selected Obstruction AI now blocks immediately on a non-clear result and
-reopens only after at least three evaluated clear frames spanning 100 ms, with
-a 150 ms maximum evaluated-frame gap. Comparison replay uses recorded frame
+reopens only after at least four evaluated clear frames spanning 100 ms, with
+a 500 ms maximum evaluated-frame gap. Comparison replay uses recorded frame
 timestamps for the same temporal decision. A transient block after candidate
 1/2 suspends motion and settling evidence without erasing that provisional
 move; only a later distinct clear frame that independently derives the same

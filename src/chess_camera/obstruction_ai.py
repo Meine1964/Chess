@@ -24,14 +24,24 @@ DEFAULT_MODEL_PATH = (
     Path(__file__).resolve().parents[2] / "models" / "obstruction-detection.onnx"
 )
 ObstructionDecision = Literal["clear", "obstructed", "unknown"]
-OBSTRUCTION_MAX_OBSERVATION_GAP_MS = 150
+OBSTRUCTION_MAX_OBSERVATION_GAP_MS = 500
+OBSTRUCTION_REQUIRED_CLEAR_FRAMES = 4
+
+
+@dataclass(frozen=True)
+class ObstructionGateStatus:
+    blocking: bool
+    clear_count: int
+    clear_duration_ms: float
+    observation_gap_ms: float | None
+    reset_reason: str | None
 
 
 class ObstructionClearGate:
     def __init__(
         self,
         *,
-        required_clear_frames: int = 3,
+        required_clear_frames: int = OBSTRUCTION_REQUIRED_CLEAR_FRAMES,
         minimum_clear_ms: float = 100.0,
         maximum_gap_ms: float = OBSTRUCTION_MAX_OBSERVATION_GAP_MS,
     ) -> None:
@@ -50,6 +60,7 @@ class ObstructionClearGate:
         self._clear_count = 0
         self._first_clear_at: float | None = None
         self._last_observed_at: float | None = None
+        self.latest: ObstructionGateStatus | None = None
 
     def observe(
         self,
@@ -58,11 +69,19 @@ class ObstructionClearGate:
         observed_at: float | None = None,
     ) -> bool:
         at = monotonic() if observed_at is None else observed_at
+        gap_ms = (
+            None
+            if self._last_observed_at is None
+            else max(0.0, (at - self._last_observed_at) * 1000)
+        )
+        reset_reason: str | None = None
         if (
-            self._last_observed_at is not None
-            and (at - self._last_observed_at) * 1000 > self._maximum_gap_ms
+            gap_ms is not None
+            and gap_ms > self._maximum_gap_ms
         ):
-            self.reset()
+            self._clear_count = 0
+            self._first_clear_at = None
+            reset_reason = "observation-gap"
         self._last_observed_at = at
         if decision == "clear":
             if self._first_clear_at is None:
@@ -72,14 +91,26 @@ class ObstructionClearGate:
                 self._required_clear_frames,
             )
         else:
-            self.reset()
-            self._last_observed_at = at
-            return True
-        clear_ms = (at - self._first_clear_at) * 1000
-        return (
+            self._clear_count = 0
+            self._first_clear_at = None
+            reset_reason = decision
+        clear_ms = (
+            0.0
+            if self._first_clear_at is None
+            else max(0.0, (at - self._first_clear_at) * 1000)
+        )
+        blocking = decision != "clear" or (
             self._clear_count < self._required_clear_frames
             or clear_ms < self._minimum_clear_ms
         )
+        self.latest = ObstructionGateStatus(
+            blocking,
+            self._clear_count,
+            clear_ms,
+            gap_ms,
+            reset_reason,
+        )
+        return blocking
 
 
 def load_evaluated_obstruction_model(path: Path, expected_digest: str) -> "ObstructionAiModel":

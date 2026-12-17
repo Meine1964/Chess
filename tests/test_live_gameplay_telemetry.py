@@ -252,6 +252,72 @@ def test_profile_records_wall_active_state_and_move_identity(tmp_path):
     assert json.loads(details) == {"uci": "e2e4", "verification": "geometry-only"}
 
 
+def test_profile_persists_scheduler_obstruction_and_display_timing(tmp_path):
+    telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
+    telemetry.scheduler_observation(
+        sequence=7,
+        frame_age_seconds=0.012,
+        start_interval_seconds=0.081,
+        processing_seconds=0.063,
+        coalesced_frames=2,
+    )
+    telemetry.obstruction_observation(
+        decision="clear",
+        probability=0.1,
+        inference_seconds=0.009,
+        blocking=True,
+        clear_count=2,
+        clear_duration_ms=81,
+        observation_gap_ms=80,
+        reset_reason=None,
+    )
+    game = LegalGame()
+    telemetry.frame(
+        model_digest="model",
+        mode="offline",
+        game=game,
+        position=game.position,
+        frame=object(),
+        at=1,
+    )
+    telemetry.processing_stage("obstruction", 0.01)
+    telemetry.accept("ordinary", at=2, uci="e2e4", san="e4")
+    telemetry.mark_ui_updated(at=2.12)
+    telemetry.mark_projector_requested(at=2.19)
+
+    with sqlite3.connect(telemetry.path) as connection:
+        row = connection.execute(
+            """
+            SELECT scheduler_details, obstruction_details, stage_seconds,
+                   ui_update_seconds, projector_request_seconds
+            FROM accepted_moves
+            """
+        ).fetchone()
+
+    scheduler = json.loads(row[0])
+    obstruction = json.loads(row[1])
+    assert scheduler == [{
+        "coalesced_frames": 2,
+        "frame_age_ms": 12.0,
+        "processing_ms": 63.0,
+        "sequence": 7,
+        "start_interval_ms": 81.0,
+    }]
+    assert obstruction == [{
+        "blocking": True,
+        "clear_count": 2,
+        "clear_duration_ms": 81,
+        "decision": "clear",
+        "inference_ms": 9.0,
+        "observation_gap_ms": 80,
+        "probability": 0.1,
+        "reset_reason": None,
+    }]
+    assert json.loads(row[2]) == {"obstruction": 0.01}
+    assert row[3] == pytest.approx(0.12)
+    assert row[4] == pytest.approx(0.19)
+
+
 def test_promotion_timing_separates_recognition_from_piece_selection(tmp_path):
     telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
     game = LegalGame("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")

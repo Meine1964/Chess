@@ -259,14 +259,22 @@ Restored settings are provisional until the startup checks below succeed.
      camera pixels. If the candidate mesh would fall outside the projector
      display, it is not applied and does not invalidate the last valid
      calibration. Monitoring continues from that mapping and automatically
-     follows the board once it returns to projectable coverage.
+     follows the board once it returns to projectable coverage. Full-board
+     localization uses a 30-second cadence while verified projector output is
+     black. Startup verification, recovery patterns, and active projected-
+     square checks retain the responsive 200 ms cadence.
 
    - At startup a matching camera grid does not prove projector alignment.
-     Use the optical recovery sequence even when the saved camera identity
-     and resolution match and the stable grid differs by at most 1.5 camera
-     pixels. If the measured residual is at most 5% of a square, retain the
-     saved mapping without rewriting it; otherwise verify the correction
-     before adopting and saving it.
+     When the saved camera identity and resolution match and the stable grid
+     is available, copy the first projector-black frame, display the first
+     verification pattern immediately, and localize the live board from that
+     copied black frame while the pattern is visible. Optical acceptance
+     still waits for live localization because a saved-grid response cannot
+     distinguish projector alignment from board movement. If the localized
+     fast-path score is at least 0.4 and its measured residual is at most 5%
+     of a square, retain the saved mapping without rewriting it. Otherwise
+     enter movement-classification recovery and verify any correction before
+     adopting and saving it.
    - When the live grid differs by more than 1.5 camera pixels, or the saved
      record belongs to a different camera identity or resolution, the
      application shall not assume what moved. In both startup cases, with the
@@ -280,8 +288,11 @@ Restored settings are provisional until the startup checks below succeed.
      grid indexing can therefore be identified.
    - Each pattern is measured from the first camera frame whose capture
      started at least 0.5 seconds after the projector confirmed that pattern
-     is displayed; earlier frames are ignored. If a pattern is not displayed
-     within 3 seconds of its request, recovery fails.
+     is displayed; earlier frames are ignored. Once the initial black-frame
+     board detection has started recovery, projected-pattern captures use
+     accepted camera frames directly rather than running board detection
+     again. If a pattern is not displayed within 3 seconds of its request,
+     recovery fails.
    - The pattern frame `P`, inverse frame `Q`, and black reference `B` give
      the normalized response `(P - Q) / (P + Q - 2B + 20)`. It is near +1
      where the pattern lit the surface, near -1 where the inverse did, and

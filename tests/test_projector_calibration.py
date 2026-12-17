@@ -755,14 +755,17 @@ def test_completed_calibration_returns_to_black_without_grid_preview() -> None:
         _latest_frame=None,
         _projector_window=MagicMock(),
         _restore_remembered_square=MagicMock(),
+        _snapshot_visible=True,
     )
 
-    with patch(
-        "src.chess_camera.camera_app.QTimer.singleShot"
-    ) as single_shot:
+    with (
+        patch("src.chess_camera.camera_app.QTimer.singleShot") as single_shot,
+        patch.object(CameraWindow, "_resume_live_camera") as resume_camera,
+    ):
         CameraWindow._projector_calibration_completed(window, object())
 
     single_shot.assert_not_called()
+    resume_camera.assert_called_once_with(window)
     window._projector_window.show_black.assert_called_once_with()
     window._projector_window.set_calibration_overlays_suppressed.assert_called_once_with(
         False

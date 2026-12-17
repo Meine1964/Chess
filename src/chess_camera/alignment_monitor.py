@@ -828,6 +828,7 @@ class AlignmentMonitor(QObject):
         detector: BoardDetector,
         *,
         interval_milliseconds: int = 200,
+        idle_interval_milliseconds: int = 30_000,
         board_remap_threshold: float = 1.5,
         projection_error_fraction: float = 0.1,
         stable_checks_after_remap: int = 5,
@@ -836,6 +837,10 @@ class AlignmentMonitor(QObject):
         super().__init__()
         if interval_milliseconds < 100:
             raise ValueError("Alignment interval must be at least 100 ms.")
+        if idle_interval_milliseconds < interval_milliseconds:
+            raise ValueError(
+                "Idle alignment interval cannot be shorter than the active interval."
+            )
         if board_remap_threshold <= 0:
             raise ValueError("Board remap threshold must be positive.")
         if projection_error_fraction <= 0:
@@ -852,6 +857,7 @@ class AlignmentMonitor(QObject):
         self._timer.setInterval(interval_milliseconds)
         self._timer.timeout.connect(self._start_check)
         self._interval_milliseconds = interval_milliseconds
+        self._idle_interval_milliseconds = idle_interval_milliseconds
         self._board_remap_threshold = board_remap_threshold
         self._projection_error_fraction = projection_error_fraction
         self._stable_checks_after_remap = stable_checks_after_remap
@@ -869,6 +875,9 @@ class AlignmentMonitor(QObject):
         self._stable_board_checks = stable_checks_after_remap
         self._remapped_since_verification = False
         self._startup_verification_pending = False
+        self._startup_preview_requested = False
+        self._startup_preview_blackened = False
+        self._startup_detection_ready_at = 0.0
         self._camera_changed = False
         self._recovery_occupied_squares: frozenset[tuple[int, int]] = frozenset()
         self._recovery: _RecoveryState | None = None
@@ -898,6 +907,9 @@ class AlignmentMonitor(QObject):
         self._startup_verification_pending = (
             startup_verification or camera_changed
         )
+        self._startup_preview_requested = False
+        self._startup_preview_blackened = False
+        self._startup_detection_ready_at = 0.0
         self._camera_changed = camera_changed
         self._recovery_occupied_squares = recovery_occupied_squares
         self._recovery = None
@@ -911,16 +923,20 @@ class AlignmentMonitor(QObject):
         self._remapped_since_verification = False
         self._generation += 1
         self._check_running = False
+        self._refresh_timer_interval()
         self._timer.start()
         self.status_changed.emit(
             f"Alignment monitor active every "
-            f"{self._interval_milliseconds / 1000:g} second."
+            f"{self._timer.interval() / 1000:g} second."
         )
 
     def clear(self) -> None:
         self._result = None
         self._tracker.reset()
         self._startup_verification_pending = False
+        self._startup_preview_requested = False
+        self._startup_preview_blackened = False
+        self._startup_detection_ready_at = 0.0
         self._camera_changed = False
         self._recovery = None
         self._selected_square = None
@@ -966,6 +982,7 @@ class AlignmentMonitor(QObject):
         self._verify_selected_square = True
         self._geometry_failure_count = 0
         self._geometry_failure_source = None
+        self._refresh_timer_interval()
         self.status_changed.emit(
             "Alignment monitor active; acquiring black reference."
         )
@@ -988,6 +1005,7 @@ class AlignmentMonitor(QObject):
         self._selected_square = (row, column)
         self._verify_selected_square = verify_projection
         self._geometry_failure_count = 0
+        self._refresh_timer_interval()
         self.status_changed.emit(
             "Alignment monitor checking the active projected square."
         )
@@ -1011,6 +1029,20 @@ class AlignmentMonitor(QObject):
         ):
             return
         frame = self._latest_frame.copy()
+        if (
+            self._startup_verification_pending
+            and not self._camera_changed
+            and not self._startup_preview_requested
+            and self._recovery is None
+            and self._output_mode == "black"
+        ):
+            self._request_startup_preview()
+        if self._clock() < self._startup_detection_ready_at:
+            return
+        if self._recovery is not None:
+            self._check_started_at = self._clock()
+            self._check_recovery(frame)
+            return
         generation = self._generation
         task = _DetectionTask(generation, frame, self._tracker)
         task.signals.completed.connect(self._check_completed)
@@ -1044,6 +1076,13 @@ class AlignmentMonitor(QObject):
                 "Alignment check failed because its camera frame was invalid."
             )
             return
+        if (
+            self._startup_verification_pending
+            and self._startup_preview_requested
+            and self._tracker.state != "stable_board"
+        ):
+            self._return_startup_preview_to_black()
+            return
         if self._recovery is not None:
             self._check_recovery(frame)
             return
@@ -1059,6 +1098,8 @@ class AlignmentMonitor(QObject):
         displacement = float(np.max(displacements))
         if self._startup_verification_pending:
             if self._output_mode == "black":
+                self._startup_preview_requested = False
+                self._startup_preview_blackened = False
                 self._begin_recovery(detection, frame, displacement)
             return
         if displacement > self._board_remap_threshold:
@@ -1225,9 +1266,82 @@ class AlignmentMonitor(QObject):
         self._generation += 1
         self._check_running = False
         self._output_mode = "recovery"
+        self._refresh_timer_interval()
+        if reason == "startup-projector-check":
+            try:
+                mapping = camera_moved_mapping(
+                    self._result.mapping,
+                    detection.grid_points,
+                )
+            except (CalibrationError, ValueError) as error:
+                self._fail_recovery(
+                    f"The startup verification mapping is invalid: {error}"
+                )
+                return
+            self._recovery.board_camera_grid = detection.grid_points.copy()
+            self._recovery.candidate = replace(
+                self._result,
+                board_detection=detection,
+                mapping=mapping,
+            )
+            self._queue_recovery_patterns("measure", mapping.projector_grid)
+            return
         self._queue_recovery_patterns(
             "coarse",
             self._result.mapping.projector_grid,
+        )
+
+    def _request_startup_preview(self) -> None:
+        if self._result is None:
+            return
+        self._startup_preview_requested = True
+        message = (
+            "Starting startup verification while locating the live board."
+        )
+        self.status_changed.emit(message)
+        self.recovery_projection_requested.emit(
+            recovery_pattern_image(
+                self._result.mapping.projector_grid,
+                self._projector_size,
+                inverted=False,
+                offset=True,
+            ),
+            message,
+            {
+                "reason": "startup-projector-check",
+                "displacement_pixels": 0.0,
+                "stage": "preview",
+                "pattern": "startup-preview",
+                "attempt": 1,
+                "scored_squares": len(self._recovery_scored_squares()),
+                "board_moved_tested": True,
+                "announce": True,
+            },
+        )
+
+    def _return_startup_preview_to_black(self) -> None:
+        if self._startup_preview_blackened:
+            return
+        self._startup_preview_blackened = True
+        self._startup_detection_ready_at = self._clock() + _RECOVERY_SETTLE_SECONDS
+        message = "Board movement detected; continuing startup localization in black."
+        self.status_changed.emit(message)
+        self.recovery_projection_requested.emit(
+            np.zeros(
+                (self._projector_size[1], self._projector_size[0]),
+                dtype=np.uint8,
+            ),
+            message,
+            {
+                "reason": "startup-projector-check",
+                "displacement_pixels": 0.0,
+                "stage": "locate",
+                "pattern": "black",
+                "attempt": 1,
+                "scored_squares": len(self._recovery_scored_squares()),
+                "board_moved_tested": True,
+                "announce": True,
+            },
         )
 
     def _recovery_scored_squares(self) -> tuple[tuple[int, int], ...]:
@@ -1276,7 +1390,13 @@ class AlignmentMonitor(QObject):
             return
         state.stage = stage
         state.announce_pending = (
-            stage == "verify" or (stage == "coarse" and state.attempts == 0)
+            stage == "verify"
+            or (stage == "coarse" and state.attempts == 0)
+            or (
+                stage == "measure"
+                and state.reason == "startup-projector-check"
+                and state.selected is None
+            )
         )
         prefix = "" if stage == "coarse" else f"{stage}-"
         state.queue = [
@@ -1627,12 +1747,14 @@ class AlignmentMonitor(QObject):
         refined: bool,
     ) -> None:
         state = self._recovery
-        if state is None or state.selected is None or self._result is None:
+        if state is None or self._result is None:
             return
         selected = state.selected
+        startup_check = state.reason == "startup-projector-check"
+        if selected is None and not startup_check:
+            return
         details = self._recovery_details(state, selected)
         details["refined"] = refined
-        startup_check = state.reason == "startup-projector-check"
         mapping_changed = refined or not startup_check
         details["mapping_changed"] = mapping_changed
         if not mapping_changed:
@@ -1651,10 +1773,15 @@ class AlignmentMonitor(QObject):
         self._remapped_since_verification = False
         self._generation += 1
         self._check_running = False
+        self._refresh_timer_interval()
         description = (
-            "the camera moved or was replaced"
-            if selected.name == "camera_moved"
-            else "the board moved"
+            "startup projector drift"
+            if selected is None
+            else (
+                "the camera moved or was replaced"
+                if selected.name == "camera_moved"
+                else "the board moved"
+            )
         )
         if startup_check and not mapping_changed:
             message = "Startup projector alignment verified; saved mapping unchanged."
@@ -1675,6 +1802,17 @@ class AlignmentMonitor(QObject):
             )
         self.status_changed.emit(message)
         self.recovery_completed.emit(result, message, details, images)
+
+    def _refresh_timer_interval(self) -> None:
+        active = (
+            self._startup_verification_pending
+            or self._output_mode in ("selected", "recovery")
+        )
+        self._timer.setInterval(
+            self._interval_milliseconds
+            if active
+            else self._idle_interval_milliseconds
+        )
 
     def _fail_recovery(self, message: str) -> None:
         state = self._recovery

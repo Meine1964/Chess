@@ -276,7 +276,7 @@ before move inference. `obstructed`, `unknown`, failed, stale, or ineligible
 results keep the gate blocked. While blocked, do not run reference geometry,
 Board Recognition, legal-signature matching, or periodic board probes.
 
-AI obstruction clearing requires at least three distinct eligible `clear`
+AI obstruction clearing requires at least four distinct eligible `clear`
 frames spanning the configured minimum clear duration. Initially benchmark
 80, 100, and 120 ms against reviewed hardware sequences. Any non-clear result,
 inference failure, invalidating projector/calibration/model transition, or

@@ -69,6 +69,8 @@ main window.
   board if live preview is off and no focus preview is active.
 - **Show live preview**, a persistent checkable choice that defaults to off.
   Turning it off dismisses a frozen image and returns to the UI board.
+  Successful calibration also dismisses a stale frozen image and returns to
+  the UI board when live preview is off.
   The focus dialog and the projector focus pattern always show the live
   preview. See
   [move-detection-performance-specification.md](move-detection-performance-specification.md).
@@ -104,12 +106,12 @@ main window.
   static Lichess commands. A disabled placeholder shall be shown when no game
   is available.
 
-**Board setup / diagnostic** shall be a checkable action in **Diagnostics**,
-mutually exclusive with **Offline legal game** even though the actions are in
-different menus. It is reserved for arbitrary position setup, camera diagnosis,
-and recovery when no legal history is active; it shall not be presented as an
-equivalent gameplay mode. Entering it immediately removes any projected
-Offline or Lichess edge clocks.
+Normal gameplay exposes only **Offline legal game** and the direct Lichess
+game actions. Board setup remains an internal non-game state used by exclusive
+collection, evaluation, camera diagnosis, and recovery workflows. Those
+workflows enter it automatically and immediately remove projected Offline or
+Lichess edge clocks; no user-facing **Board setup / diagnostic** mode action is
+shown.
 
 The interaction pane shall provide a visible **Start new Lichess game** button
 for the existing computer-game setup, in both offline and Lichess modes. The
@@ -425,19 +427,20 @@ interaction rows.
 13. An incompatible saved Offline legal game first performs automatic
     starting-position verification; a confirmed
     start activates Offline legal mode, while any other setup remains pending
-    in Board setup / diagnostic with non-modal status. Startup never opens the
+    in the internal non-game recovery state with non-modal status. Startup never opens the
     recovery dialog.
-14. Confirmed starting occupancy resets the local board even in Board setup.
+14. Confirmed starting occupancy resets the local board even in the internal
+    non-game state.
     An active Lichess game with a different position disconnects locally only.
-15. Game has no submenus; active Lichess games are direct actions, and Board
-    setup / diagnostic appears in Diagnostics.
+15. Game has no submenus; active Lichess games are direct actions, and no
+    Board setup / diagnostic action appears in the menus.
 
 ## 7. Validation Status
 
 The implemented menu bar exposes File, Camera, Game, Projector, Calibration,
 and Diagnostics menus. Game is flat, active Lichess games are direct actions,
-Board setup is under Diagnostics, and normal startup restores Offline play
-rather than temporary diagnostic mode. The complete automated suite contains
+the diagnostic non-game state is internal, and normal startup restores Offline
+play rather than temporary diagnostic mode. The complete automated suite contains
 723 passing tests, including the direct placement and ordering of both
 projector test-pattern actions, transactional selector-copy behavior, existing UI
 state transitions, reconciliation controls, and the readable interaction-font
