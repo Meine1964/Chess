@@ -171,6 +171,7 @@ def _accepted_update(
             "compound-correction",
             "compound-correction-restored",
             "illegal-relocation",
+            "illegal-board-change",
         ):
             return update
     assert update is not None
@@ -1411,8 +1412,32 @@ def test_complete_castling_without_rights_rejects_king_move() -> None:
         settled_occupied_squares=frozenset({(0, 4), (7, 2), (7, 3)}),
     )
 
-    assert rejected.state == "illegal-relocation"
-    assert rejected.move == ((7, 4), (7, 2))
+    assert rejected.state == "illegal-board-change"
+    assert rejected.move is None
+    assert set(rejected.correction_squares) == {(7, 0), (7, 2), (7, 3), (7, 4)}
+
+
+def test_illegal_castling_like_change_does_not_require_king_on_home_square() -> None:
+    game = LegalGame("3k3r/8/8/8/8/8/8/4K3 b - - 0 1")
+    reference = _empty_board()
+    _draw_piece(reference, (0, 3), (20, 20, 20))
+    _draw_piece(reference, (0, 7), (20, 20, 20))
+    _draw_piece(reference, (7, 4), (225, 225, 225))
+    moved = _empty_board()
+    _draw_piece(moved, (0, 2), (20, 20, 20))
+    _draw_piece(moved, (0, 5), (20, 20, 20))
+    _draw_piece(moved, (7, 4), (225, 225, 225))
+    tracker = ReferenceMoveTracker()
+    tracker.set_reference(reference, _camera_grid(), 0)
+
+    update = _accepted_update(
+        tracker, moved, game.position, game.physical_move_signatures,
+        settled_occupied_squares=frozenset({(0, 2), (0, 5), (7, 4)}),
+    )
+
+    assert update.state == "illegal-board-change"
+    assert update.move is None
+    assert set(update.correction_squares) == {(0, 2), (0, 3), (0, 5), (0, 7)}
 
 
 @pytest.mark.parametrize("castled", [True, False])
@@ -1480,8 +1505,11 @@ def test_castling_out_of_check_is_not_mistaken_for_kf1(
         settled_occupied_squares=frozenset(_synthetic_occupied_squares(observed)),
     )
     if castled:
-        assert result.state == "illegal-relocation"
-        assert result.move == (king_source, king_destination)
+        assert result.state == "illegal-board-change"
+        assert result.move is None
+        assert set(result.correction_squares) == {
+            king_source, king_destination, rook_source, rook_destination,
+        }
         scores.fill(0)
         for _ in range(6):
             restored = tracker.observe(
@@ -1490,7 +1518,6 @@ def test_castling_out_of_check_is_not_mistaken_for_kf1(
             if restored.state == "watching":
                 break
         assert restored.state == "watching"
-        assert tracker.rejected_move_is_restored(restored, result.move)
     else:
         assert result.state == "accepted"
         assert result.move == (king_source, rook_destination)

@@ -18,6 +18,7 @@ from src.chess_camera.projector import (
     PROJECTED_ILLEGAL_MOVE,
     PROJECTED_ON_LIGHT_SQUARE,
     PROMOTION_GLYPHS,
+    CorrectionLabel,
     ProjectorWindow,
     board_focus_pattern,
     focus_pattern,
@@ -351,6 +352,49 @@ def test_promotion_glyph_base_faces_board_center(
         ):
             actual = transform.map(point)
             assert (actual.x(), actual.y()) == pytest.approx(polygon[corner])
+
+
+@pytest.mark.parametrize(("edge", "base"), [
+    ("bottom", (2, 3)), ("left", (3, 0)), ("top", (0, 1)), ("right", (1, 2)),
+])
+def test_correction_glyph_baseline_faces_player(
+    edge: PromotionEdge, base: tuple[int, int],
+) -> None:
+    polygon = np.asarray([[10, 12], [80, 20], [76, 80], [4, 70]], dtype=np.float32)
+    transform = ProjectorWindow._square_glyph_transform(polygon, edge, 100)
+    for point, corner in zip((QPointF(100, 100), QPointF(0, 100)), base, strict=True):
+        mapped = transform.map(point)
+        assert (mapped.x(), mapped.y()) == pytest.approx(polygon[corner])
+
+
+def test_illegal_projection_paints_large_white_letter_only_on_vacated_square(
+    application: QApplication,
+) -> None:
+    window = ProjectorWindow()
+    window.resize(400, 400)
+    columns, rows = np.meshgrid(np.linspace(40, 360, 9), np.linspace(40, 360, 9))
+    window.set_projector_grid(np.stack((columns, rows), axis=2).astype(np.float32))
+    window.show_correction((2, 2), (2, 3), labels=(CorrectionLabel((2, 2), "P", "bottom"),))
+    window.show()
+    application.processEvents()
+
+    image = window.grab().toImage()
+    white_rows = {
+        y for y in range(120, 160)
+        if any(image.pixelColor(x, y) == PROJECTED_FOREGROUND for x in range(120, 160))
+    }
+    assert len(white_rows) >= 16
+    assert image.pixelColor(122, 122) == PROJECTED_ILLEGAL_MOVE
+    assert all(
+        image.pixelColor(x, y) == PROJECTED_ILLEGAL_MOVE
+        for y in range(126, 154) for x in range(166, 194)
+    )
+    window.show_reconciliation(((2, 2), (2, 3)))
+    unlabelled = window.grab().toImage()
+    assert all(
+        unlabelled.pixelColor(x, y) == PROJECTED_ILLEGAL_MOVE
+        for y in range(126, 154) for x in range(126, 154)
+    )
 
 
 def test_promotion_icons_use_bright_filled_silhouettes() -> None:

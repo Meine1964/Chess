@@ -833,6 +833,48 @@ must be below the normal movement threshold, while the source may retain a
 small lighting residual. This tolerance does not change ordinary move
 detection.
 
+For a verified illegal multi-piece change, mark every newly vacated and
+newly occupied square red on the physical UI and calibrated projector.
+Show `Illegal` above the mover's projected clock while correction is
+pending. Do not advance the position, turn, or clock or accept a partial
+correction as a new move. Resume automatically when both the reference image
+and stable occupancy confirm restoration. An Offline player may instead go
+directly to a legal move: after blackout, the reference tracker must confirm
+the move and complete, settled occupancy must match the legal move's full
+result, including squares involved in the earlier correction. If evidence
+is missing or inconsistent, keep the correction pending without reporting
+the move as accepted. Clear the correction marks only after the normal
+move commit, with the usual promotion checks where applicable. Lichess
+correction behavior is unchanged.
+
+In an Offline game, if a settled black-frame check has stable, fully classified
+occupancy matching the accepted position but the visual comparison is
+ambiguous, stop repeating the old red marks and the `Illegal` caption. Keep
+move acceptance blocked and ask the player to check every piece against the
+displayed board, then use **Game > Confirm physical board matches**. Continue
+checking automatically: a visual match still restores automatically, a
+verified legal move can commit directly, and any other settled occupancy
+mismatch invalidates the confirmation prompt and resumes correction.
+Operator confirmation must also receive a fresh, clear frame with
+complete, confident matching occupancy before replacing the reference. If that
+check fails, do not replace the reference or advance the game. Neither
+restoration route changes the accepted position, turn, or clock.
+
+On the projector, draw a large white capital `K`, `Q`, `R`, `B`, `N`, or
+`P` centered on each red square confirmed to have been vacated illegally.
+Use the piece on that square in the last accepted position, not a guess
+from the rejected image. Orient the letters upright as viewed from the
+acting player's side of the calibrated board, independent of board rotation
+or the colour of the removed piece. Other red squares remain unlabelled;
+if the source piece is not known, leave its square red without a letter.
+
+Implemented and covered by tracker, game UI, correction blackout, and
+offscreen projector tests. The Offline regression verifies that `d7-d5` can
+commit after a multi-piece correction, and that incomplete occupancy or a
+piece still out of place prevents that commit. Offscreen rendering checks
+letter orientation and visibility; the final recovery paths have not been
+verified on a physical projector.
+
 Physical reconciliation may mark multiple squares red simultaneously. Missing
 expected pieces, unexpected pieces, and confidently opposite-color pieces
 shall remain marked until a stable observation matches the reconciliation

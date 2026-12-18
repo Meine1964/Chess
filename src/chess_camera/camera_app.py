@@ -127,7 +127,7 @@ from .lichess_worker import (
     LichessGameActionWorker,
     LichessMoveSubmissionWorker,
 )
-from .occupancy import OccupancyUpdate, detect_starting_position_orientation
+from .occupancy import OccupancyResult, OccupancyUpdate, detect_starting_position_orientation
 from .live_gameplay_telemetry import LiveGameplayTelemetry
 from .board_recognition import (
     BoardRecognitionDetector,
@@ -156,6 +156,7 @@ from .whole_board_tools import (
 )
 from .projector import (
     MAX_CLOCK_OFFSET_PERCENT,
+    CorrectionLabel,
     ProjectorWindow,
     board_focus_pattern,
     focus_pattern,
@@ -293,6 +294,7 @@ _ALIGNMENT_REMAP_PROTECTED_TRACKER_STATES = frozenset(
         "accepted",
         "illegal-removal",
         "illegal-relocation",
+        "illegal-board-change",
     }
 )
 _PROJECT_TURN_INDICATOR_SETTING = "chess/project_turn_indicator"
@@ -442,6 +444,9 @@ _OFFLINE_TURN_INFERENCE_SETTING = "game/offline_turn_inference_pending"
 _OFFLINE_CAMERA_PAUSED_SETTING = "game/offline_camera_paused"
 _OFFLINE_CAMERA_PAUSED_MESSAGE = (
     "Camera tracking paused; it will resume when the physical board matches the UI."
+)
+_OFFLINE_CORRECTION_CONFIRMATION_MESSAGE = (
+    "Check every piece against the displayed board, then use Game > Confirm physical board matches."
 )
 _OFFLINE_CLOCK_ENABLED_SETTING = "game/offline_clock_enabled"
 _OFFLINE_CLOCK_INITIAL_MINUTES_SETTING = "game/offline_clock_initial_minutes"
@@ -1934,6 +1939,8 @@ class CameraWindow(QMainWindow):
         self._last_rejected_move: (
             tuple[tuple[int, int], tuple[int, int]] | None
         ) = None
+        self._illegal_board_change_squares: tuple[tuple[int, int], ...] = ()
+        self._illegal_board_change_needs_confirmation = False
         self._camera_geometry_ready = False
         self._projector_validation_live = False
         self._projector_alignment_verified = False
@@ -4871,6 +4878,7 @@ class CameraWindow(QMainWindow):
             self._pending_lichess_local_move is not None
             or self._pending_promotion_selection is not None
             or self._last_rejected_move is not None
+            or bool(getattr(self, "_illegal_board_change_squares", ()))
             or self._last_runtime_tracker_state
             in _ALIGNMENT_REMAP_PROTECTED_TRACKER_STATES
         )
@@ -4970,7 +4978,11 @@ class CameraWindow(QMainWindow):
         )
         self._board_widget.set_occupied_squares(())
         self._occupancy_status.setText(status)
-        if self._last_rejected_move is not None:
+        if getattr(self, "_illegal_board_change_needs_confirmation", False):
+            self._piece_status.setText(_OFFLINE_CORRECTION_CONFIRMATION_MESSAGE)
+        elif getattr(self, "_illegal_board_change_squares", ()):
+            self._piece_status.setText("Illegal board change. Restore all squares marked in red.")
+        elif self._last_rejected_move is not None:
             self._piece_status.setText(
                 _illegal_correction_message(
                     self._last_rejected_move,
@@ -5327,6 +5339,11 @@ class CameraWindow(QMainWindow):
             or self._reconciliation_requested
             or self._offline_restore_requested
             or not self._piece_synchronizer.initialized
+            or (
+                getattr(self, "_illegal_board_change_squares", ())
+                and self._game_mode == "offline-game"
+                and self._lichess_game_controller is None
+            )
         ):
             return False
         tracker = self._reference_move_tracker
@@ -5359,6 +5376,11 @@ class CameraWindow(QMainWindow):
             or (
                 state in _GAMEPLAY_OCCUPANCY_FALLBACK_STATES
                 and self._gameplay_confirmation_occupied_ui is None
+            )
+            or (
+                confirmation_occupied is None
+                and getattr(self, "_illegal_board_change_squares", ())
+                and state in ("watching", "illegal-removal", "illegal-relocation")
             )
         )
         now = monotonic()
@@ -5429,6 +5451,7 @@ class CameraWindow(QMainWindow):
             return None
         if update.state in (
             "uninitialized", "illegal-removal", "illegal-relocation",
+            "illegal-board-change",
             "compound-correction-restored", "watching",
         ):
             telemetry.discard()
@@ -5472,8 +5495,12 @@ class CameraWindow(QMainWindow):
             if resync_game is None or resync_game.game_id != resync_game_id:
                 self._cancel_lichess_resync("Lichess resync cancelled: the active game changed or ended.")
                 return
+        confirming_correction = (
+            getattr(self, "_illegal_board_change_needs_confirmation", False)
+            and getattr(self, "_offline_resync_confirmation", None) is not None
+        )
         camera_resync = (
-            getattr(self, "_offline_camera_paused", False)
+            (getattr(self, "_offline_camera_paused", False) or confirming_correction)
             and self._game_mode == "offline-game"
             and self._lichess_game_controller is None
             and not self._reset_to_start_requested
@@ -5619,6 +5646,10 @@ class CameraWindow(QMainWindow):
             self._automatic_start_probe_ready_at = (
                 monotonic() + _AUTOMATIC_START_PROBE_INTERVAL_SECONDS
             )
+        if camera_resync and confirming_correction:
+            if update.state == "stable":
+                CameraWindow._apply_offline_board_confirmation(self, update)
+            return
         if self._detect_automatic_starting_position(update):
             return
         if resync_game is not None:
@@ -5643,7 +5674,7 @@ class CameraWindow(QMainWindow):
                     )
                     return
         if camera_resync:
-            if update.state == "stable" and not CameraWindow._apply_offline_board_confirmation(self):
+            if update.state == "stable" and not CameraWindow._apply_offline_board_confirmation(self, update):
                 CameraWindow._verify_offline_camera_resync(self, update)
             return
         self._board_widget.set_occupied_squares(occupied_ui, observed_colours=update.result.piece_colours)
@@ -5707,7 +5738,13 @@ class CameraWindow(QMainWindow):
         ):
             if gameplay_refresh_completed:
                 self._gameplay_confirmation_occupied_ui = occupied_ui
-            self._update_reference_move_tracking(occupied_ui)
+            if getattr(self, "_illegal_board_change_squares", ()):
+                self._update_reference_move_tracking(
+                    occupied_ui,
+                    complete_occupancy=update.state == "stable" and not update.result.unknown_count,
+                )
+            else:
+                self._update_reference_move_tracking(occupied_ui)
 
     def _ensure_offline_move_reference(
         self,
@@ -5881,6 +5918,8 @@ class CameraWindow(QMainWindow):
     def _update_reference_move_tracking(
         self,
         settled_occupied_squares: frozenset[tuple[int, int]] | None = None,
+        *,
+        complete_occupancy: bool = False,
     ) -> None:
         if self._latest_frame is None or self._calibration_result is None:
             return
@@ -5962,8 +6001,34 @@ class CameraWindow(QMainWindow):
                 f"Reference tracking unavailable: {error}"
             )
             return
+        rejected_move = self._last_rejected_move
+        rejected_squares = getattr(self, "_illegal_board_change_squares", ())
+        offline_correction_candidate = (
+            bool(rejected_squares)
+            and lichess_controller is None
+            and self._game_mode == "offline-game"
+            and update.state == "accepted"
+            and update.move is not None
+        )
+        correction_redirect = False
+        if offline_correction_candidate and complete_occupancy and update.move is not None:
+            correction_game = CameraWindow._offline_correction_game(self, update.move)
+            if correction_game.position == tracking_position:
+                correction_redirect = any(
+                    settled_occupied_squares == (
+                        frozenset(tracking_position)
+                        - {change.square for change in signature.changes if change.after is None}
+                        | {change.square for change in signature.changes if change.after is not None}
+                    )
+                    for signature in correction_game.legal_move_signatures
+                    if (signature.source, signature.destination) == update.move
+                )
         telemetry = CameraWindow._live_gameplay_tracker_update(self, update, observed_at)
-        status_message = _reference_tracking_status_message(update)
+        blocked_redirect_message = (
+            "Move not accepted: the resulting board has not been verified."
+            if offline_correction_candidate and not correction_redirect else None
+        )
+        status_message = blocked_redirect_message or _reference_tracking_status_message(update)
         if status_message is not None:
             self._occupancy_status.setText(status_message)
         if update.state != self._last_runtime_tracker_state:
@@ -5976,30 +6041,43 @@ class CameraWindow(QMainWindow):
                 "ambiguous",
                 "illegal-removal",
                 "illegal-relocation",
+                "illegal-board-change",
                 "pending-capture",
                 "pending-castling",
                 "pending-en-passant",
             }:
                 self._record_runtime_diagnostic(
                     "reference-tracker",
-                    update.message,
+                    blocked_redirect_message or update.message,
                     tracker_update=update,
                     include_images=True,
                 )
-        self._restore_pending_lichess_guidance_after_no_change(update)
-        rejected_move = self._last_rejected_move
-        correction_restored = (
-            rejected_move is not None
-            and self._reference_move_tracker.rejected_move_is_restored(
-                update,
-                rejected_move,
+        if not rejected_squares:
+            self._restore_pending_lichess_guidance_after_no_change(update)
+        if rejected_squares:
+            correction_restored = (
+                update.state == "watching"
+                and settled_occupied_squares == frozenset(tracking_position)
             )
-        )
+        else:
+            correction_restored = (
+                rejected_move is not None
+                and self._reference_move_tracker.rejected_move_is_restored(update, rejected_move)
+            )
         if correction_restored:
+            try:
+                self._reference_move_tracker.set_reference(
+                    self._latest_frame,
+                    self._calibration_result.mapping.camera_grid,
+                    self._board_quarter_turns,
+                )
+            except (ValueError, cv2.error) as error:
+                self._occupancy_status.setText(f"Could not replace the correction reference: {error}")
+                return
             self._board_widget.set_illegal_source(None)
             self._board_widget.set_reconciliation_squares(())
             restored_move = self._last_rejected_move
-            self._last_rejected_move = None
+            CameraWindow._clear_rejected_move(self)
             self._illegal_correction_last_projected_move = None
             self._resume_board_edge_activity_indicator()
             self._occupancy_status.setText(
@@ -6018,14 +6096,10 @@ class CameraWindow(QMainWindow):
                         ]
                     ),
                     "generation": self._illegal_correction_generation,
+                    "squares": [square_name(square) for square in rejected_squares],
                 },
                 tracker_update=update,
                 include_images=True,
-            )
-            self._reference_move_tracker.set_reference(
-                self._latest_frame,
-                self._calibration_result.mapping.camera_grid,
-                self._board_quarter_turns,
             )
             self._persist_move_reference()
             if telemetry is not None:
@@ -6055,6 +6129,68 @@ class CameraWindow(QMainWindow):
                 self._piece_status.setText(
                     _accepted_position_message(self._legal_game)
                 )
+        if update.state == "illegal-board-change" and update.correction_squares:
+            self._reference_move_tracker.reset_activity()
+            self._last_rejected_move = None
+            self._illegal_board_change_squares = update.correction_squares
+            self._illegal_board_change_needs_confirmation = False
+            self._illegal_move_clock_player = (
+                self._legal_game.status.turn if lichess_controller is None
+                else lichess_controller.physical_turn
+            )
+            self._board_widget.set_illegal_source(None)
+            self._board_widget.set_guidance_move(None)
+            self._board_widget.set_reconciliation_squares(update.correction_squares)
+            self._piece_status.setText("Illegal board change. Restore all squares marked in red.")
+            self._project_illegal_correction_squares(
+                update.correction_squares,
+                vacated_squares=tuple(
+                    square for square in update.correction_squares if square in tracking_position
+                ),
+            )
+            return
+        if rejected_squares and not (correction_restored or correction_redirect):
+            needs_confirmation = getattr(self, "_illegal_board_change_needs_confirmation", False)
+            if (
+                complete_occupancy
+                and update.state == "ambiguous"
+                and lichess_controller is None
+                and self._game_mode == "offline-game"
+                and tracking_position == self._legal_game.position
+                and settled_occupied_squares == frozenset(tracking_position)
+            ):
+                if not needs_confirmation:
+                    self._illegal_board_change_needs_confirmation = True
+                    self._board_widget.set_reconciliation_squares(())
+                    self._resume_board_edge_activity_indicator()
+                    self._record_runtime_diagnostic(
+                        "illegal-correction-confirmation-needed",
+                        "Occupancy matches the accepted position; the visual reference does not.",
+                        tracker_update=update,
+                        include_images=True,
+                    )
+                self._piece_status.setText(_OFFLINE_CORRECTION_CONFIRMATION_MESSAGE)
+                return
+            if (
+                settled_occupied_squares is not None and update.change_scores is not None
+                and update.state not in ("waiting-for-clear", "candidate", "settling")
+            ):
+                if needs_confirmation:
+                    if not complete_occupancy or settled_occupied_squares == frozenset(tracking_position):
+                        return
+                    self._illegal_board_change_needs_confirmation = False
+                    self._board_widget.set_reconciliation_squares(rejected_squares)
+                    self._piece_status.setText("Illegal board change. Restore all squares marked in red.")
+                self._project_illegal_correction_squares(
+                    rejected_squares,
+                    vacated_squares=tuple(
+                        square for square in rejected_squares
+                        if square in tracking_position and square not in settled_occupied_squares
+                    ),
+                )
+            return
+        if rejected_squares:
+            self._restore_pending_lichess_guidance_after_no_change(update)
         if update.state == "compound-correction-restored":
             try:
                 self._reference_move_tracker.commit_compound_correction_reference()
@@ -6066,7 +6202,7 @@ class CameraWindow(QMainWindow):
             self._board_widget.set_illegal_source(None)
             self._board_widget.set_reconciliation_squares(())
             self._board_widget.set_guidance_move(None)
-            self._last_rejected_move = None
+            CameraWindow._clear_rejected_move(self)
             self._illegal_correction_last_projected_move = None
             self._persist_move_reference()
             self._resume_board_edge_activity_indicator()
@@ -6415,7 +6551,9 @@ class CameraWindow(QMainWindow):
             telemetry.mark_ui_updated(at=monotonic())
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_guidance_move(None)
-        self._last_rejected_move = None
+        if correction_redirect:
+            self._board_widget.set_reconciliation_squares(())
+        CameraWindow._clear_rejected_move(self)
         self._illegal_correction_last_projected_move = None
         self._board_widget.set_last_move(update.move)
         self._persist_piece_position(position_update.position)
@@ -6933,7 +7071,10 @@ class CameraWindow(QMainWindow):
         )
 
     def _offline_board_move_error(self) -> str | None:
-        if CameraWindow._offline_board_action_blocked(self):
+        if (
+            CameraWindow._offline_board_action_blocked(self)
+            or getattr(self, "_illegal_board_change_needs_confirmation", False)
+        ):
             return "Finish setting up or restoring the Offline game before playing on the UI board."
         if CameraWindow._offline_clock_has_expired(self):
             return "The Offline clock has expired."
@@ -7049,7 +7190,9 @@ class CameraWindow(QMainWindow):
             self._offline_clock.start(turn)
         CameraWindow._clear_offline_board_selection(self)
         CameraWindow._pause_offline_camera_tracking(self, "Undo paused physical tracking.")
-        self._last_rejected_move = None
+        if getattr(self, "_illegal_board_change_squares", ()):
+            self._board_widget.set_reconciliation_squares(())
+        CameraWindow._clear_rejected_move(self)
         self._illegal_correction_last_projected_move = None
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_guidance_move(None)
@@ -7118,7 +7261,9 @@ class CameraWindow(QMainWindow):
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_guidance_move(None)
         self._board_widget.set_last_move(move)
-        self._last_rejected_move = None
+        if getattr(self, "_illegal_board_change_squares", ()):
+            self._board_widget.set_reconciliation_squares(())
+        CameraWindow._clear_rejected_move(self)
         if camera_confirmed:
             self._persist_piece_position(legal_move.position)
             self._persist_move_reference()
@@ -7334,7 +7479,7 @@ class CameraWindow(QMainWindow):
             telemetry.mark_ui_updated(at=monotonic())
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_last_move(move)
-        self._last_rejected_move = None
+        CameraWindow._clear_rejected_move(self)
         self._persist_piece_position(position_update.position)
         self._persist_move_reference()
         vision_move_accepted(
@@ -7598,7 +7743,7 @@ class CameraWindow(QMainWindow):
         self._persist_piece_position(update.position)
         self._persist_game_state()
         self._board_widget.set_illegal_source(None)
-        self._last_rejected_move = None
+        CameraWindow._clear_rejected_move(self)
         self._illegal_correction_last_projected_move = None
         self._board_widget.set_last_move(None)
         self._piece_status.setText(update.message)
@@ -8127,12 +8272,21 @@ class CameraWindow(QMainWindow):
     ) -> None:
         CameraWindow._project_illegal_correction_squares(
             self,
-            tuple(dict.fromkeys(move))
+            tuple(dict.fromkeys(move)),
+            vacated_squares=(move[0],),
         )
+
+    def _clear_rejected_move(self) -> None:
+        self._last_rejected_move = None
+        self._illegal_board_change_squares = ()
+        self._illegal_board_change_needs_confirmation = False
+        self._illegal_move_clock_player = None
 
     def _project_illegal_correction_squares(
         self,
         logical_squares: tuple[tuple[int, int], ...],
+        *,
+        vacated_squares: tuple[tuple[int, int], ...] = (),
     ) -> None:
         vision_move_rejected(self)
         if (
@@ -8154,19 +8308,36 @@ class CameraWindow(QMainWindow):
                 for square in logical_squares
             )
         )
+        labels: tuple[CorrectionLabel, ...] = ()
+        if vacated_squares:
+            controller = self._lichess_game_controller
+            position = (
+                self._piece_synchronizer.position if controller is None
+                else controller.physical_position
+            )
+            player = self._illegal_move_clock_player or (
+                self._legal_game.status.turn if controller is None else controller.physical_turn
+            )
+            edge = _physical_rank_edge(7 if player == "white" else 0, self._board_quarter_turns)
+            labels = tuple(
+                CorrectionLabel(self._physical_board_square(*square), piece.upper(), edge)
+                for square in vacated_squares
+                if (piece := position.get(square)) is not None
+            )
         try:
             if len(correction_squares) == 1:
                 self._projector_window.show_illegal_square(
-                    *correction_squares[0]
+                    *correction_squares[0], labels=labels,
                 )
             elif len(correction_squares) == 2:
                 self._projector_window.show_correction(
                     correction_squares[0],
                     correction_squares[1],
+                    labels=labels,
                 )
             else:
                 self._projector_window.show_reconciliation(
-                    correction_squares
+                    correction_squares, labels=labels,
                 )
         except (RuntimeError, ValueError) as error:
             self._projector_status.setText(
@@ -8419,7 +8590,7 @@ class CameraWindow(QMainWindow):
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_guidance_move(None)
         self._board_widget.set_reconciliation_squares(())
-        self._last_rejected_move = None
+        CameraWindow._clear_rejected_move(self)
         self._black_projector()
         self._occupancy_detector.reset()
         self._reference_move_tracker.reset_activity()
@@ -9302,7 +9473,7 @@ class CameraWindow(QMainWindow):
         self._sync_game_mode_actions()
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_reconciliation_squares(())
-        self._last_rejected_move = None
+        CameraWindow._clear_rejected_move(self)
         self._update_turn_indicator()
         self._refresh_offline_clock_display()
         self._piece_status.setText(
@@ -9346,7 +9517,7 @@ class CameraWindow(QMainWindow):
         self._sync_game_mode_actions()
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_reconciliation_squares(())
-        self._last_rejected_move = None
+        CameraWindow._clear_rejected_move(self)
         self._reference_move_tracker.reset_activity()
         self._persist_game_state()
         self._update_turn_indicator()
@@ -9390,7 +9561,10 @@ class CameraWindow(QMainWindow):
     def _can_confirm_offline_board(self) -> bool:
         return (
             self._game_mode == "offline-game"
-            and self._offline_camera_paused
+            and (
+                self._offline_camera_paused
+                or getattr(self, "_illegal_board_change_needs_confirmation", False)
+            )
             and self._lichess_game_controller is None
             and not self._exclusive_board_diagnostic_active
             and not self._reset_to_start_requested
@@ -9402,7 +9576,7 @@ class CameraWindow(QMainWindow):
 
     def _request_offline_board_confirmation(self) -> None:
         if not CameraWindow._can_confirm_offline_board(self):
-            self._piece_status.setText("Board confirmation is only available while Offline tracking is paused.")
+            self._piece_status.setText("Board confirmation is only available during Offline recovery.")
             return
         if (
             self._latest_frame is None
@@ -9420,7 +9594,7 @@ class CameraWindow(QMainWindow):
         self._occupancy_detector.reset_observations()
         self._piece_status.setText("Physical board confirmed; waiting for a fresh, clear camera frame.")
 
-    def _apply_offline_board_confirmation(self) -> bool:
+    def _apply_offline_board_confirmation(self, update: OccupancyUpdate) -> bool:
         confirmation = getattr(self, "_offline_resync_confirmation", None)
         if confirmation is None:
             return False
@@ -9431,11 +9605,41 @@ class CameraWindow(QMainWindow):
         ):
             self._piece_status.setText("Board confirmation cancelled: the position or orientation changed.")
             return True
+        confirming_correction = getattr(self, "_illegal_board_change_needs_confirmation", False)
+        if confirming_correction and (
+            update.result is None
+            or update.result.unknown_count
+            or update.result.occupied_squares != self._legal_game.position.keys()
+            or not CameraWindow._offline_occupancy_agrees_with_latest(self, update.result)
+        ):
+            self._piece_status.setText(
+                "Board confirmation did not verify matching occupancy. Check the board and try again."
+            )
+            return True
         try:
             CameraWindow._finish_offline_position_restore(self, operator_confirmed=True)
         except (ValueError, cv2.error) as error:
-            self._occupancy_status.setText(f"Camera tracking still paused: could not replace the reference: {error}")
+            self._occupancy_status.setText(f"Camera tracking could not replace the reference: {error}")
+            return True
+        if confirming_correction:
+            CameraWindow._clear_rejected_move(self)
+            self._illegal_correction_last_projected_move = None
+            self._record_runtime_diagnostic(
+                "illegal-correction-restored",
+                "Operator confirmed the accepted piece layout; fresh occupancy matched.",
+                include_images=True,
+            )
         return True
+
+    def _offline_occupancy_agrees_with_latest(self, result: OccupancyResult) -> bool:
+        model = self._occupancy_detector.model
+        threshold = model.occupancy_threshold
+        uncertainty = model.occupancy_uncertainty
+        return bool(np.where(
+            result.labels == "occupied",
+            result.scores >= threshold + uncertainty,
+            result.scores <= threshold - uncertainty,
+        ).all())
 
     def _verify_offline_camera_resync(self, update: OccupancyUpdate) -> None:
         result = update.result
@@ -9445,19 +9649,14 @@ class CameraWindow(QMainWindow):
             )
             return
         occupied = result.occupied_squares
-        if occupied == self._legal_game.position.keys():
-            model = self._occupancy_detector.model
-            threshold = model.occupancy_threshold
-            uncertainty = model.occupancy_uncertainty
-            if not np.where(
-                result.labels == "occupied",
-                result.scores >= threshold + uncertainty,
-                result.scores <= threshold - uncertainty,
-            ).all():
-                self._occupancy_status.setText(
-                    "Camera tracking paused: the latest frame does not confirm the match."
-                )
-                return
+        if (
+            occupied == self._legal_game.position.keys()
+            and not CameraWindow._offline_occupancy_agrees_with_latest(self, result)
+        ):
+            self._occupancy_status.setText(
+                "Camera tracking paused: the latest frame does not confirm the match."
+            )
+            return
         self._update_offline_position_restore(occupied)
 
     def _cancel_offline_recovery_for_lichess(self) -> None:
@@ -10492,7 +10691,12 @@ class CameraWindow(QMainWindow):
         self._persist_offline_clock()
 
     def _projected_illegal_move_player(self) -> PlayerColor | None:
-        if getattr(self, "_last_rejected_move", None) is None:
+        if getattr(self, "_illegal_board_change_needs_confirmation", False):
+            return None
+        if (
+            getattr(self, "_last_rejected_move", None) is None
+            and not getattr(self, "_illegal_board_change_squares", ())
+        ):
             return None
         return self._illegal_move_clock_player
 

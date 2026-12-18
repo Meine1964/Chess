@@ -42,6 +42,7 @@ ReferenceTrackerState = Literal[
     "pending-en-passant",
     "illegal-removal",
     "illegal-relocation",
+    "illegal-board-change",
     "accepted",
     "compound-accepted",
     "compound-correction",
@@ -430,7 +431,6 @@ class ReferenceMoveTracker:
             *physical_signatures,
             *compound_signatures,
         )
-        illegal_castling_squares: tuple[Square, ...] = ()
         single_legal_move = required_signature is None and not compound_signatures
         if physical_signatures and single_legal_move:
             footprints = unavailable_castling_footprints(
@@ -470,9 +470,13 @@ class ReferenceMoveTracker:
                         "could not be verified.",
                         scores,
                     )
-                move = (king_source, king_destination)
-                illegal_relocation = True
-                illegal_castling_squares = possible_castles[0]
+        if physical_signatures and required_signature is None:
+            illegal_change = self._check_illegal_board_change(
+                position, settled_occupied_squares, complete_candidate_signatures,
+                scores, normalized,
+            )
+            if illegal_change is not None:
+                return illegal_change
         if complete_candidate_signatures and move is None:
             geometric_signatures = prefilter_complete_signatures(
                 scores,
@@ -886,6 +890,13 @@ class ReferenceMoveTracker:
                             }
                         else:
                             illegal_relocation = True
+        if required_signature is not None:
+            illegal_change = self._check_illegal_board_change(
+                position, settled_occupied_squares, complete_candidate_signatures,
+                scores, normalized,
+            )
+            if illegal_change is not None:
+                return illegal_change
         if matched_signature is not None and decision_details is None:
             decision_details = {
                 "verification": "legal-signature",
@@ -1009,7 +1020,7 @@ class ReferenceMoveTracker:
         if _has_large_obstruction(
             self._reference,
             normalized,
-            ignored_squares=illegal_castling_squares or (
+            ignored_squares=(
                 move
                 if matched_signature is None
                 else tuple(
@@ -1169,6 +1180,52 @@ class ReferenceMoveTracker:
             scores,
             decision_details,
             compound_uci,
+        )
+
+    def _check_illegal_board_change(
+        self,
+        position: Position,
+        occupied: Collection[Square] | None,
+        permitted: tuple[LegalMoveSignature, ...],
+        scores: FloatArray,
+        normalized: ImageArray,
+    ) -> ReferenceTrackerUpdate | None:
+        if occupied is None:
+            return None
+        before, after = frozenset(position), frozenset(occupied)
+        vacated, filled = before - after, after - before
+        if len(vacated) < 2 and len(filled) < 2:
+            return None
+        for signature in permitted:
+            # A capture destination can be empty before the capturing piece arrives.
+            allowed_vacancies = {change.square for change in signature.changes if change.before}
+            allowed_additions = {
+                change.square for change in signature.changes if change.before is None
+            }
+            if vacated <= allowed_vacancies and filled <= allowed_additions:
+                return None
+
+        self._candidate_move = None
+        self._candidate_count = 0
+        self._occupancy_head_used = True
+        changed = tuple(sorted(vacated | filled))
+        if any(float(scores[square]) < self._minimum_square_change / 2 for square in changed):
+            return ReferenceTrackerUpdate(
+                "ambiguous", None, _ambiguous_change_message(scores), scores,
+            )
+        if self._reference is not None and _has_large_obstruction(
+            self._reference, normalized,
+            ignored_squares=changed,
+            allow_boundary_remap_residuals=self._camera_grid_remapped,
+        ):
+            self._clear_pending()
+            return ReferenceTrackerUpdate(
+                "waiting-for-clear", None, "A hand or object still obscures the board.", scores,
+            )
+        return ReferenceTrackerUpdate(
+            "illegal-board-change", None,
+            "Illegal board change. Restore all squares marked in red.", scores,
+            correction_squares=changed,
         )
 
     def commit_accepted(

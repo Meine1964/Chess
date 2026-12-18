@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Literal, cast
 
 import cv2
@@ -52,6 +53,15 @@ DisplayMode = Literal[
     "obstruction_test",
 ]
 ProjectedResult = Literal["1-0", "0-1", "1/2-1/2"]
+
+
+@dataclass(frozen=True)
+class CorrectionLabel:
+    square: tuple[int, int]
+    letter: str
+    player_edge: PromotionEdge
+
+
 PROJECTED_ON_LIGHT_SQUARE = QColor("#007fff")
 PROJECTED_ON_DARK_SQUARE = QColor("#00ffff")
 PROJECTED_LEGAL_MOVE = QColor("#00ff00")
@@ -174,6 +184,7 @@ class ProjectorWindow(QWidget):
             tuple[int, int],
         ] | None = None
         self._reconciliation_squares: tuple[tuple[int, int], ...] = ()
+        self._correction_labels: tuple[CorrectionLabel, ...] = ()
         self._move_squares: tuple[tuple[int, int, bool], ...] = ()
         self._test_occupation_squares: tuple[tuple[int, int, bool], ...] = ()
         self._test_obstruction_active = False
@@ -482,18 +493,23 @@ class ProjectorWindow(QWidget):
         self,
         row: int,
         column: int,
+        *,
+        labels: tuple[CorrectionLabel, ...] = (),
     ) -> None:
         if self._projector_grid is None:
             raise RuntimeError("No calibrated projector grid is available.")
         if not 0 <= row < 8 or not 0 <= column < 8:
             raise ValueError("Projected square must be inside the 8x8 board.")
         self._illegal_square = (row, column)
+        self._correction_labels = labels
         self._show_mode("illegal")
 
     def show_correction(
         self,
         source: tuple[int, int],
         destination: tuple[int, int],
+        *,
+        labels: tuple[CorrectionLabel, ...] = (),
     ) -> None:
         if self._projector_grid is None:
             raise RuntimeError("No calibrated projector grid is available.")
@@ -503,11 +519,14 @@ class ProjectorWindow(QWidget):
                     "Projected correction squares must be inside the board."
                 )
         self._correction_squares = (source, destination)
+        self._correction_labels = labels
         self._show_mode("correction")
 
     def show_reconciliation(
         self,
         squares: tuple[tuple[int, int], ...],
+        *,
+        labels: tuple[CorrectionLabel, ...] = (),
     ) -> None:
         if self._projector_grid is None:
             raise RuntimeError("No calibrated projector grid is available.")
@@ -519,6 +538,7 @@ class ProjectorWindow(QWidget):
                     "Projected reconciliation squares must be inside the board."
                 )
         self._reconciliation_squares = tuple(dict.fromkeys(squares))
+        self._correction_labels = labels
         self._show_mode("reconciliation")
 
     def show_promotion_choices(
@@ -683,39 +703,19 @@ class ProjectorWindow(QWidget):
             and self._projector_grid is not None
             and self._illegal_square is not None
         ):
-            row, column = self._illegal_square
-            polygon = square_polygons(self._projector_grid)[row * 8 + column]
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(PROJECTED_ILLEGAL_MOVE)
-            painter.drawPolygon(self._polygon(polygon))
+            self._draw_correction_marks(painter, self._projector_grid, (self._illegal_square,))
         elif (
             self._display_mode == "correction"
             and self._projector_grid is not None
             and self._correction_squares is not None
         ):
-            source, destination = self._correction_squares
-            polygons = square_polygons(self._projector_grid)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(PROJECTED_ILLEGAL_MOVE)
-            for row, column in (source, destination):
-                painter.drawPolygon(
-                    self._polygon(polygons[row * 8 + column])
-                )
+            self._draw_correction_marks(painter, self._projector_grid, self._correction_squares)
         elif (
             self._display_mode == "reconciliation"
             and self._projector_grid is not None
             and self._reconciliation_squares
         ):
-            polygons = square_polygons(self._projector_grid)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(PROJECTED_ILLEGAL_MOVE)
-            for row, column in self._reconciliation_squares:
-                painter.drawPolygon(
-                    self._polygon(polygons[row * 8 + column])
-                )
+            self._draw_correction_marks(painter, self._projector_grid, self._reconciliation_squares)
         elif (
             self._display_mode
             in ("promotion_choices", "promotion_confirmation")
@@ -1498,6 +1498,37 @@ class ProjectorWindow(QWidget):
         )
         painter.restore()
 
+    def _draw_correction_marks(
+        self, painter: QPainter, grid: NDArray[np.float32],
+        squares: tuple[tuple[int, int], ...],
+    ) -> None:
+        polygons = square_polygons(grid)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(PROJECTED_ILLEGAL_MOVE)
+        for row, column in squares:
+            painter.drawPolygon(self._polygon(polygons[row * 8 + column]))
+        for label in self._correction_labels:
+            if label.square not in squares:
+                continue
+            row, column = label.square
+            size = 256.0
+            transform = self._square_glyph_transform(
+                polygons[row * 8 + column], label.player_edge, size,
+            )
+            font = QFont(painter.font())
+            font.setBold(True)
+            font.setPixelSize(round(size * 0.84))
+            outline = QPainterPath()
+            outline.addText(QPointF(0, 0), font, label.letter)
+            center = outline.boundingRect().center()
+            painter.save()
+            painter.setBrush(PROJECTED_FOREGROUND)
+            painter.setWorldTransform(transform, combine=True)
+            painter.translate(size / 2 - center.x(), size / 2 - center.y())
+            painter.drawPath(outline)
+            painter.restore()
+
     @staticmethod
     def _draw_collection_instruction(
         painter: QPainter,
@@ -1567,6 +1598,17 @@ class ProjectorWindow(QWidget):
         *,
         choice_region: bool = False,
     ) -> QTransform:
+        if choice_region and edge in ("left", "right"):
+            polygon = polygon[[0, 3, 2, 1]]
+        opposite: dict[PromotionEdge, PromotionEdge] = {
+            "top": "bottom", "right": "left", "bottom": "top", "left": "right",
+        }
+        return ProjectorWindow._square_glyph_transform(polygon, opposite[edge], canonical_size)
+
+    @staticmethod
+    def _square_glyph_transform(
+        polygon: NDArray[np.float32], base_edge: PromotionEdge, canonical_size: float,
+    ) -> QTransform:
         source = QPolygonF(
             [
                 QPointF(0.0, 0.0),
@@ -1575,12 +1617,13 @@ class ProjectorWindow(QWidget):
                 QPointF(0.0, canonical_size),
             ]
         )
-        if choice_region and edge in ("left", "right"):
-            polygon = polygon[[0, 3, 2, 1]]
         # The last two corners receive the bottom of the upright glyph.
-        first_corner = {"top": 0, "right": 1, "bottom": 2, "left": 3}[edge]
+        first_corner = {"bottom": 0, "left": 1, "top": 2, "right": 3}[base_edge]
         ordered_polygon = np.roll(polygon, -first_corner, axis=0)
-        return QTransform.quadToQuad(
+        transform = QTransform.quadToQuad(
             source,
             ProjectorWindow._polygon(ordered_polygon),
         )
+        if not isinstance(transform, QTransform):
+            raise ValueError("Projected glyph requires a nondegenerate destination.")
+        return transform

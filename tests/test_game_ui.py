@@ -4887,6 +4887,190 @@ def test_illegal_relocation_projects_source_and_destination_red() -> None:
     assert CameraWindow._projected_illegal_move_player(window) is None
 
 
+@pytest.mark.parametrize("operator_confirmed", [False, True])
+def test_illegal_board_change_marks_all_squares_and_requires_full_restoration(
+    operator_confirmed: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from src.chess_camera.occupancy import OccupancyResult, OccupancyUpdate
+
+    game = LegalGame("3k3r/8/8/8/8/8/8/4K3 b - - 0 1")
+    changed = ((0, 2), (0, 3), (0, 5), (0, 7))
+    tracker = MagicMock()
+    tracker.observe.return_value = ReferenceTrackerUpdate(
+        "illegal-board-change", None, "Illegal board change.", correction_squares=changed,
+    )
+    window = SimpleNamespace(
+        _latest_frame=object(),
+        _calibration_result=SimpleNamespace(mapping=SimpleNamespace(camera_grid=object())),
+        _pending_lichess_local_move=None,
+        _lichess_game_controller=None,
+        _piece_synchronizer=SimpleNamespace(position=game.position, restore=MagicMock()),
+        _legal_game=game,
+        _game_mode="offline-game",
+        _reference_move_tracker=tracker,
+        _board_quarter_turns=0,
+        _occupancy_status=MagicMock(),
+        _last_runtime_tracker_state="watching",
+        _record_runtime_diagnostic=MagicMock(),
+        _restore_pending_lichess_guidance_after_no_change=MagicMock(),
+        _last_rejected_move=None,
+        _board_widget=MagicMock(),
+        _piece_status=MagicMock(),
+        _project_illegal_correction_squares=MagicMock(),
+        _resume_board_edge_activity_indicator=MagicMock(),
+        _illegal_correction_generation=1,
+        _persist_move_reference=MagicMock(),
+        _persist_piece_position=MagicMock(),
+        _persist_game_state=MagicMock(),
+        _piece_side_orientation_needs_detection=False,
+        _occupancy_detector=SimpleNamespace(
+            model=SimpleNamespace(occupancy_threshold=0.5, occupancy_uncertainty=0.05),
+        ),
+    )
+    CameraWindow._update_reference_move_tracking(window)
+
+    window._board_widget.set_reconciliation_squares.assert_called_once_with(changed)
+    window._project_illegal_correction_squares.assert_called_once_with(
+        changed, vacated_squares=((0, 3), (0, 7)),
+    )
+    assert CameraWindow._projected_illegal_move_player(window) == "black"
+
+    incomplete = frozenset({(0, 3), (0, 5), (7, 4)})
+    tracker.observe.return_value = ReferenceTrackerUpdate(
+        "accepted", ((0, 7), (0, 5)), "Candidate after partial correction.",
+    )
+    CameraWindow._update_reference_move_tracking(window, incomplete)
+    tracker.commit_accepted.assert_not_called()
+    assert CameraWindow._projected_illegal_move_player(window) == "black"
+
+    window._project_illegal_correction_squares.reset_mock()
+    tracker.observe.return_value = ReferenceTrackerUpdate(
+        "ambiguous", None, "Restored occupancy, different appearance.",
+        np.full((8, 8), 0.1, dtype=np.float32),
+    )
+    CameraWindow._update_reference_move_tracking(
+        window, frozenset(game.position), complete_occupancy=True,
+    )
+    window._project_illegal_correction_squares.assert_not_called()
+    tracker.set_reference.assert_not_called()
+    assert window._board_widget.set_reconciliation_squares.call_args.args == ((),)
+    assert "Confirm physical board matches" in window._piece_status.setText.call_args.args[0]
+    assert CameraWindow._projected_illegal_move_player(window) is None
+
+    if operator_confirmed:
+        labels = np.full((8, 8), "empty", dtype="<U8")
+        for square in game.position:
+            labels[square] = "occupied"
+        scores = np.where(labels == "occupied", 0.99, 0.01).astype(np.float32)
+        uncertain = scores.copy()
+        uncertain[0, 7] = 0.5
+        window._offline_resync_confirmation = game.fen, 0
+        CameraWindow._apply_offline_board_confirmation(
+            window, OccupancyUpdate("stable", 3, 3, OccupancyResult(labels, uncertain)),
+        )
+        tracker.set_reference.assert_not_called()
+        assert window._offline_resync_confirmation is None
+        window._offline_resync_confirmation = game.fen, 0
+        CameraWindow._apply_offline_board_confirmation(
+            window, OccupancyUpdate("stable", 3, 3, OccupancyResult(labels, scores)),
+        )
+    else:
+        CameraWindow._update_reference_move_tracking(window, incomplete, complete_occupancy=True)
+        assert CameraWindow._projected_illegal_move_player(window) == "black"
+        window._project_illegal_correction_squares.assert_called_once()
+        tracker.observe.return_value = ReferenceTrackerUpdate("watching", None, "Board restored.")
+        CameraWindow._update_reference_move_tracking(window)
+        tracker.set_reference.assert_not_called()
+        CameraWindow._update_reference_move_tracking(window, frozenset(game.position))
+
+    tracker.set_reference.assert_called_once()
+    tracker.commit_accepted.assert_not_called()
+    assert not window._illegal_board_change_squares
+    assert window._board_widget.set_reconciliation_squares.call_args.args == ((),)
+    assert CameraWindow._projected_illegal_move_player(window) is None
+    assert game.status.turn == "black"
+
+
+def test_offline_legal_move_replaces_multi_piece_correction_only_with_full_evidence() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from src.chess_camera.chess_position import PiecePositionSynchronizer
+
+    game = LegalGame()
+    game.apply_move((7, 6), (5, 5))
+    before = game.fen
+    synchronizer = PiecePositionSynchronizer()
+    synchronizer.restore(game.position)
+    move = ((1, 3), (3, 3))  # d7-d5 after Nf3
+    projected = ((0, 2), (0, 3), (4, 2), (4, 3))  # c8, d8, c4, d4
+    after = LegalGame(before).apply_move(*move).position
+    tracker = MagicMock()
+    tracker.observe.return_value = ReferenceTrackerUpdate(
+        "accepted", move, "Accepted d7-d5.", np.zeros((8, 8), dtype=np.float32),
+    )
+    window = SimpleNamespace(
+        _latest_frame=object(),
+        _calibration_result=SimpleNamespace(mapping=SimpleNamespace(camera_grid=object())),
+        _pending_lichess_local_move=None,
+        _lichess_game_controller=None,
+        _piece_synchronizer=synchronizer,
+        _legal_game=game,
+        _game_mode="offline-game",
+        _reference_move_tracker=tracker,
+        _board_quarter_turns=0,
+        _promotion_mode="auto-queen",
+        _occupancy_status=MagicMock(),
+        _last_runtime_tracker_state="ambiguous",
+        _record_runtime_diagnostic=MagicMock(),
+        _restore_pending_lichess_guidance_after_no_change=MagicMock(),
+        _last_rejected_move=None,
+        _illegal_board_change_squares=projected,
+        _illegal_board_change_needs_confirmation=True,
+        _illegal_move_clock_player="black",
+        _board_widget=MagicMock(),
+        _piece_status=MagicMock(),
+        _project_illegal_correction_squares=MagicMock(),
+        _persist_piece_position=MagicMock(),
+        _persist_move_reference=MagicMock(),
+        _persist_game_state=MagicMock(),
+        _offline_clock_move_accepted=MagicMock(),
+        _update_turn_indicator=MagicMock(),
+        _project_offline_accepted_move=MagicMock(),
+    )
+
+    expected_occupied = frozenset(after)
+    CameraWindow._update_reference_move_tracking(window, expected_occupied)
+    CameraWindow._update_reference_move_tracking(
+        window, expected_occupied - {projected[0]} | {projected[2]}, complete_occupancy=True,
+    )
+
+    assert game.fen == before
+    assert window._illegal_board_change_squares == projected
+    assert "not accepted" in window._occupancy_status.setText.call_args.args[0]
+    tracker.commit_accepted.assert_not_called()
+    window._offline_clock_move_accepted.assert_not_called()
+    window._project_illegal_correction_squares.assert_called_once()
+
+    CameraWindow._update_reference_move_tracking(window, expected_occupied, complete_occupancy=True)
+
+    assert game.position == synchronizer.position == after
+    assert game.status.turn == "white"
+    assert not window._illegal_board_change_squares
+    assert CameraWindow._projected_illegal_move_player(window) is None
+    assert window._board_widget.set_reconciliation_squares.call_args.args == ((),)
+    tracker.commit_accepted.assert_called_once_with(move)
+    window._offline_clock_move_accepted.assert_called_once_with()
+    window._project_offline_accepted_move.assert_called_once_with(move)
+
+
 def test_lichess_illegal_move_label_only_applies_to_local_turn() -> None:
     controller = LichessGameController("game1234", "startpos", "white", "Opponent")
     controller.accept_server_history(())

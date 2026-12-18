@@ -716,6 +716,20 @@ looks empty and the destination now looks like the source piece's color;
 small change-score residuals on still-occupied squares shall not compete as
 possible sources.
 
+In legal play, compare stable occupancy with the last accepted position
+when at least two squares are vacated or at least two previously empty
+squares become occupied. If the directional changes cannot be the result
+or an in-progress subset of a permitted legal signature, require reference
+image evidence on each changed square and reject an obstructed view.
+Report a verified illegal board change with every vacated and newly occupied
+square, without guessing individual relocations. This includes attempts
+to castle with a king that is no longer on its starting square. Do not mark
+an inconclusive change or alter board-setup mode. Keep the existing legal
+capture, castling, en passant, promotion and verified Lichess compound paths.
+Regression coverage includes a castling-like attempt from d8, an incomplete
+castling observation, and a legal capture whose destination was missed by
+occupancy classification.
+
 No intermediate repaint shall show the piece missing from both squares or
 present on both squares.
 

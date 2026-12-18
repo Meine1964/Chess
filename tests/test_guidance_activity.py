@@ -5,12 +5,14 @@ import cv2
 import numpy as np
 
 from src.chess_camera.camera_app import CameraWindow
+from src.chess_camera.chessboard_widget import rotate_square
 from src.chess_camera.guidance_activity import (
     BlackoutSettlingDetector,
     BlackoutSettlingUpdate,
     BoardEdgeActivityDetector,
 )
 from src.chess_camera.legal_game import LegalGame
+from src.chess_camera.projector import CorrectionLabel
 from src.chess_camera.reference_move_tracker import ReferenceTrackerUpdate
 
 
@@ -953,6 +955,10 @@ def test_illegal_correction_schedules_bounded_fallback() -> None:
         _projector_status=MagicMock(),
         _record_runtime_diagnostic=MagicMock(),
         _begin_illegal_correction_observation_if_current=MagicMock(),
+        _lichess_game_controller=None,
+        _piece_synchronizer=SimpleNamespace(position={(6, 2): "P"}),
+        _illegal_move_clock_player="white",
+        _board_quarter_turns=0,
     )
 
     with patch(
@@ -966,6 +972,7 @@ def test_illegal_correction_schedules_bounded_fallback() -> None:
     window._projector_window.show_correction.assert_called_once_with(
         (6, 2),
         (5, 2),
+        labels=(CorrectionLabel((6, 2), "P", "bottom"),),
     )
     assert window._illegal_correction_projection_active is True
     single_shot.assert_called_once()
@@ -1025,7 +1032,7 @@ def test_compound_correction_projects_all_squares_red() -> None:
         )
 
     window._projector_window.show_reconciliation.assert_called_once_with(
-        squares
+        squares, labels=(),
     )
     assert window._illegal_correction_physical_squares == squares
     assert (
@@ -1033,6 +1040,37 @@ def test_compound_correction_projects_all_squares_red() -> None:
             "logical_squares"
         ]
         == ["e7", "e6", "f2", "f3"]
+    )
+
+
+def test_illegal_projection_labels_vacated_pieces_for_mover_on_rotated_board() -> None:
+    window = SimpleNamespace(
+        _illegal_correction_projection_active=False,
+        _illegal_correction_blackout_pending=False,
+        _illegal_correction_generation=0,
+        _illegal_correction_last_projected_move=None,
+        _calibration_result=object(),
+        _open_projector=MagicMock(return_value=True),
+        _physical_board_square=lambda row, col: rotate_square(row, col, 1),
+        _projector_window=MagicMock(),
+        _resume_board_edge_activity_indicator=MagicMock(),
+        _alignment_monitor=MagicMock(),
+        _projector_status=MagicMock(),
+        _record_runtime_diagnostic=MagicMock(),
+        _begin_illegal_correction_observation_if_current=MagicMock(),
+        _lichess_game_controller=None,
+        _piece_synchronizer=SimpleNamespace(position={(0, 3): "k", (6, 2): "N"}),
+        _illegal_move_clock_player="black",
+        _board_quarter_turns=1,
+    )
+    with patch("src.chess_camera.camera_app.QTimer.singleShot"):
+        CameraWindow._project_illegal_correction_squares(
+            window, ((0, 3), (0, 2), (6, 2), (5, 4)), vacated_squares=((0, 3), (6, 2)),
+        )
+
+    window._projector_window.show_reconciliation.assert_called_once_with(
+        ((3, 7), (2, 7), (2, 1), (4, 2)),
+        labels=(CorrectionLabel((3, 7), "K", "right"), CorrectionLabel((2, 1), "N", "right")),
     )
 
 
