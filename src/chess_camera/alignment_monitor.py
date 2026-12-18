@@ -832,6 +832,7 @@ class AlignmentMonitor(QObject):
         board_remap_threshold: float = 1.5,
         projection_error_fraction: float = 0.1,
         stable_checks_after_remap: int = 5,
+        measure_alignment: bool = True,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         super().__init__()
@@ -851,6 +852,7 @@ class AlignmentMonitor(QObject):
             )
 
         self._detector = detector
+        self._measure_alignment = measure_alignment
         self._tracker = StableBoardTracker(detector)
         self._thread_pool = QThreadPool.globalInstance()
         self._timer = QTimer(self)
@@ -924,6 +926,9 @@ class AlignmentMonitor(QObject):
         self._generation += 1
         self._check_running = False
         self._refresh_timer_interval()
+        if not self._measure_alignment:
+            self.status_changed.emit("Alignment measured by the steady rim markers.")
+            return
         self._timer.start()
         self.status_changed.emit(
             f"Alignment monitor active every "

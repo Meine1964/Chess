@@ -222,14 +222,11 @@ Restored settings are provisional until the startup checks below succeed.
    readiness.
 
    **Startup.** Whenever the camera starts or the selected projector
-   changes, and a projector display is selected, the application loads the
-   saved calibration and verifies it live as described below. It never
-   starts a calibration on its own. Calibration and the focus pattern are
-   available only from the Calibration menu, as described in
-   `adaptive-board-cropped-calibration-specification.md`. Without a usable
-   saved calibration, the application stays uncalibrated, reports "Not
-   calibrated. Use Calibration > Full calibration." in the projector status,
-   and keeps board features disabled.
+   changes, and a projector display is selected, the application starts
+   [continuous automatic calibration](./continuous-automatic-calibration-preliminary-specification.md).
+   It verifies a compatible saved mapping live or acquires a new one
+   automatically. Board features remain unavailable until verification
+   succeeds. The focus preview is available separately in the Projector menu.
 
    **Device loss.** When the active camera disappears or reports an error,
    any running calibration is cancelled and the projector turns black. When

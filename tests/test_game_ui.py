@@ -2083,7 +2083,7 @@ def test_reference_first_gameplay_retains_occupancy_through_confirmation() -> No
 
 @pytest.mark.parametrize("already_at_start", [False, True])
 @pytest.mark.parametrize("clock_expired", [False, True])
-def test_reference_first_gameplay_periodically_probes_automatic_start(
+def test_reference_first_gameplay_probes_automatic_start_every_five_seconds(
     already_at_start: bool,
     clock_expired: bool,
     monkeypatch,
@@ -2123,7 +2123,7 @@ def test_reference_first_gameplay_periodically_probes_automatic_start(
         _reference_move_tracker=tracker,
         _gameplay_occupancy_refresh_pending=False,
         _gameplay_confirmation_occupied_ui=None,
-        _automatic_start_probe_ready_at=0.5,
+        _automatic_start_probe_ready_at=5.0,
         _game_mode="offline-game",
         _lichess_game_controller=None,
         _legal_game=game,
@@ -2138,7 +2138,7 @@ def test_reference_first_gameplay_periodically_probes_automatic_start(
         window._update_reference_move_tracking = (
             lambda: CameraWindow._update_reference_move_tracking(window)
         )
-    now = iter((0.0, 1.0))
+    now = iter((0.0, 4.999, 5.0))
     monkeypatch.setattr(camera_app, "monotonic", lambda: next(now))
 
     assert CameraWindow._run_reference_first_gameplay_tick(window)
@@ -2146,8 +2146,12 @@ def test_reference_first_gameplay_periodically_probes_automatic_start(
     window._occupancy_detector.reset_observations.assert_not_called()
 
     assert CameraWindow._run_reference_first_gameplay_tick(window)
+    assert not window._gameplay_occupancy_refresh_pending
+    window._occupancy_detector.reset_observations.assert_not_called()
+
+    assert CameraWindow._run_reference_first_gameplay_tick(window)
     assert window._gameplay_occupancy_refresh_pending
-    assert window._automatic_start_probe_ready_at == 2.0
+    assert window._automatic_start_probe_ready_at == 10.0
     window._occupancy_detector.reset_observations.assert_called_once_with()
     if clock_expired:
         assert tracker.observation_count == 4
@@ -2461,7 +2465,7 @@ def test_live_camera_grid_check_does_not_verify_saved_projector() -> None:
                 "Projector calibration",
                 "unverified",
                 "Saved projector validation is not a live check. "
-                "Use Calibration > Validate calibration.",
+                "Waiting for automatic optical verification.",
             ),
         ]
     )
@@ -2733,6 +2737,7 @@ def test_selected_obstruction_ai_controls_gate_without_edge_veto(monkeypatch, mo
     window._obstruction_ai_gate = ObstructionClearGate()
     window._vision_tools.observe_gameplay_obstruction.return_value = True
     detector = window._obstruction_ai
+    detector.model.model_digest = "obstruction-model"
 
     def observe(decision, delay=0.1):
         nonlocal now
@@ -2762,6 +2767,13 @@ def test_selected_obstruction_ai_controls_gate_without_edge_veto(monkeypatch, mo
     assert observe("clear")
     window._projector_status.setText.assert_called_with("Physical recognition paused: model failed")
     window._vision_tools.observe_gameplay_obstruction.assert_not_called()
+    assert window._vision_tools.observe_gameplay_ai_obstruction.called
+    assert (
+        window._vision_tools.observe_gameplay_ai_obstruction.call_args.kwargs[
+            "model_digest"
+        ]
+        == "obstruction-model"
+    )
 
 
 @pytest.mark.parametrize("timeout", [False, True])

@@ -1585,6 +1585,8 @@ def fit_projector_mapping(
     valid_mask: BoolArray,
     projector_size: tuple[int, int],
     coverage_ratio: float,
+    *,
+    local_corrections: bool = True,
 ) -> MappingResult:
     if (
         projector_x.shape != projector_y.shape
@@ -1684,13 +1686,17 @@ def fit_projector_mapping(
         ),
         dtype=np.float32,
     ).reshape(9, 9, 2)
-    projector_grid = _apply_local_grid_corrections(
-        detection.grid_points,
-        global_grid,
-        projector_x,
-        projector_y,
-        plane_valid,
-        typed_homography,
+    projector_grid = (
+        _apply_local_grid_corrections(
+            detection.grid_points,
+            global_grid,
+            projector_x,
+            projector_y,
+            plane_valid,
+            typed_homography,
+        )
+        if local_corrections
+        else global_grid
     )
     _validate_projector_grid(
         projector_grid,

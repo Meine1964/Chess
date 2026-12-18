@@ -40,6 +40,9 @@ main window.
 - **Collect gameplay occupation images** and **Collect gameplay obstruction
   images** independently control automatic image saving. Both are on by
   default for existing behavior, and changes persist across restarts.
+  Obstruction saving follows either the legacy board-edge reach gate or the
+  selected current-image Obstruction AI and retains bounded entry, peak, and
+  gate-reopening evidence.
   These switches do not alter move detection or manual capture tools.
 - **Live test** in either model library tests the selected evaluated run on
   the live camera without approving it. Dataset disagreement filters and
@@ -163,24 +166,10 @@ poll; a changed ongoing-game set may prompt again.
 
 ### 2.5 Calibration
 
-- **Focus and point camera** submenu
-  - **Cropped to previous calibration...**
-  - **Full screen (not cropped)...**
-- **Simple calibration (pattern only)** (fast rough mapping; no Gray code or
-  dot validation)
-- **Calibration without dots** (coded discovery and board-cropped Gray code;
-  no dot validation or local refinement)
-- **Full calibration** (works with or without pieces on the board)
-- **Validate calibration**
-- **Cancel calibration**
-
-Reduced calibrations shall be identified and stored as unvalidated rather than
-receiving synthetic zero-error validation results. Full calibration remains
-the authoritative accuracy path: its independently projected dots measure
-residual camera-space error and permit bounded local mesh refinement. The
-empty-board, populated, and quick-realignment calibrations have no menu action.
-Existing availability rules shall continue to enable and disable the matching
-menu actions.
+There is no Calibration menu or manual calibration action. The application
+uses [continuous automatic calibration](./continuous-automatic-calibration-preliminary-specification.md)
+on normal startup. The Projector menu retains the focus preview; selecting
+**Black projector** after focus restarts automatic verification.
 
 ### 2.6 Diagnostics
 

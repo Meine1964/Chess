@@ -929,9 +929,25 @@ reset physically, but the exact visual cause was not captured.
 **Tools > Collect gameplay occupation images** and **Tools > Collect gameplay
 obstruction images** persist independently and default to on. The occupation
 switch only controls interval-based saving after accepted moves. The obstruction
-switch controls board-edge reach captures. Turning it off drops an unfinished reach without resetting
-the motion detector. A write already submitted can finish. Neither switch
-changes recognition, move acceptance, or manual capture.
+switch controls both board-edge reach captures and current-image Obstruction AI
+episode captures. Turning it off drops an unfinished reach or AI episode
+without resetting the active detector. A write already submitted can finish.
+Neither switch changes recognition, move acceptance, or manual capture.
+
+With current-image Obstruction AI selected, an episode begins on the first
+`obstructed` or `unknown` decision. Collection retains the entry frame, the
+highest-probability obstructed frame when distinct, and the clear frame that
+reopens the obstruction gate. The episode is bounded in memory and is written
+only after the gate reopens; an unfinished episode is discarded on vision
+discontinuity or shutdown. Saved labels remain `unknown` and unverified because
+the live model decision is advisory evidence, not ground truth. Metadata
+records the episode identifier, phase, live decision and probability, selected
+model digest, and illumination level.
+
+AI episode persistence uses the existing single-worker obstruction writer.
+Writer backlog skips the completed episode with an explicit diagnostic rather
+than blocking recognition, while dataset, conversion, and I/O failures remain
+visible and do not reject a legal move.
 
 When gameplay obstruction collection is on, on the calibrated black-output
 gameplay path collect the first frame of an
@@ -947,9 +963,11 @@ the phase, never as the training label. Report advisory failures independently
 of move recognition. Cancel an incomplete reach on vision discontinuity.
 Report capture failures or backlog without rejecting a legal move.
 
-Automated checks cover board-edge gating in Offline and active Lichess games,
-projection gaps and stale frames, sustained-crossing diagnostics, promotion
-blackout checks, and reach capture with or without an advisory candidate.
+Automated checks cover board-edge and current-image AI gating in Offline and
+active Lichess games, projection gaps and stale frames, sustained-crossing
+diagnostics, promotion blackout checks, board-edge reach capture with or
+without an advisory candidate, and bounded AI episode capture through the
+clear gate transition.
 Verification on the physical board after restart remains pending.
 
 #### Obstruction AI shadow trial

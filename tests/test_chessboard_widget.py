@@ -1031,13 +1031,6 @@ def test_main_commands_are_available_from_menus(
                 "_close_projector_button",
                 "_show_grid_button",
                 "_show_squares_button",
-                "_focus_and_point_cropped_button",
-                "_focus_and_point_full_button",
-                "_simple_calibration_button",
-                "_gray_calibration_button",
-                "_adaptive_calibration_button",
-                "_validate_calibration_button",
-                "_cancel_calibration_button",
             )
             for name in action_names:
                 setattr(self, name, QAction(name, self))
@@ -1077,11 +1070,10 @@ def test_main_commands_are_available_from_menus(
         "&Camera",
         "&Game",
         "&Projector",
-        "&Calibration",
         "&Diagnostics",
         "&Tools",
     ]
-    diagnostics_menu = window.menuBar().actions()[5].menu()
+    diagnostics_menu = window.menuBar().actions()[4].menu()
     assert diagnostics_menu is not None
     assert [action.text() for action in diagnostics_menu.actions()] == [
         "Capture raw camera frame",
@@ -1109,7 +1101,7 @@ def test_main_commands_are_available_from_menus(
     assert not window._board_widget.occupancy_only
     window._occupancy_only_action.setChecked(True)
     assert window._board_widget.occupancy_only
-    tools_menu = window.menuBar().actions()[6].menu()
+    tools_menu = window.menuBar().actions()[5].menu()
     assert tools_menu is not None
     assert [None if action.isSeparator() else action.text() for action in tools_menu.actions()] == [
         "Collect generated positions...",
@@ -1172,26 +1164,6 @@ def test_main_commands_are_available_from_menus(
         "<separator>",
         "_show_grid_button",
         "_show_squares_button",
-    ]
-    calibration_menu = window.menuBar().actions()[4].menu()
-    assert calibration_menu is not None
-    assert [
-        "<separator>" if action.isSeparator() else action.text()
-        for action in calibration_menu.actions()
-    ] == [
-        "Focus and point camera",
-        "_simple_calibration_button",
-        "_gray_calibration_button",
-        "_adaptive_calibration_button",
-        "_validate_calibration_button",
-        "<separator>",
-        "_cancel_calibration_button",
-    ]
-    focus_and_point_menu = calibration_menu.actions()[0].menu()
-    assert focus_and_point_menu is not None
-    assert [action.text() for action in focus_and_point_menu.actions()] == [
-        "_focus_and_point_cropped_button",
-        "_focus_and_point_full_button",
     ]
     clicked = MagicMock()
     window._lichess_connection_button.clicked.connect(clicked)

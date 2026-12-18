@@ -1,11 +1,20 @@
 import json
 from collections.abc import Callable
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
 import pytest
 
+from src.chess_camera.automatic_calibration import (
+    RIM_MARKER_RGB,
+    acquisition_patterns,
+    fit_acquisition_candidate,
+    measure_rim_alignment,
+    rim_marker_polygons,
+    select_acquisition_targets,
+)
 from src.chess_camera.board_detector import BoardDetection
 from src.chess_camera.calibration_controller import (
     CalibrationResult,
@@ -45,6 +54,7 @@ from src.chess_camera.projector_calibration import (
     support_map_pattern,
     validation_result,
 )
+from src.chess_camera.continuous_calibration import ContinuousCalibration
 
 
 def _detection(
@@ -100,6 +110,398 @@ def _true_projector_grid(detection: BoardDetection) -> np.ndarray:
         detection.grid_points.reshape(-1, 1, 2).astype(np.float64),
         _PIECE_SCENE_HOMOGRAPHY,
     ).reshape(9, 9, 2)
+
+
+def _rim_frame(grid: np.ndarray) -> np.ndarray:
+    frame = np.full((400, 400, 3), 50, dtype=np.uint8)
+    for polygon in rim_marker_polygons(grid):
+        cv2.fillConvexPoly(
+            frame, np.rint(polygon * 16).astype(np.int32),
+            RIM_MARKER_RGB[::-1], lineType=cv2.LINE_AA, shift=4,
+        )
+    return frame
+
+
+def test_rim_measurement_corrects_board_shift_without_a_movement_trigger() -> None:
+    saved_board = _detection(40, 40, 360, 360)
+    grid = saved_board.grid_points
+    identity = np.eye(3, dtype=np.float32)
+    seed = MappingResult(grid, grid, identity, 1.0, 1.0, 1.0, 0.0, 0.0)
+    moved = _detection(42, 39, 362, 359)
+    frame = _rim_frame(grid)
+
+    mapping, validation = measure_rim_alignment(frame, moved, seed, (400, 400))
+
+    assert np.max(np.linalg.norm(mapping.projector_grid - moved.grid_points, axis=2)) < 2
+    assert validation.maximum_square_fraction < 0.05
+    with pytest.raises(CalibrationError, match="left the board rim"):
+        measure_rim_alignment(frame, _detection(48, 40, 368, 360), seed, (400, 400))
+
+
+def _synchronous_rim_monitor(
+    monkeypatch: pytest.MonkeyPatch, board: BoardDetection, clock: Callable[[], float]
+) -> ContinuousCalibration:
+    detector = Mock()
+    detector.detect.return_value = board
+    monitor = ContinuousCalibration(detector, clock=clock)
+
+    def submit(work: Callable[..., object]) -> None:
+        try:
+            result = work()
+        except CalibrationError as error:
+            monitor._failed(monitor._generation, str(error))
+        else:
+            monitor._completed(monitor._generation, result)
+
+    monkeypatch.setattr(monitor, "_submit", submit)
+    return monitor
+
+
+def test_rim_monitor_holds_through_occlusion_then_reacquires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    board = _detection(40, 40, 360, 360)
+    grid = board.grid_points
+    seed = MappingResult(grid, grid, np.eye(3, dtype=np.float32), 1, 1, 1, 0, 0)
+    monitor = _synchronous_rim_monitor(monkeypatch, board, lambda: now)
+    accepted = Mock()
+    suspended = Mock()
+    output = Mock()
+    monitor.accepted.connect(accepted)
+    monitor.suspended.connect(suspended)
+    monitor.output.connect(output)
+    monitor.start((400, 400), CalibrationResult(board, seed, None, "pattern-only"))
+    visible = _rim_frame(grid)
+    occluded = np.full_like(visible, 50)
+    mapping, validation = measure_rim_alignment(visible, board, seed, (400, 400))
+    monitor._activate(CalibrationResult(board, mapping, validation, "rim"))
+
+    now = 1.5
+    monitor.accept_frame(occluded)
+    assert monitor.gameplay_ready
+    suspended.assert_not_called()
+
+    now = 2.5
+    monitor.accept_frame(occluded)
+    assert monitor.gameplay_ready
+    suspended.assert_not_called()
+
+    monitor._detector.detect.return_value = _detection(46, 40, 366, 360)
+    now = 3.1
+    monitor.accept_frame(occluded)
+    assert monitor.gameplay_ready
+    suspended.assert_not_called()
+    now = 4.6
+    monitor.accept_frame(occluded)
+    assert not monitor.gameplay_ready
+    suspended.assert_called_once()
+    now = 5.1
+    monitor.accept_frame(occluded)
+    pattern, rim = output.call_args.args
+    assert rim is None and pattern is not None
+    assert pattern[0, 0] == 0
+    assert np.any(pattern[40:360, 40:360])
+    assert accepted.call_count == 1
+
+    for _ in range(2):
+        now += 0.5
+        pattern, rim = output.call_args.args
+        assert rim is None and pattern is not None
+        assert pattern[0, 0] == 0
+        monitor.accept_frame(occluded)
+    assert output.call_args.args == (None, None)
+    now += 0.5
+    monitor.accept_frame(occluded)
+    assert not monitor.gameplay_ready
+    now += 5.5
+    monitor.accept_frame(occluded)
+    assert output.call_args.args == (None, None)
+
+
+@pytest.mark.parametrize(("validation_shift", "retry_shift", "alternate_shift"), [
+    (0, None, None), (6, None, 6), (None, None, 0), (4.4, 0, None), (4.4, 4.4, None),
+])
+def test_saved_mapping_starts_with_two_patterns_then_independent_target_check(
+    monkeypatch: pytest.MonkeyPatch, validation_shift: float | None, retry_shift: float | None,
+    alternate_shift: float | None,
+) -> None:
+    now = 0.0
+    board = _detection(40, 40, 360, 360)
+    old = _detection(22, 29, 342, 349)
+    seed = MappingResult(
+        old.grid_points, old.grid_points, np.eye(3, dtype=np.float32), 1, 1, 1, 0, 0,
+    )
+    monitor = _synchronous_rim_monitor(monkeypatch, board, lambda: now)
+    output = Mock()
+    accepted = Mock()
+    suspended = Mock()
+    monitor.output.connect(output)
+    monitor.accepted.connect(accepted)
+    monitor.suspended.connect(suspended)
+    monitor.start((400, 400), CalibrationResult(old, seed, None, "pattern-only"))
+    assert output.call_args.args == (None, None)
+    black = np.full((400, 400, 3), 30, dtype=np.uint8)
+    now = 0.4
+    monitor.accept_frame(black)
+    optics = np.float32([[1, 0, 2], [0, 1, -2]])
+    for _ in range(2):
+        now += 0.5
+        pattern, rim = output.call_args.args
+        assert rim is None and pattern is not None
+        received = cv2.warpAffine(pattern, optics, (400, 400))
+        capture = 30 + (received // 2)
+        monitor.accept_frame(cv2.cvtColor(capture, cv2.COLOR_GRAY2BGR))
+    assert output.call_args.args == (None, None)
+    now += 0.5
+    monitor.accept_frame(black)
+    targets, rim = output.call_args.args
+    assert targets is not None and rim is None
+    assert not monitor.gameplay_ready
+    accepted.assert_not_called()
+    y, x = np.indices(targets.shape)
+    reflectance = np.where((y // 40 + x // 40) % 2, 0.25, 0.65)
+
+    def target_frame(shift: float | None) -> np.ndarray:
+        received = (
+            np.zeros_like(targets) if shift is None else cv2.warpAffine(
+                targets, optics + np.float32([[0, 0, shift], [0, 0, 0]]), (400, 400),
+            )
+        )
+        capture = np.rint(30 + received * reflectance).astype(np.uint8)
+        return cv2.cvtColor(capture, cv2.COLOR_GRAY2BGR)
+
+    target_y, target_x = np.nonzero(cv2.warpAffine(targets, optics, (400, 400)))
+    assert np.all((target_y >= 120) & (target_y < 280))
+    for coordinates in (target_y, target_x):
+        assert np.all((coordinates % 40 >= 5) & (coordinates % 40 <= 35))
+
+    verification_frame = target_frame(validation_shift)
+    now += 0.5
+    monitor.accept_frame(verification_frame)
+    if retry_shift is not None:
+        accepted.assert_not_called()
+        suspended.assert_not_called()
+        assert output.call_args.args[0] is targets
+        assert not monitor.gameplay_ready
+        now += 0.11
+        verification_frame = target_frame(retry_shift)
+        monitor.accept_frame(verification_frame)
+        validation_shift = retry_shift
+    if validation_shift != 0:
+        accepted.assert_not_called()
+        suspended.assert_not_called()
+        alternate, rim = output.call_args.args
+        assert alternate is not None and rim is None
+        assert not np.array_equal(alternate, targets)
+        targets = alternate
+        now += 0.5
+        verification_frame = target_frame(alternate_shift)
+        monitor.accept_frame(verification_frame)
+    if validation_shift != 0 and alternate_shift != 0:
+        accepted.assert_not_called()
+        suspended.assert_called_once()
+        assert monitor.measurement_frame is verification_frame
+        assert output.call_args.args == (None, None)
+        return
+    accepted.assert_called_once()
+    mapping = accepted.call_args.args[0].mapping
+    assert accepted.call_args.args[0].validation.maximum_square_fraction < 0.10
+    assert np.max(np.linalg.norm(
+        mapping.projector_grid - (board.grid_points - [2, -2]), axis=2,
+    )) < 2
+
+
+def test_recovery_targets_avoid_tracked_and_visible_pieces_in_midgame() -> None:
+    grid = _detection(40, 40, 360, 360).grid_points
+    y, x = np.indices((400, 400))
+    black = np.where((y // 40 + x // 40) % 2, 75, 35).astype(np.uint8)
+    tracked = frozenset({(2, 0), (3, 5), (4, 5), (5, 0)})
+    visible = {(3, 2), (2, 7), (5, 7), (4, 2)}
+    for row, col in visible:
+        cv2.circle(black, (60 + col * 40, 60 + row * 40), 13, 135, -1)
+
+    layout = select_acquisition_targets(black, grid, tracked)
+    selected = {(int(cy), int(cx)) for quadrant in layout for cx, cy in quadrant}
+    assert len(selected) == 8
+    assert selected.isdisjoint(tracked | visible)
+    assert {(row // 4, col // 4) for row, col in selected} == {(0, 0), (0, 1), (1, 0), (1, 1)}
+
+
+def test_repeated_cropped_failures_keep_checking_camera_then_switch_patterns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    board = _detection(40, 40, 360, 360)
+    grid = board.grid_points
+    seed = MappingResult(grid, grid, np.eye(3, dtype=np.float32), 1, 1, 1, 0, 0)
+    monitor = _synchronous_rim_monitor(monkeypatch, board, lambda: now)
+    output = Mock()
+    suspended = Mock()
+    monitor.output.connect(output)
+    monitor.suspended.connect(suspended)
+    monitor.start((400, 400), CalibrationResult(board, seed, None, "pattern-only"))
+    black = np.full((400, 400, 3), 30, dtype=np.uint8)
+    for attempt in (1, 2):
+        now += 0.5
+        monitor.accept_frame(black)
+        pattern, rim = output.call_args.args
+        assert pattern is not None and pattern[0, 0] == 0 and rim is None
+        for _ in range(3):
+            now += 0.5
+            monitor.accept_frame(black)
+        assert suspended.call_count == attempt
+        assert output.call_args.args == (None, None)
+
+        calls = monitor._detector.detect.call_count
+        now += 1
+        monitor.accept_frame(black)
+        assert monitor._detector.detect.call_count > calls
+        assert output.call_args.args == (None, None)
+        now += 14
+
+    now += 0.5
+    monitor.accept_frame(black)
+    phase, rim = output.call_args.args
+    assert phase is not None and phase[0, 0] != 0 and rim is None
+    assert not monitor.gameplay_ready
+
+
+def test_missing_first_startup_frame_retries_at_measurement_cadence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    board = _detection(40, 40, 360, 360)
+    grid = board.grid_points
+    seed = MappingResult(grid, grid, np.eye(3, dtype=np.float32), 1, 1, 1, 0, 0)
+    monitor = _synchronous_rim_monitor(monkeypatch, board, lambda: now)
+    monkeypatch.setattr(monitor, "_detect", Mock(side_effect=[
+        CalibrationError("The physical board is not clearly visible."), board,
+    ]))
+    output = Mock()
+    monitor.output.connect(output)
+    monitor.start((400, 400), CalibrationResult(board, seed, None, "pattern-only"))
+    black = np.full((400, 400, 3), 30, dtype=np.uint8)
+    now = 0.4
+    monitor.accept_frame(black)
+    assert output.call_args.args == (None, None)
+    now = 0.8
+    monitor.accept_frame(black)
+    pattern, rim = output.call_args.args
+    assert pattern is not None and rim is None
+
+
+@pytest.mark.parametrize("old_offset", [0, 24])
+def test_startup_localizes_live_corners_with_all_starting_squares_occupied(
+    monkeypatch: pytest.MonkeyPatch,
+    old_offset: int,
+) -> None:
+    saved = _detection(40 - old_offset, 40, 360 - old_offset, 360)
+    monitor = _synchronous_rim_monitor(monkeypatch, saved, lambda: 0.0)
+
+    frame = np.pad(
+        _rim_frame(_detection(40, 40, 360, 360).grid_points),
+        ((0, 100), (0, 100), (0, 0)),
+        constant_values=50,
+    )
+    for row in range(8):
+        for column in range(8):
+            x, y = 42 + column * 40, 39 + row * 40
+            frame[y:y + 40, x:x + 40] = 170 if (row + column) % 2 else 65
+            if row in (0, 1, 6, 7):
+                cv2.circle(frame, (x + 20, y + 20), 15, (115, 115, 115), -1)
+
+    def detect_crop(image: np.ndarray) -> BoardDetection | None:
+        if old_offset and image.shape[1] < frame.shape[1]:
+            return _detection(42, 39, 362, 359)
+        return None
+
+    monkeypatch.setattr(monitor._detector, "detect", detect_crop)
+    result = monitor._detect(frame, saved)
+    assert "piece-tolerant visible corners" in result.method
+    expected = _detection(42, 39, 362, 359).grid_points
+    assert np.max(np.linalg.norm(result.grid_points - expected, axis=2)) < 1
+
+
+def test_cold_acquisition_requires_independent_target_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    board = _detection(40, 40, 360, 360)
+    monitor = _synchronous_rim_monitor(monkeypatch, board, lambda: now)
+    accepted = Mock()
+    output = Mock()
+    monitor.accepted.connect(accepted)
+    monitor.output.connect(output)
+    monitor.start((400, 400), None)
+    blank = np.zeros((400, 400, 3), dtype=np.uint8)
+    now += 0.5
+    monitor.accept_frame(blank)
+    for _ in range(16):
+        phase, rim = output.call_args.args
+        assert rim is None
+        assert phase is not None
+        now += 0.5
+        monitor.accept_frame(cv2.cvtColor(phase, cv2.COLOR_GRAY2BGR))
+    assert output.call_args.args == (None, None)
+    now += 0.5
+    monitor.accept_frame(blank)
+    targets, rim = output.call_args.args
+    assert targets is not None and rim is None
+    assert not monitor.gameplay_ready
+    accepted.assert_not_called()
+
+    now += 0.5
+    monitor.accept_frame(cv2.cvtColor(targets, cv2.COLOR_GRAY2BGR))
+    accepted.assert_called_once()
+    result, establishing = accepted.call_args.args
+    assert establishing
+    assert result.validation.maximum_square_fraction < 0.05
+    now += 0.5
+    assert monitor.gameplay_ready
+
+
+@pytest.mark.parametrize("occupied_rows", [(), (0, 1, 6, 7)])
+def test_absolute_phase_acquisition_without_saved_mapping(
+    occupied_rows: tuple[int, ...],
+) -> None:
+    size = (1280, 720)
+    detection, px, py, _ = _piece_scene(occupied_rows)
+    y, x = np.mgrid[:400, :400]
+    light = ((x // 40 + y // 40) % 2) == 0
+    ambient = np.where(light, 75, 30)
+    reflectance = np.where(light, 0.63, 0.28)
+    captures = {
+        key: np.rint(
+            ambient + reflectance * pattern[py, px]
+        ).astype(np.uint8)
+        for key, pattern in acquisition_patterns(size)
+    }
+
+    mapping = fit_acquisition_candidate(detection, captures, size)
+
+    expected = _true_projector_grid(detection)
+    square_width = np.min(np.linalg.norm(np.diff(expected, axis=1), axis=2))
+    assert np.max(np.linalg.norm(mapping.projector_grid - expected, axis=2)) < (
+        0.05 * square_width
+    )
+
+
+@pytest.mark.parametrize("responsive_width", [0, 110])
+def test_absolute_phase_acquisition_rejects_undistributed_evidence(
+    responsive_width: int,
+) -> None:
+    size = (1280, 720)
+    detection, px, py, _ = _piece_scene(())
+    captures = {}
+    for key, pattern in acquisition_patterns(size):
+        frame = np.full(px.shape, 110, dtype=np.uint8)
+        end = 40 + responsive_width
+        frame[:, 40:end] = pattern[py[:, 40:end], px[:, 40:end]]
+        captures[key] = frame
+
+    with pytest.raises(CalibrationError, match="support|squares"):
+        fit_acquisition_candidate(detection, captures, size)
 
 
 def test_plane_support_calibrates_starting_position_with_pieces() -> None:
@@ -735,7 +1137,7 @@ def test_new_calibration_requires_orientation_redetection(
                 "Projector calibration",
                 "unverified",
                 "Saved projector validation is not a live check. "
-                "Use Calibration > Validate calibration."
+                "Waiting for automatic optical verification."
                 if has_validation else no_validation,
             ),
         ]
@@ -1094,70 +1496,53 @@ def _saved_calibration_window(saved: object) -> object:
         _calibration_store=SimpleNamespace(
             load_for_projector=MagicMock(return_value=saved)
         ),
-        _piece_synchronizer=SimpleNamespace(position={(0, 0): "R"}),
-        _physical_board_square=lambda row, column: (7 - row, column),
         _invalidate_calibration=MagicMock(),
         _activate_calibration_result=MagicMock(),
-        _restore_remembered_square=MagicMock(),
+        _continuous_calibration=MagicMock(),
+        _open_projector=MagicMock(return_value=True),
         _projector_status=MagicMock(),
         _record_runtime_diagnostic=MagicMock(),
     )
 
 
-def test_startup_activates_saved_calibration_without_calibrating() -> None:
+@pytest.mark.parametrize("camera_matches", [True, False, None])
+def test_startup_always_starts_continuous_calibration(
+    camera_matches: bool | None,
+) -> None:
     from types import SimpleNamespace
 
     from src.chess_camera.camera_app import CameraWindow
 
-    saved = SimpleNamespace(
-        result=SimpleNamespace(
-            mapping=SimpleNamespace(
-                camera_grid=_detection(600, 300, 1100, 800).grid_points
-            )
-        ),
-        camera_matches=True,
+    saved = (
+        None if camera_matches is None
+        else SimpleNamespace(result=object(), camera_matches=camera_matches)
     )
     window = _saved_calibration_window(saved)
 
     CameraWindow._restore_saved_calibration(window)
 
-    window._activate_calibration_result.assert_called_once_with(
-        saved.result,
-        live_verified=False,
-        camera_changed=False,
-        recovery_occupied_squares=frozenset({(7, 0)}),
-    )
-    window._invalidate_calibration.assert_not_called()
-    window._restore_remembered_square.assert_called_once_with()
-    assert window._camera_framing_dialog is None
-    window._camera_framing_indicator.setText.assert_called_once_with(
-        "Camera framing: UNVERIFIED"
+    window._invalidate_calibration.assert_called_once_with()
+    window._activate_calibration_result.assert_not_called()
+    window._open_projector.assert_called_once_with()
+    window._continuous_calibration.start.assert_called_once_with(
+        (1280, 720), saved.result if saved is not None and camera_matches else None,
     )
 
 
-def test_startup_warns_when_camera_cuts_off_edge_band() -> None:
-    from types import SimpleNamespace
+def test_framing_warns_when_camera_cuts_off_edge_band() -> None:
     from unittest.mock import patch
 
     from src.chess_camera.camera_app import CameraWindow, QMessageBox
 
-    saved = SimpleNamespace(
-        result=SimpleNamespace(
-            mapping=SimpleNamespace(
-                camera_grid=_detection(100, 300, 600, 800).grid_points
-            )
-        ),
-        camera_matches=True,
-    )
-    window = _saved_calibration_window(saved)
+    window = _saved_calibration_window(None)
     window._projector_status.text.return_value = "Loaded."
 
     with patch("src.chess_camera.camera_app.QMessageBox") as message_box:
         message_box.StandardButton = QMessageBox.StandardButton
-        CameraWindow._restore_saved_calibration(window)
+        CameraWindow._warn_camera_framing(
+            window, (1080, 1920), _detection(100, 300, 600, 800).grid_points,
+        )
 
-    window._activate_calibration_result.assert_called_once()
-    window._invalidate_calibration.assert_not_called()
     message = message_box.return_value.setText.call_args.args[0]
     assert "left 1.5 of 2 squares" in message
     assert "top" not in message
@@ -1180,25 +1565,17 @@ def test_startup_warns_when_camera_cuts_off_edge_band() -> None:
     assert visible["right"] == 2.0
 
 
-def test_startup_without_saved_calibration_stays_uncalibrated() -> None:
-    from unittest.mock import patch
-
-    from src.chess_camera.camera_app import (
-        _NOT_CALIBRATED_STATUS,
-        CameraWindow,
-    )
+def test_startup_does_not_calibrate_when_projector_cannot_open() -> None:
+    from src.chess_camera.camera_app import CameraWindow
 
     window = _saved_calibration_window(None)
+    window._open_projector.return_value = False
 
-    with patch("src.chess_camera.camera_app.QMessageBox") as message_box:
-        CameraWindow._restore_saved_calibration(window)
+    CameraWindow._restore_saved_calibration(window)
 
     window._activate_calibration_result.assert_not_called()
     window._invalidate_calibration.assert_called_once_with()
-    window._projector_status.setText.assert_called_once_with(
-        _NOT_CALIBRATED_STATUS
-    )
-    assert not message_box.mock_calls
+    window._continuous_calibration.start.assert_not_called()
 
 
 def test_adaptive_calibration_uses_live_verified_grid_for_failure_reason() -> None:
@@ -1818,6 +2195,7 @@ def test_black_action_opens_and_raises_projector_before_clearing_marker() -> Non
 
     window = SimpleNamespace(
         _calibrator=SimpleNamespace(active=False),
+        _continuous_calibration=SimpleNamespace(active=True),
         _open_projector=MagicMock(return_value=True),
         _suspend_selected_square=MagicMock(),
         _projector_status=MagicMock(),

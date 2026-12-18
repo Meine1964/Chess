@@ -86,6 +86,26 @@ def test_projector_grid_update_repaints_active_output(
     update.assert_called_once_with()
 
 
+def test_rim_markers_stay_outside_grid_and_exclusive_output_hides_guidance(
+    application: QApplication,
+) -> None:
+    window = ProjectorWindow()
+    window.resize(440, 440)
+    coordinates = np.arange(60, 381, 40, dtype=np.float32)
+    grid = np.stack(np.meshgrid(coordinates, coordinates), axis=2)
+    window.set_projector_grid(grid)
+    window.show_grid()
+    window.set_alignment_output(None, grid)
+    normal = window.grab().toImage()
+
+    assert normal.pixelColor(220, 56).getRgb()[:3] == (255, 0, 255)
+    assert normal.pixelColor(220, 60).red() > 0
+    window.set_alignment_output(None, grid, exclusive=True)
+    checking = window.grab().toImage()
+    assert checking.pixelColor(220, 60).getRgb()[:3] == (0, 0, 0)
+    assert checking.pixelColor(220, 56).getRgb()[:3] == (255, 0, 255)
+
+
 def test_training_position_projects_grid_and_labels_until_blackout(
     application: QApplication,
 ) -> None:

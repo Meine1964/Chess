@@ -82,6 +82,7 @@ from .chess_position import (
     starting_occupied_squares,
 )
 from .chessboard_widget import ChessboardWidget, rotate_square
+from .continuous_calibration import ContinuousCalibration
 from .detection_timing import DetectionTimingMonitor
 from .diagnostics import (
     DiagnosticStore,
@@ -213,7 +214,7 @@ _PROMOTION_MODE_SETTING = "chess/promotion_mode"
 _ALIGNMENT_REMAP_DELAY_MILLISECONDS = 750
 _ALIGNMENT_REMAP_RETRY_MILLISECONDS = 250
 _CALIBRATION_AGAIN = "then start Calibration > Full calibration again."
-_NOT_CALIBRATED_STATUS = "Not calibrated. Use Calibration > Full calibration."
+_NOT_CALIBRATED_STATUS = "Not calibrated. Waiting for automatic alignment."
 _CALIBRATION_FAILURE_INSTRUCTIONS = {
     FAILURE_BOARD_NOT_VISIBLE: (
         "The board is not entirely within the camera view. Point the camera "
@@ -278,7 +279,7 @@ _GAMEPLAY_OCCUPANCY_CONFIRMATION_STATES = frozenset(
         "pending-en-passant",
     }
 )
-_AUTOMATIC_START_PROBE_INTERVAL_SECONDS = 1.0
+_AUTOMATIC_START_PROBE_INTERVAL_SECONDS = 5.0
 _AUTOMATIC_START_WEAK_OCCUPANCY_RATIO = 0.75
 # After these states the tracker has no settled observation, so its next
 # observation cannot register a move.
@@ -1671,6 +1672,7 @@ class CameraWindow(QMainWindow):
         self._alignment_monitor = AlignmentMonitor(
             self._detector,
             interval_milliseconds=200,
+            measure_alignment=False,
         )
         self._alignment_monitor.status_changed.connect(
             self._alignment_monitor_status
@@ -1696,6 +1698,13 @@ class CameraWindow(QMainWindow):
         self._alignment_monitor.recovery_failed.connect(
             self._alignment_recovery_failed
         )
+        self._continuous_calibration = ContinuousCalibration(
+            BoardDetector(), occupied_squares=self._occupied_calibration_squares,
+        )
+        self._continuous_calibration.output.connect(self._continuous_calibration_output)
+        self._continuous_calibration.accepted.connect(self._continuous_calibration_accepted)
+        self._continuous_calibration.status.connect(self._projector_calibration_status)
+        self._continuous_calibration.suspended.connect(self._continuous_calibration_suspended)
         self._board_model_path = str(self._settings.value(_BOARD_MODEL_PATH_SETTING, ""))
         self._board_model_digest = str(self._settings.value(_BOARD_MODEL_DIGEST_SETTING, ""))
         self._board_model_selection = str(self._settings.value(_BOARD_MODEL_APPROVAL_SETTING, ""))
@@ -1950,9 +1959,16 @@ class CameraWindow(QMainWindow):
         self._capture_session.setVideoSink(self._video_sink)
         self._camera_frame_sequence = 0
         self._live_gameplay_telemetry = LiveGameplayTelemetry()
+        self._fresh_frame_callback: Callable[[], None] | None = None
+        self._fresh_frame_timer = QTimer(self)
+        self._fresh_frame_timer.setSingleShot(True)
+        self._fresh_frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._fresh_frame_timer.timeout.connect(
+            self._run_scheduled_fresh_frame
+        )
         self._fresh_frame_dispatcher = _FreshFrameDispatcher(
             self._process_fresh_camera_frame,
-            lambda delay, callback: QTimer.singleShot(delay, callback),
+            self._schedule_fresh_frame,
             observe=self._record_fresh_frame_timing,
         )
 
@@ -2261,7 +2277,7 @@ class CameraWindow(QMainWindow):
             "Open projector black",
             self,
         )
-        self._open_projector_button.triggered.connect(self._open_projector)
+        self._open_projector_button.triggered.connect(self._black_projector)
         self._focus_pattern_button = QAction("Show focus pattern", self)
         self._focus_pattern_button.triggered.connect(
             self._show_focus_pattern
@@ -2275,114 +2291,6 @@ class CameraWindow(QMainWindow):
             self._close_projector
         )
 
-        self._start_calibration_button = QAction(
-            "Full calibration - empty board",
-            self,
-        )
-        self._start_calibration_button.setToolTip(
-            "Remove all pieces before running the accepted Gray-code "
-            "calibration."
-        )
-        self._start_calibration_button.triggered.connect(
-            self._start_projector_calibration
-        )
-        self._coded_calibration_button = QAction(
-            "Populated calibration - experimental",
-            self,
-        )
-        self._coded_calibration_button.setToolTip(
-            "Experimental hardware path for recalibration without removing "
-            "the pieces. A failure retains the previous verified calibration."
-        )
-        self._coded_calibration_button.triggered.connect(
-            self._start_coded_projector_calibration
-        )
-        self._adaptive_calibration_button = QAction(
-            "Full calibration",
-            self,
-        )
-        self._adaptive_calibration_button.setToolTip(
-            "Calibrate the projector and camera; pieces may stay on the board."
-        )
-        self._adaptive_calibration_button.triggered.connect(
-            lambda: self._start_adaptive_projector_calibration()
-        )
-        self._simple_calibration_button = QAction(
-            "Simple calibration (pattern only)",
-            self,
-        )
-        self._simple_calibration_button.setToolTip(
-            "Create a fast rough mapping without Gray code or validation dots."
-        )
-        self._simple_calibration_button.triggered.connect(
-            lambda: self._start_adaptive_projector_calibration(
-                "pattern-only"
-            )
-        )
-        self._gray_calibration_button = QAction(
-            "Calibration without dots",
-            self,
-        )
-        self._gray_calibration_button.setToolTip(
-            "Use coded discovery and cropped Gray code without validation "
-            "dots or local refinement."
-        )
-        self._gray_calibration_button.triggered.connect(
-            lambda: self._start_adaptive_projector_calibration("gray-code")
-        )
-        self._focus_and_point_cropped_button = QAction(
-            "Cropped to previous calibration...",
-            self,
-        )
-        self._focus_and_point_cropped_button.setToolTip(
-            "Project a focus pattern cropped to the previously calibrated "
-            "board while aiming the camera."
-        )
-        self._focus_and_point_cropped_button.triggered.connect(
-            lambda: CameraWindow._begin_focus_and_point(
-                self,
-                crop_to_saved=True,
-            )
-        )
-        self._focus_and_point_cropped_button.setEnabled(False)
-        self._focus_and_point_full_button = QAction(
-            "Full screen (not cropped)...",
-            self,
-        )
-        self._focus_and_point_full_button.setToolTip(
-            "Project a full-screen focus pattern while aiming the camera."
-        )
-        self._focus_and_point_full_button.triggered.connect(
-            lambda: CameraWindow._begin_focus_and_point(
-                self,
-                crop_to_saved=False,
-            )
-        )
-        self._focus_and_point_full_button.setEnabled(False)
-        self._quick_verify_button = QAction(
-            "Quick realign / assess",
-            self,
-        )
-        self._quick_verify_button.triggered.connect(
-            self._start_quick_verification
-        )
-        self._quick_verify_button.setEnabled(False)
-        self._validate_calibration_button = QAction(
-            "Validate calibration",
-            self,
-        )
-        self._validate_calibration_button.triggered.connect(
-            self._start_validation_only
-        )
-        self._validate_calibration_button.setEnabled(False)
-        self._cancel_calibration_button = QAction(
-            "Cancel calibration",
-            self,
-        )
-        self._cancel_calibration_button.triggered.connect(
-            self._cancel_projector_calibration
-        )
-        self._cancel_calibration_button.setEnabled(False)
         self._show_grid_button = QAction("Project 8x8 grid", self)
         self._show_grid_button.triggered.connect(self._show_calibrated_grid)
         self._show_grid_button.setEnabled(False)
@@ -2713,19 +2621,6 @@ class CameraWindow(QMainWindow):
         projector_menu.addSeparator()
         projector_menu.addAction(self._show_grid_button)
         projector_menu.addAction(self._show_squares_button)
-
-        calibration_menu = self.menuBar().addMenu("&Calibration")
-        focus_and_point_menu = calibration_menu.addMenu(
-            "Focus and point camera"
-        )
-        focus_and_point_menu.addAction(self._focus_and_point_cropped_button)
-        focus_and_point_menu.addAction(self._focus_and_point_full_button)
-        calibration_menu.addAction(self._simple_calibration_button)
-        calibration_menu.addAction(self._gray_calibration_button)
-        calibration_menu.addAction(self._adaptive_calibration_button)
-        calibration_menu.addAction(self._validate_calibration_button)
-        calibration_menu.addSeparator()
-        calibration_menu.addAction(self._cancel_calibration_button)
 
         diagnostics_menu = self.menuBar().addMenu("&Diagnostics")
         self._capture_raw_frame_action = diagnostics_menu.addAction(
@@ -3718,13 +3613,6 @@ class CameraWindow(QMainWindow):
         self._snapshot_visible = False
         self._clearance_view_visible = False
         self._snapshot_button.setEnabled(True)
-        self._start_calibration_button.setEnabled(True)
-        self._coded_calibration_button.setEnabled(True)
-        self._simple_calibration_button.setEnabled(True)
-        self._gray_calibration_button.setEnabled(True)
-        self._adaptive_calibration_button.setEnabled(True)
-        self._focus_and_point_cropped_button.setEnabled(True)
-        self._focus_and_point_full_button.setEnabled(True)
         self._resume_button.setEnabled(False)
         self._settings.setValue(_CAMERA_SETTING, self._device_key(device))
         self._settings.setValue(
@@ -3839,13 +3727,6 @@ class CameraWindow(QMainWindow):
     def _wait_for_external_camera(self, detail: str | None = None) -> None:
         self._snapshot_button.setEnabled(False)
         self._resume_button.setEnabled(False)
-        self._start_calibration_button.setEnabled(False)
-        self._coded_calibration_button.setEnabled(False)
-        self._simple_calibration_button.setEnabled(False)
-        self._gray_calibration_button.setEnabled(False)
-        self._adaptive_calibration_button.setEnabled(False)
-        self._focus_and_point_cropped_button.setEnabled(False)
-        self._focus_and_point_full_button.setEnabled(False)
         message = "Waiting for an external USB camera."
         if detail is not None:
             message = f"{message} {detail}"
@@ -3877,6 +3758,7 @@ class CameraWindow(QMainWindow):
         CameraWindow._close_focus_dialog(self)
         if self._calibrator.active:
             self._calibrator.cancel()
+        CameraWindow._stop_continuous_calibration(self)
         self._projector_window.show_black()
         self._suspend_selected_square()
         self._alignment_monitor.set_black()
@@ -4180,6 +4062,9 @@ class CameraWindow(QMainWindow):
         CameraWindow._cancel_local_move_projection(self)
         if self._calibrator.active:
             self._calibrator.cancel()
+        if not self._continuous_calibration.active:
+            self._restore_saved_calibration()
+            return
         if not self._open_projector():
             return
         self._suspend_selected_square()
@@ -4193,6 +4078,7 @@ class CameraWindow(QMainWindow):
     def _show_focus_pattern(self) -> None:
         if not self._open_projector():
             return
+        CameraWindow._stop_continuous_calibration(self)
         selected_index = self._projector_selector.currentIndex()
         geometry = self._screens[selected_index].geometry()
         self._projector_window.show_pattern(
@@ -4209,6 +4095,7 @@ class CameraWindow(QMainWindow):
         self._projector_lost = False
         if self._calibrator.active:
             self._calibrator.cancel()
+        CameraWindow._stop_continuous_calibration(self)
         self._projector_window.show_black()
         self._projector_window.close()
         self._suspend_selected_square()
@@ -4258,21 +4145,6 @@ class CameraWindow(QMainWindow):
     def _projector_calibration_active(self, active: bool) -> None:
         self._projector_window.set_calibration_overlays_suppressed(active)
         self._calibration_progress.setVisible(active)
-        self._start_calibration_button.setEnabled(not active)
-        self._coded_calibration_button.setEnabled(not active)
-        self._simple_calibration_button.setEnabled(not active)
-        self._gray_calibration_button.setEnabled(not active)
-        self._adaptive_calibration_button.setEnabled(not active)
-        focus_enabled = not active and self._camera is not None
-        self._focus_and_point_cropped_button.setEnabled(focus_enabled)
-        self._focus_and_point_full_button.setEnabled(focus_enabled)
-        self._quick_verify_button.setEnabled(
-            not active and self._calibration_result is not None
-        )
-        self._validate_calibration_button.setEnabled(
-            not active and self._calibration_result is not None
-        )
-        self._cancel_calibration_button.setEnabled(active)
         self._camera_selector.setEnabled(not active)
         self._projector_selector.setEnabled(not active)
         self._open_projector_button.setEnabled(not active)
@@ -4828,8 +4700,6 @@ class CameraWindow(QMainWindow):
         )
         self._show_grid_button.setEnabled(True)
         self._show_squares_button.setEnabled(True)
-        self._quick_verify_button.setEnabled(True)
-        self._validate_calibration_button.setEnabled(True)
         selected_screen = self._screens[
             self._projector_selector.currentIndex()
         ]
@@ -4844,6 +4714,7 @@ class CameraWindow(QMainWindow):
         CameraWindow._refresh_calibration_indicators(self)
 
     def _invalidate_calibration(self) -> None:
+        CameraWindow._stop_continuous_calibration(self)
         CameraWindow._cancel_pending_alignment_mapping(self)
         self._camera_geometry_ready = False
         self._projector_validation_live = False
@@ -4862,8 +4733,6 @@ class CameraWindow(QMainWindow):
         self._reconcile_button.setEnabled(False)
         self._show_grid_button.setEnabled(False)
         self._show_squares_button.setEnabled(False)
-        self._quick_verify_button.setEnabled(False)
-        self._validate_calibration_button.setEnabled(False)
         self._alignment_monitor.clear()
         self._set_calibration_indicator(
             self._camera_calibration_indicator,
@@ -4939,7 +4808,7 @@ class CameraWindow(QMainWindow):
         else:
             projector_detail = (
                 "Saved projector validation is not a live check. "
-                "Use Calibration > Validate calibration."
+                "Waiting for automatic optical verification."
             )
         self._set_calibration_indicator(
             self._projector_calibration_indicator,
@@ -5378,6 +5247,13 @@ class CameraWindow(QMainWindow):
             observed_at=now,
         )
         status = gate.latest
+        self._vision_tools.observe_gameplay_ai_obstruction(
+            frame,
+            grid,
+            result,
+            blocking=self._obstruction_blocking,
+            model_digest=detector.model.model_digest,
+        )
         telemetry = getattr(self, "_live_gameplay_telemetry", None)
         if telemetry is not None and status is not None:
             telemetry.obstruction_observation(
@@ -5392,6 +5268,9 @@ class CameraWindow(QMainWindow):
             )
 
     def _timed_occupancy_tick(self) -> None:
+        trial = getattr(self, "_continuous_calibration", None)
+        if trial is not None and not trial.gameplay_ready:
+            return
         if self._exclusive_board_diagnostic_active:
             telemetry = getattr(self, "_live_gameplay_telemetry", None)
             if telemetry is not None:
@@ -11770,74 +11649,22 @@ class CameraWindow(QMainWindow):
                 ),
             )
         except (OSError, ValueError) as error:
-            self._invalidate_calibration()
-            self._projector_status.setText(
-                f"Saved calibration could not be loaded: {error} "
-                f"{_NOT_CALIBRATED_STATUS}"
-            )
             self._record_runtime_diagnostic(
                 "saved-calibration-load-failed",
                 str(error),
             )
-            return
-        if saved is None:
-            self._invalidate_calibration()
-            self._projector_status.setText(_NOT_CALIBRATED_STATUS)
+            saved = None
+        self._invalidate_calibration()
+        if self._open_projector():
+            seed = saved.result if saved is not None and saved.camera_matches else None
+            self._continuous_calibration.start(
+                (projector_geometry.width(), projector_geometry.height()), seed,
+            )
             self._record_runtime_diagnostic(
-                "saved-calibration-unavailable",
+                "continuous-calibration-started",
                 self._projector_status.text(),
-                details={"reason": "hardware-mismatch"},
+                details={"saved_seed": seed is not None},
             )
-            return
-
-        occupied_squares = CameraWindow._recovery_occupied_squares(self)
-        self._activate_calibration_result(
-            saved.result,
-            live_verified=False,
-            camera_changed=not saved.camera_matches,
-            recovery_occupied_squares=occupied_squares,
-        )
-        self._projector_status.setText(
-            "Loaded the saved calibration; verifying the live camera grid "
-            "and projector alignment."
-            if saved.camera_matches
-            else "Loaded the saved projector calibration for a different "
-            "camera; recovering the camera grid before startup checks."
-        )
-        if saved.camera_matches:
-            CameraWindow._warn_camera_framing(
-                self,
-                (camera_resolution.height(), camera_resolution.width()),
-                saved.result.mapping.camera_grid,
-                verified=False,
-            )
-        else:
-            CameraWindow._set_calibration_indicator(
-                self._camera_framing_indicator,
-                "Camera framing",
-                "unknown",
-                "Checked after the new camera's board grid is recovered.",
-            )
-        self._record_runtime_diagnostic(
-            "saved-calibration-loaded",
-            self._projector_status.text(),
-            details={
-                "match": (
-                    "camera-and-projector"
-                    if saved.camera_matches
-                    else "projector-only"
-                ),
-                "recovery_occupied_squares": len(occupied_squares),
-            },
-            include_images=True,
-        )
-        self._restore_remembered_square()
-
-    def _recovery_occupied_squares(self) -> frozenset[tuple[int, int]]:
-        return frozenset(
-            self._physical_board_square(row, column)
-            for row, column in self._piece_synchronizer.position
-        )
 
     def _warn_camera_framing(
         self,
@@ -12225,6 +12052,91 @@ class CameraWindow(QMainWindow):
             additional_images=images,
         )
 
+    def _stop_continuous_calibration(self) -> None:
+        trial = getattr(self, "_continuous_calibration", None)
+        if trial is not None:
+            trial.stop()
+            self._projector_window.set_alignment_output(None, None)
+
+    def _occupied_calibration_squares(self) -> frozenset[tuple[int, int]]:
+        if self._piece_side_orientation_needs_detection:
+            return frozenset()
+        return frozenset(
+            self._physical_board_square(row, col)
+            for row, col in self._piece_synchronizer.position
+        )
+
+    def _continuous_calibration_output(
+        self, pattern: ImageArray | None, grid: FloatArray | None,
+    ) -> None:
+        self._projector_window.set_alignment_output(
+            pattern, grid, exclusive=not self._projector_alignment_verified,
+        )
+
+    def _continuous_calibration_suspended(self, message: str) -> None:
+        self._camera_geometry_ready = False
+        self._projector_alignment_verified = False
+        self._projector_validation_live = False
+        self._projector_window.set_alignment_output(None, None, exclusive=True)
+        self._projector_window.show_black()
+        self._suspend_selected_square()
+        self._projector_status.setText(f"Automatic alignment suspended: {message}")
+        self._refresh_calibration_indicators()
+        measurement = self._continuous_calibration.measurement_frame
+        self._record_runtime_diagnostic(
+            "continuous-calibration-suspended", message, include_images=True,
+            additional_images=None if measurement is None else {"calibration-measurement": measurement},
+        )
+
+    def _continuous_calibration_accepted(
+        self, result: CalibrationResult, establishing: bool,
+    ) -> None:
+        if establishing:
+            self._projector_window.show_black()
+            self._activate_calibration_result(result, projector_alignment_verified=True)
+        else:
+            previous = self._calibration_result
+            displacement = 0.0 if previous is None else float(np.max(
+                np.linalg.norm(
+                    result.mapping.camera_grid - previous.mapping.camera_grid, axis=2,
+                )
+            ))
+            self._apply_alignment_mapping_update(result.mapping, displacement)
+            self._calibration_result = result
+            self._verified_calibration_result = result
+        self._projector_window.set_alignment_output(None, result.mapping.projector_grid)
+        self._projector_status.setText("Automatic projector alignment verified.")
+        if establishing and self._latest_frame is not None:
+            screen = self._screens[self._projector_selector.currentIndex()]
+            device = self._devices[self._active_device_index]
+            geometry = screen.geometry()
+            height, width = self._latest_frame.shape[:2]
+            try:
+                self._calibration_store.backup("before-continuous-calibration")
+                self._calibration_store.save(
+                    result,
+                    camera_name=device.description(),
+                    camera_id=self._device_key(device),
+                    camera_resolution=(width, height),
+                    projector_name=screen.name(),
+                    projector_resolution=(geometry.width(), geometry.height()),
+                )
+            except OSError as error:
+                self._projector_status.setText(
+                    f"Automatic alignment verified, but could not save: {error}"
+                )
+        self._record_runtime_diagnostic(
+            "continuous-calibration-verified",
+            self._projector_status.text(),
+            details={
+                "startup_or_reacquisition": establishing,
+                "maximum_square_fraction": (
+                    None if result.validation is None
+                    else result.validation.maximum_square_fraction
+                ),
+            },
+        )
+
     def _receive_video_frame(self, video_frame: QVideoFrame) -> None:
         if not video_frame.isValid():
             return
@@ -12256,6 +12168,15 @@ class CameraWindow(QMainWindow):
         self._latest_frame = camera_frame.copy()
         self._alignment_monitor.accept_frame(self._latest_frame)
         self._calibrator.accept_frame(camera_frame)
+        trial = getattr(self, "_continuous_calibration", None)
+        if (
+            trial is not None
+            and self._projector_window.isVisible()
+            and not self._calibrator.active
+            and not self._exclusive_board_diagnostic_active
+            and self._projector_window.output_mode != "pattern"
+        ):
+            trial.accept_frame(camera_frame)
         self._camera_frame_sequence += 1
         self._fresh_frame_dispatcher.offer(self._camera_frame_sequence)
         if self._snapshot_visible:
@@ -12267,6 +12188,22 @@ class CameraWindow(QMainWindow):
 
     def _process_fresh_camera_frame(self, _sequence: int) -> None:
         self._timed_occupancy_tick()
+
+    def _schedule_fresh_frame(
+        self,
+        delay_milliseconds: int,
+        callback: Callable[[], None],
+    ) -> None:
+        if self._fresh_frame_callback is not None:
+            raise RuntimeError("Fresh-frame recognition is already scheduled.")
+        self._fresh_frame_callback = callback
+        self._fresh_frame_timer.start(delay_milliseconds)
+
+    def _run_scheduled_fresh_frame(self) -> None:
+        callback = self._fresh_frame_callback
+        self._fresh_frame_callback = None
+        if callback is not None:
+            callback()
 
     def _record_fresh_frame_timing(self, timing: _FreshFrameTiming) -> None:
         self._live_gameplay_telemetry.scheduler_observation(
@@ -12513,6 +12450,7 @@ class CameraWindow(QMainWindow):
             dispatcher.stop()
         close_vision_tools(self)
         self._calibrator.cancel()
+        CameraWindow._stop_continuous_calibration(self)
         self._alignment_monitor.clear()
         if self._camera is not None:
             self._camera.stop()

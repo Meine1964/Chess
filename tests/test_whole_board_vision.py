@@ -657,6 +657,101 @@ def test_offline_motion_gates_short_reach_independently_of_capture(
     }
 
 
+def test_ai_obstruction_episode_saves_entry_peak_and_clear_transition(
+    tmp_path,
+) -> None:
+    frame, grid = camera_frame_and_grid()
+    entry, peak, clear = frame.copy(), frame.copy(), frame.copy()
+    entry[10:20, 10:20] = 30
+    peak[10:30, 10:30] = 60
+    collector = whole_board_tools._GameplayAiObstructionCapture()
+
+    assert not collector.observe(
+        entry,
+        whole_board_tools.ObstructionResult("obstructed", 0.8),
+        blocking=True,
+        collect_images=True,
+    )
+    assert not collector.observe(
+        peak,
+        whole_board_tools.ObstructionResult("obstructed", 0.95),
+        blocking=True,
+        collect_images=True,
+    )
+    assert not collector.observe(
+        clear,
+        whole_board_tools.ObstructionResult("clear", 0.1),
+        blocking=True,
+        collect_images=True,
+    )
+    samples = collector.observe(
+        clear,
+        whole_board_tools.ObstructionResult("clear", 0.1),
+        blocking=False,
+        collect_images=True,
+    )
+
+    assert [phase for phase, _sample in samples] == [
+        "entry",
+        "peak",
+        "clear",
+    ]
+    dataset = WholeBoardDataset.create(tmp_path)
+    dataset.register_board(1)
+    dataset.register_piece_set(1, STANDARD_EQUIPMENT_INVENTORY)
+    assert whole_board_tools._save_ai_obstruction_frames(
+        dataset,
+        samples,
+        grid,
+        0,
+        "offline-game",
+        1,
+        1,
+        20,
+        "model-digest",
+    ) is None
+
+    captures = dataset.captures("obstruction")
+    assert {capture.metadata["episode_phase"] for capture in captures} == {
+        "entry",
+        "peak",
+        "clear",
+    }
+    assert len({capture.metadata["episode_id"] for capture in captures}) == 1
+    assert {capture.metadata["label_provenance"] for capture in captures} == {
+        "gameplay-obstruction-ai",
+    }
+    assert {capture.metadata["model_digest"] for capture in captures} == {
+        "model-digest",
+    }
+    assert {(c.obstruction_label, c.verification_status) for c in captures} == {
+        ("unknown", "unverified"),
+    }
+
+
+def test_disabling_ai_obstruction_collection_discards_pending_episode() -> None:
+    frame, _grid = camera_frame_and_grid()
+    collector = whole_board_tools._GameplayAiObstructionCapture()
+    assert not collector.observe(
+        frame,
+        whole_board_tools.ObstructionResult("obstructed", 0.9),
+        blocking=True,
+        collect_images=True,
+    )
+    assert not collector.observe(
+        frame,
+        whole_board_tools.ObstructionResult("clear", 0.1),
+        blocking=True,
+        collect_images=False,
+    )
+    assert not collector.observe(
+        frame,
+        whole_board_tools.ObstructionResult("clear", 0.1),
+        blocking=False,
+        collect_images=True,
+    )
+
+
 @pytest.mark.parametrize("mode", ["offline-game", "lichess", "diagnostic"])
 def test_capture_occupation_error_saves_current_position_without_gameplay_checks(
     tmp_path, monkeypatch, mode: str,

@@ -397,6 +397,10 @@ Every board-cropped failure shows an instruction that matches its category
 
 ## Startup And The Calibration Menu
 
+This section describes the retired UI for reference. The application now
+uses [continuous automatic calibration](./continuous-automatic-calibration-preliminary-specification.md)
+at startup and does not expose the manual Calibration menu.
+
 - Startup never calibrates automatically. Whenever the camera starts or the
   projector selection changes, the application loads the saved calibration
   for the selected projector and verifies it live with the alignment

@@ -75,7 +75,12 @@ from .live_gameplay_telemetry import (
     query_offline_timing,
     query_live_gameplay,
 )
-from .obstruction_ai import ObstructionAiModel, ObstructionResult, load_evaluated_obstruction_model
+from .obstruction_ai import (
+    ObstructionAiModel,
+    ObstructionDecision,
+    ObstructionResult,
+    load_evaluated_obstruction_model,
+)
 from .obstruction_comparison import (
     ComparisonClip,
     ObstructionComparison,
@@ -2714,6 +2719,14 @@ class _ReachFrame:
     timestamp: str
 
 
+@dataclass(frozen=True)
+class _AiObstructionFrame:
+    image: ImageArray
+    timestamp: str
+    decision: ObstructionDecision
+    probability: float
+
+
 class _ObstructionEvaluationDialog(QDialog):
     def __init__(self, tools: WholeBoardVisionTools) -> None:
         super().__init__(tools.window)
@@ -3158,6 +3171,47 @@ class _GameplayObstruction:
         return False, tuple(samples)
 
 
+class _GameplayAiObstructionCapture:
+    def __init__(self) -> None:
+        self.discard()
+
+    def discard(self) -> None:
+        self._entry: _AiObstructionFrame | None = None
+        self._peak: _AiObstructionFrame | None = None
+
+    def observe(
+        self,
+        frame: ImageArray,
+        result: ObstructionResult,
+        *,
+        blocking: bool,
+        collect_images: bool,
+    ) -> tuple[tuple[str, _AiObstructionFrame], ...]:
+        if not collect_images:
+            self.discard()
+            return ()
+        sample = _AiObstructionFrame(
+            frame,
+            utc_now(),
+            result.decision,
+            result.probability,
+        )
+        if result.decision != "clear":
+            if self._entry is None:
+                self._entry = sample
+            if self._peak is None or sample.probability > self._peak.probability:
+                self._peak = sample
+            return ()
+        if blocking or self._entry is None:
+            return ()
+        samples = [("entry", self._entry)]
+        if self._peak is not None and self._peak.image is not self._entry.image:
+            samples.append(("peak", self._peak))
+        samples.append(("clear", sample))
+        self.discard()
+        return tuple(samples)
+
+
 def _save_reach_frames(
     dataset: WholeBoardDataset,
     samples: tuple[tuple[str, _ReachFrame], ...],
@@ -3206,6 +3260,42 @@ def _save_reach_frames(
     return advisory_error
 
 
+def _save_ai_obstruction_frames(
+    dataset: WholeBoardDataset,
+    samples: tuple[tuple[str, _AiObstructionFrame], ...],
+    grid: FloatArray,
+    turns: int,
+    session: str,
+    board_id: int,
+    piece_set_id: int,
+    illumination: int,
+    model_digest: str,
+) -> str | None:
+    episode = uuid4().hex
+    for phase, sample in samples:
+        canonical = canonical_board_image(sample.image, grid, turns)
+        dataset.save_obstruction_capture(
+            canonical,
+            "unknown",
+            verification_status="unverified",
+            capture_type="gameplay",
+            frame_timestamp=sample.timestamp,
+            session_id=session,
+            board_id=board_id,
+            piece_set_id=piece_set_id,
+            metadata={
+                "label_provenance": "gameplay-obstruction-ai",
+                "episode_id": episode,
+                "episode_phase": phase,
+                "live_decision": sample.decision,
+                "live_probability": sample.probability,
+                "model_digest": model_digest,
+                "illumination_level": illumination,
+            },
+        )
+    return None
+
+
 @dataclass
 class WholeBoardVisionTools:
     window: "CameraWindow"
@@ -3248,6 +3338,7 @@ class WholeBoardVisionTools:
         self.move_count = 0
         self.session_id = uuid4().hex
         self.gameplay_obstruction = _GameplayObstruction()
+        self.gameplay_ai_obstruction = _GameplayAiObstructionCapture()
         self._reach_write: Future[str | None] | None = None
         self._reach_write_timer = QTimer(self.window)
         self._reach_write_timer.setInterval(100)
@@ -3301,20 +3392,64 @@ class WholeBoardVisionTools:
             except (OSError, ValueError, RuntimeError, cv2.error) as error:
                 self._end_obstruction_comparison(f"Obstruction comparison failed: {error}")
         if samples:
-            self._finish_reach_write()
-            if self._reach_write is not None:
-                self._report_reach_capture("Reach capture skipped: the image writer is busy.")
-            else:
-                if self._reach_writer is None:
-                    self._reach_writer = ThreadPoolExecutor(max_workers=1)
-                self._reach_write = self._reach_writer.submit(
-                    _save_reach_frames, self.obstruction_dataset, samples, grid.copy(),
-                    window._board_quarter_turns, self.session_id, self.board_id,
-                    self.piece_set_id, window._board_illumination_percent,
-                    _obstruction_root(window._settings),
-                )
-                self._reach_write_timer.start()
+            self._submit_obstruction_write(
+                _save_reach_frames,
+                self.obstruction_dataset,
+                samples,
+                grid.copy(),
+                window._board_quarter_turns,
+                self.session_id,
+                self.board_id,
+                self.piece_set_id,
+                window._board_illumination_percent,
+                _obstruction_root(window._settings),
+            )
         return blocking
+
+    def observe_gameplay_ai_obstruction(
+        self,
+        frame: ImageArray,
+        grid: FloatArray,
+        result: ObstructionResult,
+        *,
+        blocking: bool,
+        model_digest: str,
+    ) -> None:
+        samples = self.gameplay_ai_obstruction.observe(
+            frame,
+            result,
+            blocking=blocking,
+            collect_images=self.collect_gameplay_obstruction,
+        )
+        if samples:
+            self._submit_obstruction_write(
+                _save_ai_obstruction_frames,
+                self.obstruction_dataset,
+                samples,
+                grid.copy(),
+                self.window._board_quarter_turns,
+                self.session_id,
+                self.board_id,
+                self.piece_set_id,
+                self.window._board_illumination_percent,
+                model_digest,
+            )
+
+    def _submit_obstruction_write(
+        self,
+        writer: Callable[..., str | None],
+        *arguments: object,
+    ) -> None:
+        self._finish_reach_write()
+        if self._reach_write is not None:
+            self._report_reach_capture(
+                "Obstruction capture skipped: the image writer is busy."
+            )
+            return
+        if self._reach_writer is None:
+            self._reach_writer = ThreadPoolExecutor(max_workers=1)
+        self._reach_write = self._reach_writer.submit(writer, *arguments)
+        self._reach_write_timer.start()
 
     def _obstruction_comparison_available(self) -> bool:
         window = self.window
@@ -3632,6 +3767,7 @@ class WholeBoardVisionTools:
         self.collect_gameplay_obstruction = enabled
         if not enabled:
             self.gameplay_obstruction.discard_capture()
+            self.gameplay_ai_obstruction.discard()
         self.window._settings.setValue(_COLLECT_GAMEPLAY_OBSTRUCTION_SETTING, enabled)
         self.window._settings.sync()
 
@@ -3811,6 +3947,7 @@ def vision_discontinuity(window: "CameraWindow", _reason: str) -> None:
         tools.session_id = uuid4().hex
         tools.move_count = 0
         tools.gameplay_obstruction.discard_capture()
+        tools.gameplay_ai_obstruction.discard()
 
 
 def vision_submission(

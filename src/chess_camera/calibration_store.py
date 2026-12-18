@@ -188,7 +188,7 @@ class CalibrationStore:
                 if schema_version == 1
                 else str(metadata["calibration_mode"])
             )
-            if mode not in ("pattern-only", "gray-code", "full"):
+            if mode not in ("pattern-only", "gray-code", "full", "rim"):
                 raise ValueError("Unsupported calibration mode.")
             camera = metadata["camera"]
             projector = metadata["projector"]
@@ -224,7 +224,7 @@ class CalibrationStore:
                 or homography.shape != (3, 3)
             ):
                 raise ValueError("Saved calibration arrays have invalid shapes.")
-            if (mode == "full") != (validation is not None):
+            if (mode in ("full", "rim")) != (validation is not None):
                 raise ValueError(
                     "Calibration mode and validation data do not agree."
                 )

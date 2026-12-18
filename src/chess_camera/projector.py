@@ -18,6 +18,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from .automatic_calibration import RIM_MARKER_RGB, rim_marker_polygons
 from .projector_calibration import (
     board_circle_polygon,
     board_quadrilateral_polygon,
@@ -162,6 +163,9 @@ class ProjectorWindow(QWidget):
         self._clock_offset_percent = 0
         self._pattern: QImage | None = None
         self._projector_grid: NDArray[np.float32] | None = None
+        self._alignment_markers: tuple[NDArray[np.float32], ...] = ()
+        self._alignment_pattern: QImage | None = None
+        self._alignment_output_exclusive = False
         self._selected_square: tuple[int, int] | None = None
         self._selected_square_is_light: bool | None = None
         self._illegal_square: tuple[int, int] | None = None
@@ -355,6 +359,11 @@ class ProjectorWindow(QWidget):
 
     def show_pattern(self, pattern: NDArray[np.uint8]) -> None:
         """Show a grayscale (H, W) or RGB (H, W, 3) projector image."""
+        self._pattern = self._pattern_image(pattern)
+        self._show_mode("pattern")
+
+    @staticmethod
+    def _pattern_image(pattern: NDArray[np.uint8]) -> QImage:
         contiguous_pattern = np.ascontiguousarray(pattern, dtype=np.uint8)
         if contiguous_pattern.ndim == 2:
             image_format = QImage.Format.Format_Grayscale8
@@ -365,14 +374,13 @@ class ProjectorWindow(QWidget):
                 "Projector patterns must be grayscale or RGB images."
             )
         height, width = contiguous_pattern.shape[:2]
-        self._pattern = QImage(
+        return QImage(
             contiguous_pattern.data,
             width,
             height,
             contiguous_pattern.strides[0],
             image_format,
         ).copy()
-        self._show_mode("pattern")
 
     def set_projector_grid(self, grid: NDArray[np.float32]) -> None:
         if grid.shape != (9, 9, 2):
@@ -384,6 +392,18 @@ class ProjectorWindow(QWidget):
         self._projector_grid = None
         self._selected_square = None
         self.show_black()
+
+    def set_alignment_output(
+        self,
+        pattern: NDArray[np.uint8] | None,
+        grid: NDArray[np.float32] | None,
+        *,
+        exclusive: bool = False,
+    ) -> None:
+        self._alignment_markers = () if grid is None else rim_marker_polygons(grid)
+        self._alignment_pattern = None if pattern is None else self._pattern_image(pattern)
+        self._alignment_output_exclusive = exclusive
+        self.update()
 
     def show_grid(self) -> None:
         if self._projector_grid is None:
@@ -570,6 +590,14 @@ class ProjectorWindow(QWidget):
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(0, 0, 0))
+        if self._alignment_output_exclusive:
+            if self._alignment_pattern is not None:
+                painter.drawImage(self.rect(), self._alignment_pattern)
+            else:
+                self._paint_alignment_markers(painter)
+            painter.end()
+            event.accept()
+            return
         illumination = self.effective_board_illumination_percent
         if illumination > 0 and self._projector_grid is not None:
             intensity = round(255 * illumination / 100)
@@ -937,8 +965,18 @@ class ProjectorWindow(QWidget):
                     polygons[row * 8 + column],
                     label,
                 )
+        if self._display_mode != "pattern" and not self._calibration_overlays_suppressed:
+            self._paint_alignment_markers(painter)
         painter.end()
         event.accept()
+
+    def _paint_alignment_markers(self, painter: QPainter) -> None:
+        if self._alignment_markers:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(*RIM_MARKER_RGB))
+            for polygon in self._alignment_markers:
+                painter.drawPolygon(self._polygon(polygon))
 
     def _show_mode(self, mode: DisplayMode) -> None:
         self._display_mode = mode

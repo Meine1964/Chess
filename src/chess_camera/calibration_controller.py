@@ -57,7 +57,7 @@ class CalibrationResult:
     board_detection: BoardDetection
     mapping: MappingResult
     validation: ValidationResult | None
-    mode: Literal["pattern-only", "gray-code", "full"] = "full"
+    mode: Literal["pattern-only", "gray-code", "full", "rim"] = "full"
 
 
 @dataclass(frozen=True)

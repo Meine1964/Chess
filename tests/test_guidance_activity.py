@@ -922,6 +922,7 @@ def test_black_button_starts_pending_move_observation() -> None:
         _illegal_correction_generation=0,
         _illegal_correction_physical_squares=(),
         _calibrator=SimpleNamespace(active=False),
+        _continuous_calibration=SimpleNamespace(active=True),
         _open_projector=MagicMock(return_value=True),
         _resume_board_edge_activity_indicator=MagicMock(),
         _suspend_selected_square=MagicMock(),

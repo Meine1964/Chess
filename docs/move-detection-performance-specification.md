@@ -316,11 +316,12 @@ label is `empty` only when its latest occupancy score is at least 75% of the
 model threshold and no square outside the 32 starting squares is labelled
 occupied.
 
-During gameplay, ten reference-first ticks without an on-demand occupancy
-request shall request one full-board stabilization cycle. A non-starting
-stable result restarts the ten-tick interval instead of continuing inference.
+During gameplay, five seconds of reference-first operation without an
+on-demand occupancy request shall request one full-board stabilization cycle
+for automatic starting-position detection. A non-starting stable result
+restarts the five-second interval instead of continuing inference.
 An expired Offline clock still blocks move tracking, but eligible gameplay
-ticks count toward the same starting-position probe without a tracker
+time counts toward the same starting-position probe without a tracker
 observation. An illegal-correction or Lichess guidance blackout also requests a
 fresh stabilization cycle when it finishes, before the tracker can reproject
 the same correction. If the result does not qualify as a starting position,
@@ -772,8 +773,8 @@ frame.
 
 1. A camera frame callback never performs gameplay recognition synchronously.
 2. At most one recognition job and one newest pending frame exist. Recognition
-   starts are limited to approximately 15 Hz; when a job itself takes at least
-   67 ms, the
+   starts use a precise timer and are limited to approximately 15 Hz; when a
+   job itself takes at least 67 ms, the
    newest pending frame starts without any additional delay.
 3. Repeated delivery or reuse of one frame cannot satisfy two fresh-frame
    confirmations.
@@ -802,14 +803,14 @@ frame.
 Partially implemented. Every decoded camera frame now receives a monotonically
 increasing sequence and offers recognition work to a bounded dispatcher. The
 dispatcher retains only the newest pending sequence, schedules at most one
-drain at a time, and limits drain starts to approximately 15 Hz. A drain
+drain at a time, and uses a dedicated Qt precise timer to limit drain starts to
+approximately 15 Hz. A drain
 taking at least 67 ms starts the newest pending frame immediately on
 completion; a faster drain waits only for the remainder of the 67 ms start
-interval. Gameplay
-recognition is no longer connected to the occupancy timer; the timer remains
-for unrelated layout refresh. Automatic
-starting-position probes use monotonic elapsed time rather than frame or tick
-counts.
+interval. Gameplay recognition is no longer connected to the occupancy timer;
+the timer remains for unrelated layout refresh. Automatic starting-position
+probes use monotonic elapsed time on a five-second cadence rather than running
+full-board occupancy every second.
 
 The live-gameplay database persists bounded scheduler and Obstruction AI
 observations with each attempt, including pre-eligibility observations held
