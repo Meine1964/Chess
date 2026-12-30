@@ -252,6 +252,40 @@ def test_obstruction_gate_requires_frames_and_clear_duration() -> None:
     assert gate.latest.reset_reason is None
 
 
+def test_camera_awake_failures_are_visible_and_diagnostic() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    inhibitor = MagicMock()
+    inhibitor.acquire.side_effect = OSError("request failed")
+    status = MagicMock()
+    status.text.return_value = "USB camera active."
+    window: Any = SimpleNamespace(
+        _camera_awake_inhibitor=inhibitor,
+        _camera_status=status,
+        _record_runtime_diagnostic=MagicMock(),
+    )
+
+    CameraWindow._acquire_camera_awake(window)
+
+    assert "Windows may turn off the display" in status.setText.call_args.args[0]
+    window._record_runtime_diagnostic.assert_called_once_with(
+        "camera-awake-request-failed",
+        "request failed",
+    )
+
+    inhibitor.release.side_effect = OSError("release failed")
+    window._record_runtime_diagnostic.reset_mock()
+
+    CameraWindow._release_camera_awake(window)
+
+    assert "could not be released" in status.setText.call_args.args[0]
+    window._record_runtime_diagnostic.assert_called_once_with(
+        "camera-awake-release-failed",
+        "release failed",
+    )
+
+
 def test_obstruction_gate_resets_after_missing_supported_camera_periods() -> None:
     from src.chess_camera.obstruction_ai import ObstructionClearGate
 
@@ -3351,6 +3385,7 @@ def test_normal_close_persists_main_window_geometry(
         _calibrator=MagicMock(),
         _alignment_monitor=MagicMock(),
         _camera=None,
+        _camera_awake_inhibitor=MagicMock(),
         _projector_window=MagicMock(),
         _runtime_diagnostics=MagicMock(),
     )
@@ -3358,6 +3393,7 @@ def test_normal_close_persists_main_window_geometry(
 
     CameraWindow.closeEvent(window, event)
 
+    window._camera_awake_inhibitor.release.assert_called_once_with()
     if lichess_layout_active:
         settings.setValue.assert_not_called()
         settings.sync.assert_not_called()

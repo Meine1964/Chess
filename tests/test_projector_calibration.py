@@ -3214,6 +3214,7 @@ def test_camera_removal_stops_projector_output() -> None:
         _camera_selector=MagicMock(),
         _calibrator=SimpleNamespace(active=True, cancel=MagicMock()),
         _camera=camera,
+        _camera_awake_inhibitor=MagicMock(),
         _preview=MagicMock(),
         _focus_dialog=None,
         _focus_guide_grid=None,
@@ -3228,6 +3229,7 @@ def test_camera_removal_stops_projector_output() -> None:
     CameraWindow._camera_devices_changed(window)
 
     camera.stop.assert_called_once_with()
+    window._camera_awake_inhibitor.release.assert_called_once_with()
     window._calibrator.cancel.assert_called_once_with()
     window._projector_window.show_black.assert_called_once_with()
     window._alignment_monitor.set_black.assert_called_once_with()

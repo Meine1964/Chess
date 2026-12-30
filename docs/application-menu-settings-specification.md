@@ -9,6 +9,22 @@ bar instead of permanent button grids. Live status, board displays, camera
 preview, turn indication, and calibration progress shall remain visible in the
 main window.
 
+### 1.1 Live camera power availability
+
+While a live camera is active on Windows, the application shall continuously
+request that the operating system keep both the system and displays awake.
+This prevents automatic idle sleep or display power-off from interrupting
+camera delivery during Offline or Lichess play. The request starts after the
+camera starts, remains active across camera selection changes, and is released
+when the camera disconnects or the application closes. It does not override an
+explicit user sleep, lid-close, or power-button action.
+
+Failure to establish the request shall not disguise itself as success or
+prevent camera startup. The application shall record an explicit runtime
+diagnostic and show an actionable power-management warning in the camera
+status. Failure to release the request shall record an explicit runtime
+diagnostic before shutdown continues.
+
 ## 2. Menu Structure
 
 ### Tools: Vision data foundation

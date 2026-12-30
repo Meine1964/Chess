@@ -183,6 +183,7 @@ from .reconciliation import (
     compare_physical_occupancy,
     matching_legal_successors,
 )
+from .power_management import CameraAwakeInhibitor
 from .reference_move_tracker import (
     ReferenceMoveTracker,
     ReferenceTrackerUpdate,
@@ -1644,6 +1645,7 @@ class CameraWindow(QMainWindow):
         )
 
         self._camera: QCamera | None = None
+        self._camera_awake_inhibitor = CameraAwakeInhibitor()
         self._active_device_index = -1
         self._projector_window = ProjectorWindow()
         self._board_illumination_percent = min(
@@ -3646,6 +3648,7 @@ class CameraWindow(QMainWindow):
             f"{device.description()}: {resolution.width()}x{resolution.height()} "
             f"up to {active_format.maxFrameRate():.1f} FPS"
         )
+        CameraWindow._acquire_camera_awake(self)
         self._detection_status.setText(
             "Starting live preview. Take a snapshot to detect the board."
         )
@@ -3704,6 +3707,7 @@ class CameraWindow(QMainWindow):
         if self._camera is not None:
             self._camera.stop()
             self._camera = None
+        CameraWindow._release_camera_awake(self)
         self._active_device_index = -1
         self._latest_frame = None
         self._current_pixmap = None
@@ -3742,6 +3746,33 @@ class CameraWindow(QMainWindow):
         self._camera_selector.setCurrentIndex(selected_index)
         self._camera_selector.blockSignals(False)
         self._start_camera(selected_index)
+
+    def _acquire_camera_awake(self) -> None:
+        try:
+            self._camera_awake_inhibitor.acquire()
+        except OSError as error:
+            self._camera_status.setText(
+                f"{self._camera_status.text()} Power-management warning: "
+                "Windows may turn off the display or sleep automatically. "
+                f"{error}"
+            )
+            self._record_runtime_diagnostic(
+                "camera-awake-request-failed",
+                str(error),
+            )
+
+    def _release_camera_awake(self) -> None:
+        try:
+            self._camera_awake_inhibitor.release()
+        except OSError as error:
+            self._camera_status.setText(
+                "Power-management warning: the camera awake request could "
+                f"not be released. {error}"
+            )
+            self._record_runtime_diagnostic(
+                "camera-awake-release-failed",
+                str(error),
+            )
 
     def _wait_for_external_camera(self, detail: str | None = None) -> None:
         self._snapshot_button.setEnabled(False)
@@ -12737,6 +12768,7 @@ class CameraWindow(QMainWindow):
         self._alignment_monitor.clear()
         if self._camera is not None:
             self._camera.stop()
+        CameraWindow._release_camera_awake(self)
         self._projector_window.close()
         self._runtime_diagnostics.close()
         event.accept()
