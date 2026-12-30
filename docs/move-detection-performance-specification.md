@@ -818,9 +818,10 @@ Run the analyzer from the repository root with
 2. At most one recognition job and one newest pending frame exist. Recognition
    starts use a precise timer. Normal downstream recognition is limited to
    approximately 15 Hz. While Obstruction AI is authoritatively blocking and
-   gameplay is otherwise ready, obstruction-only starts are limited to
-   approximately 30 Hz. When a job itself takes at least its active minimum
-   interval, the newest pending frame starts without any additional delay.
+   gameplay is otherwise ready, or while the Offline reference tracker is
+   confirming `settling` or `candidate`, starts are limited to approximately
+   30 Hz. When a job itself takes at least its active minimum interval, the
+   newest pending frame starts without any additional delay.
 3. Repeated delivery or reuse of one frame cannot satisfy two fresh-frame
    confirmations.
 4. State transitions use elapsed duration and distinct-frame evidence rather
@@ -844,6 +845,10 @@ Run the analyzer from the repository root with
     delayed results.
 14. Offline move-conclusion evidence can compare observations 1 through 6
     without changing live gate, tracker, UI, or projector behavior.
+15. After an Offline move is accepted and the physical board UI is updated,
+    the projector request is issued before synchronous persistence and
+    secondary notification work. Projection never precedes authoritative
+    acceptance or the physical board UI update.
 
 ### 9.9 Implementation status
 
@@ -853,11 +858,16 @@ dispatcher retains only the newest pending sequence, schedules at most one
 drain at a time, and uses a dedicated Qt precise timer. Normal downstream
 recognition uses a 67 ms minimum start interval, approximately 15 Hz. While
 Obstruction AI is blocking, gameplay is otherwise ready, and no downstream
-recognition can run, the interval is 34 ms, approximately 30 Hz. The
-gate-opening frame restores the 67 ms interval. A drain taking at least its
-active interval starts the newest pending frame immediately on completion; a
-faster drain waits only for the remainder. Gameplay recognition is no longer
-connected to the occupancy timer;
+recognition can run, the interval is 34 ms, approximately 30 Hz. Offline
+recognition retains that interval while the reference tracker reports
+`settling` or `candidate`, then restores 67 ms after acceptance or any other
+state. All four clear-frame, two-settled-observation, and
+two-candidate-observation requirements remain unchanged. A drain taking at
+least its active interval starts the newest pending frame immediately on
+completion; a faster drain waits only for the remainder. Accepted Offline
+moves update the physical board UI and request projector output before
+synchronous position, reference, and game-state persistence. Gameplay
+recognition is no longer connected to the occupancy timer;
 the timer remains for unrelated layout refresh. Automatic starting-position
 probes use monotonic elapsed time on a five-second cadence rather than running
 full-board occupancy every second.

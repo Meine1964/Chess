@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -192,15 +193,16 @@ def test_fresh_frame_dispatcher_uses_current_dynamic_interval() -> None:
     assert processed == [1, 2]
 
 
-def test_fresh_frame_interval_is_faster_only_for_blocked_ai_gameplay() -> None:
+def test_fresh_frame_interval_is_faster_for_obstruction_and_offline_confirmation() -> None:
     from types import SimpleNamespace
 
-    window = SimpleNamespace(
+    window: Any = SimpleNamespace(
         _continuous_calibration=SimpleNamespace(gameplay_ready=True),
         _game_mode="offline-game",
         _lichess_game_controller=None,
         _obstruction_ai=object(),
         _obstruction_blocking=True,
+        _reference_move_tracker=SimpleNamespace(last_state="watching"),
         _calibration_result=object(),
         _camera_geometry_ready=True,
         _alignment_monitor=SimpleNamespace(output_mode="black"),
@@ -210,9 +212,22 @@ def test_fresh_frame_interval_is_faster_only_for_blocked_ai_gameplay() -> None:
 
     assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 34
     window._obstruction_blocking = False
+    window._reference_move_tracker.last_state = "settling"
+    assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 34
+    window._reference_move_tracker.last_state = "candidate"
+    assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 34
+    window._continuous_calibration.gameplay_ready = False
+    assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 67
+    window._continuous_calibration.gameplay_ready = True
+    window._reference_move_tracker.last_state = "accepted"
+    assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 67
+    window._reference_move_tracker.last_state = "candidate"
+    window._game_mode = "lichess"
+    window._lichess_game_controller = object()
     assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 67
     window._obstruction_blocking = True
     window._game_mode = "diagnostic"
+    window._lichess_game_controller = None
     assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 67
 
 
@@ -5116,6 +5131,22 @@ def test_offline_legal_move_replaces_multi_piece_correction_only_with_full_evide
     window._offline_clock_move_accepted.assert_not_called()
     window._project_illegal_correction_squares.assert_called_once()
 
+    call_order: list[str] = []
+    window._board_widget.set_occupied_squares.side_effect = (
+        lambda _: call_order.append("ui")
+    )
+    window._project_offline_accepted_move.side_effect = (
+        lambda _: call_order.append("project")
+    )
+    window._persist_piece_position.side_effect = (
+        lambda _: call_order.append("persist-position")
+    )
+    window._persist_move_reference.side_effect = (
+        lambda: call_order.append("persist-reference")
+    )
+    window._persist_game_state.side_effect = (
+        lambda: call_order.append("persist-game")
+    )
     CameraWindow._update_reference_move_tracking(window, expected_occupied, complete_occupancy=True)
 
     assert game.position == synchronizer.position == after
@@ -5126,6 +5157,13 @@ def test_offline_legal_move_replaces_multi_piece_correction_only_with_full_evide
     tracker.commit_accepted.assert_called_once_with(move)
     window._offline_clock_move_accepted.assert_called_once_with()
     window._project_offline_accepted_move.assert_called_once_with(move)
+    assert call_order == [
+        "ui",
+        "project",
+        "persist-position",
+        "persist-reference",
+        "persist-game",
+    ]
 
 
 def test_lichess_illegal_move_label_only_applies_to_local_turn() -> None:

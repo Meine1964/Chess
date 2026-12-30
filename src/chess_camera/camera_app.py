@@ -6616,6 +6616,8 @@ class CameraWindow(QMainWindow):
         self._board_widget.set_occupied_squares(position_update.position)
         if telemetry is not None:
             telemetry.mark_ui_updated(at=monotonic())
+        if not lichess_pending and legal_move is not None:
+            self._project_offline_accepted_move(update.move)
         self._board_widget.set_illegal_source(None)
         self._board_widget.set_guidance_move(None)
         if correction_redirect:
@@ -6661,11 +6663,8 @@ class CameraWindow(QMainWindow):
                 f"Legal move {legal_move.san} accepted; "
                 f"{legal_move.status.turn} to move."
             )
-        if not lichess_pending:
-            if legal_move is None:
-                self._project_accepted_move(update.move)
-            else:
-                self._project_offline_accepted_move(update.move)
+        if not lichess_pending and legal_move is None:
+            self._project_accepted_move(update.move)
 
     def _offline_correction_game(
         self,
@@ -12444,20 +12443,29 @@ class CameraWindow(QMainWindow):
             self._game_mode == "offline-game"
             or self._lichess_game_controller is not None
         )
-        obstruction_only = (
+        fast_obstruction = (
             self._obstruction_ai is not None
             and self._obstruction_blocking
-            and gameplay_ready
             and gameplay_active
+        )
+        tracker = getattr(self, "_reference_move_tracker", None)
+        fast_offline_confirmation = (
+            self._game_mode == "offline-game"
+            and getattr(tracker, "last_state", None)
+            in ("settling", "candidate")
+        )
+        fast_gameplay = (
+            gameplay_ready
             and self._calibration_result is not None
             and self._camera_geometry_ready
             and self._alignment_monitor.output_mode == "black"
             and not self._calibrator.active
             and not self._exclusive_board_diagnostic_active
+            and (fast_obstruction or fast_offline_confirmation)
         )
         return (
             _BLOCKED_OBSTRUCTION_FRAME_INTERVAL_MILLISECONDS
-            if obstruction_only
+            if fast_gameplay
             else _GAMEPLAY_FRAME_INTERVAL_MILLISECONDS
         )
 
