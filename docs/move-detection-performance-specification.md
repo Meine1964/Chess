@@ -769,13 +769,58 @@ logical board widgets have been updated and when accepted-move projection is
 requested; they do not claim that a physical projector has presented the
 frame.
 
+#### 9.7.1 Offline move-conclusion stability evidence
+
+Offline play shall collect bounded, non-authoritative evidence for deciding how
+many consecutive observations are useful before accepting a move. The
+collector retains the six most recent consecutive Obstruction AI `clear`
+camera observations. A non-clear decision discards the pending sequence. When an Offline move is accepted, or when gameplay telemetry finalizes a
+candidate-bearing unresolved attempt, the collector submits a background
+record containing:
+
+- the pre-move canonical reference image;
+- up to six complete canonical 12x12 observation images in chronological
+  order, retaining the calibrated two-square margin around the board;
+- the pre-move FEN, outcome, and accepted UCI when available;
+- the accepted post-move occupied squares when available;
+- the camera grid and board orientation used for canonicalization;
+- each observation's AI decision, probability, gate clear count, clear
+  duration, observation gap, and gate-blocking result; and
+- the selected Obstruction AI model digest.
+
+Candidate changes, obstruction resets after a candidate, game resets,
+observation changes, and application shutdown therefore retain the same
+bounded visual evidence as accepted attempts. An unresolved record is
+observational and has no accepted move against which to score agreement.
+
+Records are stored outside the checkout under the application data directory,
+are bounded to the latest 100 accepted Offline moves, and are never used by
+live recognition. Capture, conversion, queue, or write failures shall be
+reported through runtime diagnostics without delaying or rejecting a move.
+Shutdown shall drain or cancel the owned writer.
+
+The evidence analyzer shall replay every retained observation independently
+against the same pre-move reference and legal position, using one settled and
+one candidate observation for the shadow conclusion only. Accepted records use
+the final occupied squares so capture, en-passant, and occupancy-assisted
+footprint decisions receive the evidence available after the physical move.
+Its report shall show the conclusion at observation 1 through 6, agreement
+with the accepted UCI when one exists, candidate changes in unresolved
+records, and the earliest observation after which an accepted conclusion
+remains stable. Shadow results never alter the authoritative four-clear-frame,
+two-settled-observation, or two-candidate-observation requirements.
+Run the analyzer from the repository root with
+`.venv\Scripts\python.exe -m scripts.analyze_move_conclusion_evidence`.
+
 ### 9.8 Acceptance criteria
 
 1. A camera frame callback never performs gameplay recognition synchronously.
 2. At most one recognition job and one newest pending frame exist. Recognition
-   starts use a precise timer and are limited to approximately 15 Hz; when a
-   job itself takes at least 67 ms, the
-   newest pending frame starts without any additional delay.
+   starts use a precise timer. Normal downstream recognition is limited to
+   approximately 15 Hz. While Obstruction AI is authoritatively blocking and
+   gameplay is otherwise ready, obstruction-only starts are limited to
+   approximately 30 Hz. When a job itself takes at least its active minimum
+   interval, the newest pending frame starts without any additional delay.
 3. Repeated delivery or reuse of one frame cannot satisfy two fresh-frame
    confirmations.
 4. State transitions use elapsed duration and distinct-frame evidence rather
@@ -797,17 +842,22 @@ frame.
    without a worse independently reviewed miss or wrong-acceptance rate.
 13. Application shutdown cancels or drains owned workers without applying
     delayed results.
+14. Offline move-conclusion evidence can compare observations 1 through 6
+    without changing live gate, tracker, UI, or projector behavior.
 
 ### 9.9 Implementation status
 
 Partially implemented. Every decoded camera frame now receives a monotonically
 increasing sequence and offers recognition work to a bounded dispatcher. The
 dispatcher retains only the newest pending sequence, schedules at most one
-drain at a time, and uses a dedicated Qt precise timer to limit drain starts to
-approximately 15 Hz. A drain
-taking at least 67 ms starts the newest pending frame immediately on
-completion; a faster drain waits only for the remainder of the 67 ms start
-interval. Gameplay recognition is no longer connected to the occupancy timer;
+drain at a time, and uses a dedicated Qt precise timer. Normal downstream
+recognition uses a 67 ms minimum start interval, approximately 15 Hz. While
+Obstruction AI is blocking, gameplay is otherwise ready, and no downstream
+recognition can run, the interval is 34 ms, approximately 30 Hz. The
+gate-opening frame restores the 67 ms interval. A drain taking at least its
+active interval starts the newest pending frame immediately on completion; a
+faster drain waits only for the remainder. Gameplay recognition is no longer
+connected to the occupancy timer;
 the timer remains for unrelated layout refresh. Automatic starting-position
 probes use monotonic elapsed time on a five-second cadence rather than running
 full-board occupancy every second.

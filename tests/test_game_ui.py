@@ -159,6 +159,63 @@ def test_fresh_frame_dispatcher_adds_no_delay_after_slow_processing() -> None:
     assert processed == [1, 2]
 
 
+def test_fresh_frame_dispatcher_uses_current_dynamic_interval() -> None:
+    scheduled: list[tuple[int, Callable[[], None]]] = []
+    processed = []
+    interval = [67]
+    dispatcher: _FreshFrameDispatcher
+
+    def process(sequence: int) -> None:
+        processed.append(sequence)
+        if sequence == 1:
+            interval[0] = 34
+            dispatcher.offer(2)
+        elif sequence == 2:
+            interval[0] = 67
+            dispatcher.offer(3)
+
+    dispatcher = _FreshFrameDispatcher(
+        process,
+        lambda delay, callback: scheduled.append((delay, callback)),
+        minimum_start_interval_milliseconds=lambda: interval[0],
+        clock=lambda: 0,
+    )
+    dispatcher.offer(1)
+
+    _delay, callback = scheduled.pop()
+    callback()
+    delay, callback = scheduled.pop()
+    assert delay == 34
+    callback()
+    delay, _callback = scheduled.pop()
+    assert delay == 67
+    assert processed == [1, 2]
+
+
+def test_fresh_frame_interval_is_faster_only_for_blocked_ai_gameplay() -> None:
+    from types import SimpleNamespace
+
+    window = SimpleNamespace(
+        _continuous_calibration=SimpleNamespace(gameplay_ready=True),
+        _game_mode="offline-game",
+        _lichess_game_controller=None,
+        _obstruction_ai=object(),
+        _obstruction_blocking=True,
+        _calibration_result=object(),
+        _camera_geometry_ready=True,
+        _alignment_monitor=SimpleNamespace(output_mode="black"),
+        _calibrator=SimpleNamespace(active=False),
+        _exclusive_board_diagnostic_active=False,
+    )
+
+    assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 34
+    window._obstruction_blocking = False
+    assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 67
+    window._obstruction_blocking = True
+    window._game_mode = "diagnostic"
+    assert CameraWindow._fresh_frame_start_interval_milliseconds(window) == 67
+
+
 def test_obstruction_gate_requires_frames_and_clear_duration() -> None:
     from src.chess_camera.obstruction_ai import ObstructionClearGate
 

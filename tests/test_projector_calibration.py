@@ -1487,7 +1487,6 @@ def _saved_calibration_window(saved: object) -> object:
         _focus_dialog=None,
         _focus_guide_grid=None,
         _camera_framing_dialog=None,
-        _camera_framing_indicator=MagicMock(),
         _screens=[screen],
         _projector_selector=SimpleNamespace(currentIndex=lambda: 0),
         _devices=[object()],
@@ -1547,12 +1546,8 @@ def test_framing_warns_when_camera_cuts_off_edge_band() -> None:
     assert "left 1.5 of 2 squares" in message
     assert "top" not in message
     message_box.return_value.show.assert_called_once_with()
-    window._camera_framing_indicator.setText.assert_called_once_with(
-        "Camera framing: TOO TIGHT"
-    )
-    assert (
-        window._camera_framing_indicator.setToolTip.call_args.args[0]
-        == message
+    window._projector_status.setText.assert_called_once_with(
+        f"Loaded. {message}"
     )
     framing_events = [
         call
@@ -4745,7 +4740,6 @@ def test_startup_alignment_saves_only_a_verified_correction(
         _active_device_index=0,
         _device_key=MagicMock(),
         _latest_frame=np.zeros((100, 100, 3), dtype=np.uint8),
-        _camera_framing_indicator=MagicMock(),
         _set_calibration_indicator=MagicMock(),
     )
     details = {

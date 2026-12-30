@@ -318,6 +318,33 @@ def test_profile_persists_scheduler_obstruction_and_display_timing(tmp_path):
     assert row[4] == pytest.approx(0.19)
 
 
+def test_unresolved_attempt_notifies_evidence_collector(tmp_path):
+    reasons = []
+    telemetry = LiveGameplayTelemetry(
+        tmp_path / "measurements.sqlite3",
+        on_unresolved=reasons.append,
+    )
+    game = LegalGame()
+    telemetry.frame(
+        model_digest="model",
+        mode="offline",
+        game=game,
+        position=game.position,
+        frame=object(),
+        at=1,
+    )
+    telemetry.tracker_update(
+        "candidate",
+        at=1,
+        seconds=0.01,
+        decision_details={"uci": "e2e4"},
+    )
+
+    telemetry.discard(reason="candidate-changed", at=2)
+
+    assert reasons == ["candidate-changed"]
+
+
 def test_promotion_timing_separates_recognition_from_piece_selection(tmp_path):
     telemetry = LiveGameplayTelemetry(tmp_path / "measurements.sqlite3")
     game = LegalGame("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")

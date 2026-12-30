@@ -721,6 +721,9 @@ The implemented calibration interface provides:
   parity applies a remembered 90-degree coordinate rotation consistently to
   selected-square projection and optical verification.
 - Selectable continuous-alignment monitor status.
+- Camera and projector calibration badges only. Camera framing does not have a
+  persistent badge because it has no independent runtime state. Insufficient
+  framing is instead reported as an actionable warning when detected.
 - The interactive square-selection board described below.
 
 Coverage/decode detail views, alternating checkerboard projection,
@@ -769,6 +772,9 @@ Calibration shall fail safely and explain the cause when:
 - Alignment exceeds the configured tolerance.
 - Hardware disappears or changes resolution.
 - The board, camera, or projector appears to move.
+- The camera does not show the required margin around every board edge. This
+  shall produce an explicit camera-framing warning and diagnostic rather than
+  a persistent ambiguous calibration badge.
 
 Temporarily unavailable camera or projector hardware shall not replace the
 persisted device selection with another available device. Calibration may

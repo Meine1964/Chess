@@ -13,7 +13,7 @@ import sqlite3
 from statistics import median
 from sys import platform
 from time import monotonic
-from typing import Literal
+from typing import Callable, Literal
 from uuid import uuid4
 
 from .chess_position import Position
@@ -305,8 +305,14 @@ class _MoveAttempt:
 
 
 class LiveGameplayTelemetry:
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        on_unresolved: Callable[[str], object] | None = None,
+    ) -> None:
         self.path = path if path is not None else live_gameplay_path()
+        self._on_unresolved = on_unresolved
         self._attempt: _MoveAttempt | None = None
         self._offline_game: object | None = None
         self._offline_id: str | None = None
@@ -797,6 +803,8 @@ class LiveGameplayTelemetry:
                 }),
             ),
         )
+        if self._on_unresolved is not None:
+            self._on_unresolved(reason)
 
     def _write(
         self,

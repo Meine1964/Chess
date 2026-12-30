@@ -129,6 +129,7 @@ from .lichess_worker import (
 )
 from .occupancy import OccupancyResult, OccupancyUpdate, detect_starting_position_orientation
 from .live_gameplay_telemetry import LiveGameplayTelemetry
+from .move_conclusion_evidence import OfflineMoveConclusionEvidence
 from .board_recognition import (
     BoardRecognitionDetector,
     BoardRecognitionModel,
@@ -280,6 +281,8 @@ _GAMEPLAY_OCCUPANCY_CONFIRMATION_STATES = frozenset(
         "pending-en-passant",
     }
 )
+_GAMEPLAY_FRAME_INTERVAL_MILLISECONDS = 67
+_BLOCKED_OBSTRUCTION_FRAME_INTERVAL_MILLISECONDS = 34
 _AUTOMATIC_START_PROBE_INTERVAL_SECONDS = 5.0
 _AUTOMATIC_START_WEAK_OCCUPANCY_RATIO = 0.75
 # After these states the tracker has no settled observation, so its next
@@ -344,16 +347,21 @@ class _FreshFrameDispatcher:
         process: Callable[[int], None],
         schedule: Callable[[int, Callable[[], None]], None],
         *,
-        minimum_start_interval_milliseconds: int = 67,
+        minimum_start_interval_milliseconds: (
+            int | Callable[[], int]
+        ) = _GAMEPLAY_FRAME_INTERVAL_MILLISECONDS,
         clock: Callable[[], float] = monotonic,
         observe: Callable[[_FreshFrameTiming], None] | None = None,
     ) -> None:
-        if minimum_start_interval_milliseconds < 0:
+        if (
+            isinstance(minimum_start_interval_milliseconds, int)
+            and minimum_start_interval_milliseconds < 0
+        ):
             raise ValueError("Minimum start interval cannot be negative.")
         self._process = process
         self._schedule_callback = schedule
-        self._minimum_start_interval_seconds = (
-            minimum_start_interval_milliseconds / 1000
+        self._minimum_start_interval_milliseconds = (
+            minimum_start_interval_milliseconds
         )
         self._clock = clock
         self._observe = observe
@@ -381,9 +389,16 @@ class _FreshFrameDispatcher:
         self._scheduled = True
         delay_milliseconds = 0
         if self._last_started_at is not None:
+            interval_milliseconds = (
+                self._minimum_start_interval_milliseconds()
+                if callable(self._minimum_start_interval_milliseconds)
+                else self._minimum_start_interval_milliseconds
+            )
+            if interval_milliseconds < 0:
+                raise ValueError("Minimum start interval cannot be negative.")
             remaining = (
                 self._last_started_at
-                + self._minimum_start_interval_seconds
+                + interval_milliseconds / 1000
                 - self._clock()
             )
             delay_milliseconds = max(0, ceil(remaining * 1000))
@@ -1965,7 +1980,10 @@ class CameraWindow(QMainWindow):
         self._video_sink.videoFrameChanged.connect(self._receive_video_frame)
         self._capture_session.setVideoSink(self._video_sink)
         self._camera_frame_sequence = 0
-        self._live_gameplay_telemetry = LiveGameplayTelemetry()
+        self._offline_move_evidence = OfflineMoveConclusionEvidence()
+        self._live_gameplay_telemetry = LiveGameplayTelemetry(
+            on_unresolved=self._offline_move_evidence.flush_unresolved,
+        )
         self._fresh_frame_callback: Callable[[], None] | None = None
         self._fresh_frame_timer = QTimer(self)
         self._fresh_frame_timer.setSingleShot(True)
@@ -1976,6 +1994,9 @@ class CameraWindow(QMainWindow):
         self._fresh_frame_dispatcher = _FreshFrameDispatcher(
             self._process_fresh_camera_frame,
             self._schedule_fresh_frame,
+            minimum_start_interval_milliseconds=(
+                self._fresh_frame_start_interval_milliseconds
+            ),
             observe=self._record_fresh_frame_timing,
         )
 
@@ -2318,7 +2339,6 @@ class CameraWindow(QMainWindow):
 
         self._camera_calibration_indicator = QLabel()
         self._projector_calibration_indicator = QLabel()
-        self._camera_framing_indicator = QLabel()
         self._set_calibration_indicator(
             self._camera_calibration_indicator,
             "Camera calibration",
@@ -2329,20 +2349,12 @@ class CameraWindow(QMainWindow):
             "Projector calibration",
             "unknown",
         )
-        self._set_calibration_indicator(
-            self._camera_framing_indicator,
-            "Camera framing",
-            "unknown",
-        )
         calibration_indicator_layout = QHBoxLayout()
         calibration_indicator_layout.addWidget(
             self._camera_calibration_indicator
         )
         calibration_indicator_layout.addWidget(
             self._projector_calibration_indicator
-        )
-        calibration_indicator_layout.addWidget(
-            self._camera_framing_indicator
         )
         calibration_indicator_layout.addStretch()
 
@@ -4751,11 +4763,6 @@ class CameraWindow(QMainWindow):
             "Projector calibration",
             "unknown",
         )
-        CameraWindow._set_calibration_indicator(
-            self._camera_framing_indicator,
-            "Camera framing",
-            "unknown",
-        )
 
     @staticmethod
     def _set_calibration_indicator(
@@ -4768,7 +4775,6 @@ class CameraWindow(QMainWindow):
             "ok": ("OK", "#2e7d32"),
             "unverified": ("UNVERIFIED", "#ef6c00"),
             "error": ("ERROR", "#c62828"),
-            "tight": ("TOO TIGHT", "#c62828"),
             "unknown": ("NOT CALIBRATED", "#616161"),
         }
         text, background = appearances[state]
@@ -4949,7 +4955,6 @@ class CameraWindow(QMainWindow):
                 self,
                 self._latest_frame.shape[:2],
                 self._calibration_result.mapping.camera_grid,
-                verified=True,
             )
         self._projector_window.set_calibration_overlays_suppressed(False)
         self._projector_status.setText(
@@ -5266,6 +5271,18 @@ class CameraWindow(QMainWindow):
             blocking=self._obstruction_blocking,
             model_digest=detector.model.model_digest,
         )
+        evidence = getattr(self, "_offline_move_evidence", None)
+        if evidence is not None:
+            if self._game_mode == "offline-game" and status is not None:
+                evidence.observe(frame, result, status)
+            else:
+                evidence.discard()
+            evidence_error = evidence.take_error()
+            if evidence_error is not None:
+                self._record_runtime_diagnostic(
+                    "move-conclusion-evidence-failed",
+                    evidence_error,
+                )
         telemetry = getattr(self, "_live_gameplay_telemetry", None)
         if telemetry is not None and status is not None:
             telemetry.obstruction_observation(
@@ -5970,6 +5987,21 @@ class CameraWindow(QMainWindow):
             monotonic()
             if getattr(self, "_live_gameplay_telemetry", None) is not None else 0.0
         )
+        evidence = getattr(self, "_offline_move_evidence", None)
+        evidence_reference = self._reference_move_tracker.reference
+        if (
+            evidence is not None
+            and evidence_reference is not None
+            and self._game_mode == "offline-game"
+            and self._obstruction_ai is not None
+        ):
+            evidence.set_context(
+                reference=evidence_reference,
+                camera_grid=self._calibration_result.mapping.camera_grid,
+                board_quarter_turns=self._board_quarter_turns,
+                fen=self._legal_game.fen,
+                model_digest=self._obstruction_ai.model.model_digest,
+            )
         try:
             update = self._reference_move_tracker.observe(
                 self._latest_frame,
@@ -6001,6 +6033,8 @@ class CameraWindow(QMainWindow):
                 f"Reference tracking unavailable: {error}"
             )
             return
+        if evidence is not None:
+            evidence.tracker_update(update)
         rejected_move = self._last_rejected_move
         rejected_squares = getattr(self, "_illegal_board_change_squares", ())
         offline_correction_candidate = (
@@ -6390,6 +6424,7 @@ class CameraWindow(QMainWindow):
         legal_move: LegalMoveResult | None = None
         move_kind = "ordinary"
         offline_move_game: LegalGame | None = None
+        offline_evidence_fen: str | None = None
         inferred_offline_turn = False
         lichess_pending = (
             lichess_controller is not None
@@ -6460,6 +6495,7 @@ class CameraWindow(QMainWindow):
                 if inferred_game is not None:
                     offline_move_game = inferred_game
                     inferred_offline_turn = True
+            offline_evidence_fen = offline_move_game.fen
             local_signature = next(
                 (
                     signature
@@ -6521,6 +6557,37 @@ class CameraWindow(QMainWindow):
                         legal_move.position,
                     )
                 )
+            obstruction_ai = getattr(self, "_obstruction_ai", None)
+            if (
+                legal_move is not None
+                and offline_evidence_fen is not None
+                and obstruction_ai is not None
+            ):
+                evidence = getattr(self, "_offline_move_evidence", None)
+                reference = self._reference_move_tracker.reference
+                if evidence is not None and reference is not None:
+                    evidence.replace_context(
+                        reference=reference,
+                        camera_grid=(
+                            self._calibration_result.mapping.camera_grid
+                        ),
+                        board_quarter_turns=self._board_quarter_turns,
+                        fen=offline_evidence_fen,
+                        model_digest=obstruction_ai.model.model_digest,
+                    )
+                    queued = evidence.accept(
+                        accepted_uci=legal_move.uci,
+                        post_move_occupied_squares=frozenset(
+                            legal_move.position
+                        ),
+                    )
+                    if not queued:
+                        evidence_error = evidence.take_error()
+                        if evidence_error is not None:
+                            self._record_runtime_diagnostic(
+                                "move-conclusion-evidence-failed",
+                                evidence_error,
+                            )
             self._reference_move_tracker.commit_accepted(update.move)
         except ValueError as error:
             if telemetry is not None:
@@ -11874,36 +11941,13 @@ class CameraWindow(QMainWindow):
         self,
         frame_shape: tuple[int, int],
         camera_grid: FloatArray,
-        *,
-        verified: bool = True,
     ) -> None:
         message, visible_squares = _camera_framing_report(
             frame_shape,
             camera_grid,
         )
         if message is None:
-            CameraWindow._set_calibration_indicator(
-                self._camera_framing_indicator,
-                "Camera framing",
-                "ok" if verified else "unverified",
-                (
-                    "Square widths visible beyond the board: "
-                    + ", ".join(
-                        f"{edge} {squares:.1f}"
-                        for edge, squares in visible_squares.items()
-                    )
-                    if verified
-                    else "The saved grid is in frame; live camera-grid "
-                    "verification is pending."
-                ),
-            )
             return
-        CameraWindow._set_calibration_indicator(
-            self._camera_framing_indicator,
-            "Camera framing",
-            "tight",
-            message,
-        )
         self._projector_status.setText(
             f"{self._projector_status.text()} {message}"
         )
@@ -12393,6 +12437,30 @@ class CameraWindow(QMainWindow):
     def _process_fresh_camera_frame(self, _sequence: int) -> None:
         self._timed_occupancy_tick()
 
+    def _fresh_frame_start_interval_milliseconds(self) -> int:
+        trial = getattr(self, "_continuous_calibration", None)
+        gameplay_ready = trial is None or trial.gameplay_ready
+        gameplay_active = (
+            self._game_mode == "offline-game"
+            or self._lichess_game_controller is not None
+        )
+        obstruction_only = (
+            self._obstruction_ai is not None
+            and self._obstruction_blocking
+            and gameplay_ready
+            and gameplay_active
+            and self._calibration_result is not None
+            and self._camera_geometry_ready
+            and self._alignment_monitor.output_mode == "black"
+            and not self._calibrator.active
+            and not self._exclusive_board_diagnostic_active
+        )
+        return (
+            _BLOCKED_OBSTRUCTION_FRAME_INTERVAL_MILLISECONDS
+            if obstruction_only
+            else _GAMEPLAY_FRAME_INTERVAL_MILLISECONDS
+        )
+
     def _schedule_fresh_frame(
         self,
         delay_milliseconds: int,
@@ -12645,6 +12713,9 @@ class CameraWindow(QMainWindow):
         telemetry = getattr(self, "_live_gameplay_telemetry", None)
         if telemetry is not None:
             telemetry.discard(reason="application-close")
+        evidence = getattr(self, "_offline_move_evidence", None)
+        if evidence is not None:
+            evidence.close()
         reader = getattr(self, "_browser_clock_reader", None)
         if reader is not None:
             reader.stop()
